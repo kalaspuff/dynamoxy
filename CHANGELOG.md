@@ -31,6 +31,16 @@ were read by each other, and both can work on one table while you deploy, or rol
   what you built around it, such as an order of the models that happened to work.
 - **`batch_get()` returns one instance in each place of a key that is given more than once.** They were separate ones: a change made
   through one now shows in the others.
+- **`created_at()` and `updated_at()` are stored by the codec that their annotation names**, as in
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format` (in a
+  `PydanticModel`, only where it stands inside `| None` or a `type` alias). Search for `UseCodec` on such fields and **remove it to go on as
+  before**: nothing stored has to change then.
+  - **Always remove it where a template of the table's key reads the field** (`sort_key(template="N#{created_at}")`). Stored items cannot change
+    their key, so `get()` by the time would find none of them, and `rewrite()` does not help. Remove it, too, where the field is the key of an
+    index and a number would become text, or the reverse: DynamoDB refuses such writes.
+  - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
+    the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
+    the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
 
 #### Before the deploy of 0.10.0
 
@@ -86,6 +96,19 @@ run with 0.10.0, lists the stored ones, which can still be read by queries, upda
   where the later write silently undid the other one. `refresh()` the instance, as for any conflict.
 - Texts of `TransportError` and `CredentialsError` changed. Look at the class and `.retryable`, not at the text.
 
+**6. Use each model once.** Markers and options of a field that had no effect raise `TypeError` when the model is first used, or as its class is
+defined, and the message says what to write. Your tests find them, or `dynamoxy.schema.schema_of(Model)` for each model. What they asked for was
+never done: check the stored items before you turn it on, as `unique` needs guard items
+([guide](docs/guides/constraints-and-concurrency.md#unique-values)). To go on as before, remove what is refused:
+
+- markers of pydantic models in a `dynamoxy.Model` (`Attr[Annotated[str, dynamoxy.Unique()]]`), and `field()`, `created_at()` and the like in a `PydanticModel`;
+- in a `PydanticModel`, markers inside `| None`, a list or a `type` alias: `Annotated[str, Unique()] | None` is `Annotated[str | None, Unique()]`;
+- a marker's class for the marker (`Unique` for `Unique()`), and two that contradict each other (`CreatedAt()` and `UpdatedAt()`, two codecs,
+  `codec=` and `UseCodec`);
+- `unique`, `immutable`, `created_at()`, `updated_at()`, `version()`, `ttl()` and keys in a `Document` or a pydantic model that is nested in an item;
+- `min_length`, `max_length` and `pattern` of a number or time, and constraints, `validators` and `immutable` of a field with a `template`;
+- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`.
+
 #### During the deploy of 0.10.0
 
 Processes of both versions may read and write the same items, and a rollback needs no steps. Only a field that you change to
@@ -129,6 +152,9 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **Breaking:** a client keeps the identity that it connected with. A renewal takes new keys and tokens from the files and services that it
   started with, and never the credentials of another profile, role or account, so two clients of a process cannot
   become each other when `os.environ` or a profile changes ([ADR 0063](docs/adr/0063-credentials-are-renewed-ahead-by-no-call.md)).
+- **Breaking:** a marker or an option of a field that would have no effect raises `TypeError` instead of being ignored: a `Unique()` inside `| None`, say, left a
+  field without its guard items ([what is refused](CHANGELOG.md#before-the-deploy-of-0100),
+  [ADR 0065](docs/adr/0065-an-option-works-or-raises.md)).
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
 - `update()` of an instance takes about 6% less CPU.
@@ -155,6 +181,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.
+- `client.batch_writer()` takes a new instance whose key is made of its `created_at()`, as `put()` and `batch_put()` do. It was refused.
 - A write that was planned again because another writer changed a unique value, and whose `after_*` hook then failed, stayed
   pending although its caller was told that it was made: a later `create()` or `delete()` of the instance succeeded where it should have been refused.
 - **A collection's query reads the partition of the model whose field it is given.** With models whose partition templates differ but read fields of
@@ -169,6 +196,14 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
   with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`). JSON text stored
   too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
+- `created_at()` and `updated_at()` of a `dynamoxy.Model` ignored a `dynamoxy.UseCodec` in their annotation without an error, and an instance
+  held microseconds that such a codec had not stored, in pydantic models too.
+- `enable_point_in_time_recovery()` and `create_backup()` of a table that was just created wait until DynamoDB has backups of it, for up to
+  five minutes or until the end of a `dynamoxy.deadline()` block. DynamoDB's `ContinuousBackupsUnavailableException` failed them at
+  once, as a `BackupError`. `total_timeout` limits each request, not the wait.
+- The in-memory backend answers as DynamoDB did on 2026-12-24: it takes an update whose value comes within a few bytes of 400 KB when the
+  item stays under it, counts an expression toward a transaction's 4 MB as its text and its values, lets items of exactly 1 MiB reach the
+  limit of a partition in `BatchGetItem`, and leaves the token of a transaction unused when a put gives an index key the wrong type.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.

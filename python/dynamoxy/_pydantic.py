@@ -48,6 +48,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
 from pydantic_core import PydanticUndefined, SchemaValidator
 
+from dynamoxy._declarations import check_pydantic_markers
 from dynamoxy._utils import MISSING
 from dynamoxy.attributes import (
     TTL,
@@ -464,7 +465,14 @@ class _CopyMethod(property):
 _PATH_OPTIONS = frozenset({"attribute_name", "from_key"})
 
 
-def _field_options(info: FieldInfo) -> dict[str, Any]:
+def _field_options(info: FieldInfo, model: type[Any], name: str) -> dict[str, Any]:
+    """The options that pydantic's own settings and dynamoxy's markers give the field ``name``.
+
+    Raises:
+        TypeError: Two markers say different things, or one has no effect where it stands.
+    """
+    where = f"{model.__name__}.{name}"
+    check_pydantic_markers(info.metadata, info.annotation, info.default, where)
     options: dict[str, Any] = {}
     if info.default is not PydanticUndefined:
         options["default"] = info.default
@@ -477,37 +485,45 @@ def _field_options(info: FieldInfo) -> dict[str, Any]:
         options["default_factory_takes_data"] = bool(takes_data)
     if info.description:
         options["description"] = info.description
+    given_by: dict[str, Any] = {}
+
+    def give(option: str, value: Any, marker: Any) -> None:
+        other = given_by.setdefault(option, marker)
+        if other is not marker and options[option] is not value and (option == "codec" or options[option] != value):
+            names = " and ".join(dict.fromkeys(type(one).__name__ for one in (other, marker)))
+            raise TypeError(
+                f"{where}: {names} markers contradict each other about its {option}, and one would have no effect"
+            )
+        options[option] = value
+
     for marker in info.metadata:
-        if isinstance(marker, PartitionKey):
-            options["role"] = "partition"
+        if isinstance(marker, (PartitionKey, SortKey)):
+            give("role", "partition" if isinstance(marker, PartitionKey) else "sort", marker)
             if marker.template is not None:
-                options["template"] = marker.template
-        elif isinstance(marker, SortKey):
-            options["role"] = "sort"
-            if marker.template is not None:
-                options["template"] = marker.template
+                give("template", marker.template, marker)
         elif isinstance(marker, Unique):
             options["unique"] = True
         elif isinstance(marker, AttributeName):
-            options["attribute_name"] = marker.name
+            give("attribute_name", marker.name, marker)
         elif isinstance(marker, Template):
-            options["template"] = marker.template
+            give("template", marker.template, marker)
         elif isinstance(marker, FromKey):
-            options["from_key"] = marker.mode
-        elif isinstance(marker, CreatedAt):
-            options["auto"] = "created_at"
+            give("from_key", marker.mode, marker)
+        elif isinstance(marker, (CreatedAt, UpdatedAt)):
+            give("auto", "created_at" if isinstance(marker, CreatedAt) else "updated_at", marker)
             if marker.format is not None:  # otherwise the model's datetime_format
-                options["codec"] = DateTimeCodec(marker.format)
-        elif isinstance(marker, UpdatedAt):
-            options["auto"] = "updated_at"
-            if marker.format is not None:
-                options["codec"] = DateTimeCodec(marker.format)
+                give("codec", DateTimeCodec(marker.format), marker)
         elif isinstance(marker, Version):
-            options["auto"] = "version"
+            give("auto", "version", marker)
         elif isinstance(marker, TTL):
-            options["auto"] = "ttl"
+            give("auto", "ttl", marker)
         elif isinstance(marker, UseCodec):
-            options["codec"] = marker.codec
+            give("codec", marker.codec, marker)
+    if "template" in options and "auto" in options:
+        raise TypeError(
+            f"{where}: a field with a template cannot be {type(given_by['auto']).__name__}() too: its value is made of "
+            "other fields"
+        )
     if options.get("role") is not None:
         options["immutable"] = True
     return options
@@ -705,7 +721,7 @@ def _build(model: type[BaseModel], options: ModelOptions) -> ModelSchema:
     _resolve_annotations(model)
     specs = []
     for name, info in model.model_fields.items():
-        field_options = _field_options(info)
+        field_options = _field_options(info, model, name)
         field_options["outside_validator"] = _FieldValidator(model, name)
         path = model.__dict__.get(name)
         specs.append(
@@ -804,7 +820,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
             )
         for name, info in cls.model_fields.items():
             path = _PydanticFieldPath(
-                **{key: value for key, value in _field_options(info).items() if key in _PATH_OPTIONS}
+                **{key: value for key, value in _field_options(info, cls, name).items() if key in _PATH_OPTIONS}
             )
             type.__setattr__(cls, name, path)
             path.__set_name__(cls, name)
