@@ -434,8 +434,10 @@ async def test_backups_and_restores(client: dynamoxy.Client, target: str) -> Non
     assert await table.backups() == []
 
 
-async def test_a_restore_is_waited_for_longer_than_other_changes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """It ended after 300 seconds with a retryable error, while DynamoDB went on restoring."""
+async def test_restores_and_changes_of_a_table_are_waited_for_longer_than_a_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They ended after 300 seconds with a retryable error, while DynamoDB went on (506 s for an index of one item)."""
     waits: list[Any] = []
     wait_until_active = dynamoxy.table.Table.wait_until_active
 
@@ -452,6 +454,13 @@ async def test_a_restore_is_waited_for_longer_than_other_changes(monkeypatch: py
         await table.restore_to("copy-2")
         await client.table("copy-3").restore_backup(backup.arn, timeout=timedelta(hours=5))
         assert waits == [("copy-1", 3600.0), ("copy-2", 3600.0), ("copy-3", 18000.0)]
+        waits.clear()
+        by_kind = dynamoxy.IndexDefinition(name="by_kind", kind="global", partition_key=("kind", "S"))
+        await table.add_index(by_kind)
+        await table.delete_index("by_kind")
+        await table.update_settings(deletion_protection=False)
+        await client.create_tables(Visit)
+        assert waits == [*[("events", 3600.0)] * 3, ("visits", 300.0)]
         # A wait that ends leaves the restore alone: the same table becomes active.
         for name, restore in (
             ("copy-4", client.table("copy-4").restore_backup(backup.arn, timeout=0)),

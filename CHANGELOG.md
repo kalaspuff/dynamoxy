@@ -10,8 +10,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
-- **`restore_backup()` and `restore_to()` wait for up to an hour**, and take a `timeout=`. They gave up after 300 seconds, with a retryable error,
-  while DynamoDB went on restoring, which takes longer for many tables; the repeated call was then refused as the table exists.
+- **Restores and changes of a table are waited for up to an hour**: `restore_backup()` and `restore_to()`, which take a `timeout=` now, `add_index()`,
+  `delete_index()`, `update_settings()`, `ensure_tables()`, and `delete_table()` while a change is in progress. They gave up after 300 seconds with a
+  retryable error, while DynamoDB went on: it took up to 506 seconds to add an index to a table of one item. A restore made again was refused then, as the table exists.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 
 ### Performance

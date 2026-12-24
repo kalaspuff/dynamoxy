@@ -46,8 +46,9 @@ __all__ = ["Billing", "IndexDefinition", "Table", "TableDefinition", "definition
 
 type KeyAttribute = tuple[str, Literal["S", "N", "B"]]
 
-#: How long a restore is waited for (seconds): one of a small table takes DynamoDB minutes, too.
-_RESTORE_TIMEOUT = 3600.0
+#: How long a restore and a change of an existing table are waited for (seconds). DynamoDB took up to 506 s to add an
+#: index to a table of one item (docs/parity, round 4), and a restore of a small table takes minutes, too.
+_CHANGE_TIMEOUT = 3600.0
 
 #: How long calls wait for DynamoDB to prepare the backups of a new table, and between two tries (seconds).
 _BACKUPS_TIMEOUT = 300.0
@@ -771,7 +772,7 @@ class Table:
             if not ttl.enabled:
                 # Before the indexes, so that it does not wait for their backfills.
                 if description.status != "ACTIVE":
-                    description = await self.wait_until_active()
+                    description = await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
                 await self.enable_time_to_live(definition.ttl_attribute)
                 changed = True
             elif ttl.attribute != definition.ttl_attribute:
@@ -783,7 +784,7 @@ class Table:
         in_progress = not description.active
         for index in missing:
             if in_progress:  # DynamoDB adds one index at a time
-                await self.wait_until_active()
+                await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
             try:
                 await self.add_index(index, billing=billing, wait=wait)
             except (ValidationError, LimitExceededError, ResourceInUseError):
@@ -796,7 +797,7 @@ class Table:
                     raise
                 await self.sync_with(definition, wait=wait)
                 if wait:  # as if this call had added the index
-                    await self.wait_until_active()
+                    await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
                 return True
             in_progress = not wait
             changed = True
@@ -813,7 +814,7 @@ class Table:
         Raises:
             ResourceNotFoundError: The table does not exist (unless ``missing_ok``).
             ResourceInUseError: DynamoDB still refused it after the table was active several times.
-            TransportError: The change in progress did not finish within the waiter's 300 seconds.
+            TransportError: The change in progress did not finish within an hour.
         """
         for attempt in range(_DELETE_ROUNDS):
             try:
@@ -834,7 +835,7 @@ class Table:
                     return  # deleted meanwhile
                 if description.status == "DELETING":  # by another caller
                     break
-                await self.wait_until_active()
+                await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
         if wait:
             await self.wait_until_deleted()
 
@@ -894,15 +895,19 @@ class Table:
         if table_class is not None:
             params["table_class"] = table_class
         output = await self.client.call("update_table", "UpdateTable", table=self.physical_name, **params)
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def add_index(
         self, index: IndexDefinition, *, billing: Billing | None = None, wait: bool = True
     ) -> TableDescription:
-        """Adds a global secondary index (DynamoDB backfills it from existing items).
+        """Adds a global secondary index (DynamoDB backfills it from existing items, in minutes to hours).
 
         Without ``billing``, the index of a provisioned table gets the table's capacity (unless the
         definition gives its own), since DynamoDB refuses an index without capacity there.
+
+        Raises:
+            TransportError: The index was still being added after an hour of waiting. DynamoDB goes on with it:
+                ``await table.wait_until_active(timeout=...)``.
         """
         if index.kind != "global":
             raise ValueError("only global secondary indexes can be added to an existing table")
@@ -923,7 +928,7 @@ class Table:
             attribute_definitions=sorted(attributes.items()),
             global_secondary_index_updates=[{"create": index.native(billing or Billing())}],
         )
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def delete_index(self, name: str, *, wait: bool = True) -> TableDescription:
         """Deletes a global secondary index."""
@@ -934,7 +939,7 @@ class Table:
             table_name=self.physical_name,
             global_secondary_index_updates=[{"delete": name}],
         )
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def time_to_live(self) -> TimeToLive:
         """The Time to Live state."""
@@ -1141,7 +1146,7 @@ class Table:
         *,
         billing: Billing | None = None,
         wait: bool = True,
-        timeout: float | timedelta = _RESTORE_TIMEOUT,
+        timeout: float | timedelta = _CHANGE_TIMEOUT,
     ) -> TableDescription:
         """Creates this table from a backup (the table must not exist).
 
@@ -1175,7 +1180,7 @@ class Table:
         *,
         at: datetime | None = None,
         wait: bool = True,
-        timeout: float | timedelta = _RESTORE_TIMEOUT,
+        timeout: float | timedelta = _CHANGE_TIMEOUT,
     ) -> TableDescription:
         """Restores this table into a new table ``target`` (a logical name).
 
