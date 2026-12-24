@@ -187,4 +187,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Windows' default loop shuts a connection down before it closes it, so it cannot reset one.
+    asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
