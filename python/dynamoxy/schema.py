@@ -119,7 +119,7 @@ class KeyTemplate:
     queries use to select the items of one entity type in a shared partition.
 
     The characters of the literal text that are not letters or digits (``#`` here) are the
-    template's :attr:`separators`. A text value of a field the template reads must not contain
+    template's :attr:`separators`. A text value (or list or map) of a field the template reads must not contain
     them: ``order_id="5#LINE#1"`` would render ``"ORDER#5#LINE#1"``, the key of another item. Such
     values are refused with :class:`dynamoxy.ValidationError` wherever the field's values are
     checked (native models' constructors, writes, updates and keys), before any request. A layout whose values must

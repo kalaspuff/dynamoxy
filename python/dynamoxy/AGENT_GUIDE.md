@@ -374,7 +374,7 @@ as text, `EVENT#10` before `EVENT#9`: pad numbers (`template="EVENT#{seq:08d}"`)
 are derived, never passed to the constructor, and are recomputed on every write, including
 `update()` of the fields they use. A template whose field is `None`, or a value its codec stores
 as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
-Text values of the fields a key template reads must not contain the template's separators (the
+Text values (and lists and maps) of the fields a key template reads must not contain the template's separators (the
 non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
 another item, so it raises `ValidationError` before any request. An item must store the fields a
 template uses, unless they are declared `field(from_key=True)` (section 9, existing layouts).

@@ -226,7 +226,7 @@ type still keeps other models out (`Order.sk >= "ORDER#2026"` would reach the pr
 ### Separators in values
 
 The characters of a template's own text that are not letters or digits (`#` in
-`"ORDER#{order_id}"`) are its separators, and the text values of the fields it reads must not
+`"ORDER#{order_id}"`) are its separators, and the text values (and the text of lists and maps) of the fields it reads must not
 contain them: `order_id="5#LINE#1"` would render the sort key of another item (a line of order 5),
 and a write would replace it. Such a value raises `ValidationError` before any request, wherever
 the field's values are checked: the constructor (of native models; a pydantic model's is
