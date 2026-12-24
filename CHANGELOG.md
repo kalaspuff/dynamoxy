@@ -37,6 +37,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   holds after a write is one rule now, in place of one for each case.
 - A value that is set back to the stored one after a `save()` was cut is stored by the next `save()` after an `update()` too: the item may hold the other one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
+- **An `update()` of an item that lacks a field with a default no longer deletes the derived attributes made of that field**
+  ([#526](https://github.com/kalaspuff/dynamoxy/issues/526)). When a field with a default is added to a model whose template uses it, the items stored before lack it, as do those
+  from which `remove()` took it. An `update()`, `patch()` or update in a transaction of another field of the template then removed the derived attribute without an error: an index on it lost the item,
+  and the value of a `unique` one was free for others. 0.9.1 has this. The template now gets what the item reads as, as in `save()`:
+  - A fixed default is rendered, and is not stored in its own field.
+  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attributes that are made of it, and with its guard item when it is `unique`. So is a missing `created_at()`.
+  - When the item lacks a required field of the template, `ItemDecodeError` is raised and nothing is written.
+  - An upsert of a loaded instance that fills in such a field renders the derived attributes of it.
+
+  **Look for damaged items if you added such a field.** They lack the derived attribute and, for a `unique` one, its guard item. `verify_unique()` does not report them, as no value is left to compare. A scan finds them:
+  `await users.scan().filter(User.label.not_exists()).all()` (a template with a field that is `None` leaves the attribute out rightly). Once no process of an
+  older version is left, `await users.rewrite(lambda user: user)` or a `save()` of the item writes both again. It raises `UniqueConstraintError` for an item
+  whose value another one has taken since: `on_error=` collects those, and you decide which item keeps it.
 
 ## [0.10.0] - Unreleased
 

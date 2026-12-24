@@ -370,8 +370,10 @@ Key templates build keys from other fields (`partition_key(template="CUSTOMER#{c
 `field(template="STATUS#{status}")`; section 9 shows them in a shared table). Keys sort
 as text, `EVENT#10` before `EVENT#9`: pad numbers (`template="EVENT#{seq:08d}"`). Templated fields
 are derived, never passed to the constructor, and are recomputed on every write, including
-`update()` of the fields they use. A template whose field is `None`, or a value its codec stores
-as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
+`update()` of the fields they use. A field with a default that an older item lacks is rendered as
+its default (an update stores it only when each read would make another one, such as `uuid4`). A
+template whose field is `None`, or a value its codec stores as no attribute, stores no attribute at
+all (the item stays out of sparse indexes keyed on it).
 Text values (and lists and maps) of the fields a key template reads must not contain the template's separators (the
 non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
 another item, so it raises `ValidationError` before any request. Always put one between two values:

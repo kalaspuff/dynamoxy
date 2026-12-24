@@ -665,3 +665,15 @@ async def test_what_a_before_update_hook_assigns_is_stored_by_the_next_save(
     assert (await stored(users)).city == "from the hook"
     await users.update(user, Stamped.city.set("from the update"))
     assert (user.city, (await stored(users)).city) == ("from the update", "from the update")
+
+
+async def test_an_update_of_a_part_goes_on_when_the_item_holds_the_assigned_value(client: dynamoxy.Client) -> None:
+    """The ``save()`` that was cut stored it, and another writer wrote the item since."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user, cut = await created(users), Cut(client)
+    user.logins = 5
+    await cut.after(users.save(user))
+    await users.update(Profile.user_id.eq(user.user_id), Profile.city.set("Oslo"))
+    await users.update(user, Profile.logins.add(1))
+    assert (user.logins, user.city) == (6, "Oslo")

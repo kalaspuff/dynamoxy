@@ -2258,7 +2258,9 @@ async def test_a_versioned_put_answered_after_a_newer_item_leaves_the_instance_b
     tally.views = 5
     saved = await answers.hold("PutItem", getattr(tallies, write)(tally))
     await refreshed()
+    tally.views = 5
     await saved()
+    assert dynamoxy.changes(tally) == []  # it stored that
     with pytest.raises(dynamoxy.VersionConflictError):
         await tallies.save(tally)
     with pytest.raises(dynamoxy.VersionConflictError):  # nor does a put(), which checks no version
@@ -2286,3 +2288,89 @@ async def test_an_answer_that_an_instance_behind_does_not_take_ends_the_change_t
     await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (stored.views, stored.clicks) == (6, 8)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_was_assigned_before_a_late_answer_of_a_put_stays_a_change(client: dynamoxy.Client) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 5
+    saved = await answers.hold("PutItem", tallies.save(tally))
+    await tallies.update(tally, Tally.clicks.add(1))
+    tally.views = 6
+    await saved()
+    assert (tally.views, tally.clicks) == (6, 1)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (6, 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_late_answer_of_a_put_does_not_end_that_the_instance_is_behind(client: dynamoxy.Client) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.clicks = 3
+    first = await answers.hold("PutItem", tallies.save(tally))
+    tally.views = 5
+    second = await answers.hold("PutItem", tallies.save(tally))
+    await tallies.update(Tally.tally_id.eq("t1"), Tally.views.set(9))
+    await tallies.refresh(tally)
+    await second()  # both changed views
+    await first()  # clicks only, as the instance holds them
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="was not sent"):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert (tally.views, tally.clicks) == (9, 3)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_a_read_gave_during_an_update_is_no_change(client: dynamoxy.Client) -> None:
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    updated = await answers.hold("UpdateItem", tallies.update(tally, VersionedTally.views.set(5)))
+    await tallies.update(VersionedTally.tally_id.eq("t1"), VersionedTally.views.set(9))
+    await tallies.refresh(tally)
+    await updated()
+    assert dynamoxy.changes(tally) == []
+    with pytest.raises(dynamoxy.VersionConflictError):  # the older item, with its version
+        await tallies.save(tally)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_answer_to_an_instance_that_fell_behind_ends_the_change_that_it_replaced(
+    client: dynamoxy.Client,
+) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 5
+    saved = await answers.hold("PutItem", tallies.save(tally))
+    await tallies.update(tally, Tally.views.set(9))
+    tally.clicks = 3
+    replaced = await answers.hold("UpdateItem", tallies.update(tally, Tally.clicks.set(8)))
+    await saved()  # both changed views
+    await replaced()
+    assert dynamoxy.changes(tally) == []
+    await tallies.update(tally, Tally.views.add(1))
+    assert (tally.views, tally.clicks) == (10, 8)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_values_assigned_before_and_during_an_update_stay_changes(client: dynamoxy.Client) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.clicks = 3
+    updated = await answers.hold("UpdateItem", tallies.update(tally, Tally.views.set(5)))
+    tally.views = 6
+    await updated()
+    assert (tally.views, tally.clicks) == (6, 3)
+    updated = await answers.hold("UpdateItem", tallies.update(tally, Tally.views.set(5)))
+    tally.views = 0
+    await updated()
+    tally.views = 6
+    updated = await answers.hold("UpdateItem", tallies.update(tally, Tally.views.set(5)))
+    tally.views = 5  # what the item held before it, and holds now
+    await updated()
+    assert [str(action.path) for action in dynamoxy.changes(tally)] == ["clicks"]
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (5, 3)

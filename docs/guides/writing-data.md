@@ -206,6 +206,14 @@ each time, as may a factory that takes the values of other fields
 (`default_factory=lambda values: ...`, of native and pydantic models). Set a value instead, or
 declare a fixed default with `default=`.
 
+An update of an item that lacks a field with a default (stored before the model had it) renders the
+derived attributes that use the field from the default, as `save()` does. A fixed default stays out
+of the item: an update stores what its actions name. A default that each read makes anew, and a
+missing `created_at()`, is stored with them, so that the item goes on reading the value that its key
+has. When another writer stores the field meanwhile, the update is made again with that value (or is
+a `VersionConflictError`, for an instance with a `version()`). An item that lacks a required field
+of the template raises `ItemDecodeError`, and nothing is written.
+
 `increment()`, `decrement()` and arithmetic (`User.score + 5`) check their operand against the
 field: an `int` field takes integers (`User.visits.increment(0.5)` raises `ValidationError`), a
 `timedelta` field durations.
