@@ -1495,7 +1495,7 @@ async def test_a_field_assigned_while_a_put_is_planned_again_is_stored_by_the_ne
     assert (stored.views, stored.clicks, stored.name) == (1, 2, "first")
 
 
-@pytest.mark.parametrize("between", ["nothing", "update", "save"])
+@pytest.mark.parametrize("between", ["nothing", "update", "save", "save while it reads"])
 async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_the_next_save(
     client: dynamoxy.Client, between: str
 ) -> None:
@@ -1511,6 +1511,10 @@ async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_th
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         nonlocal attempts, nested
+        if attempts == 1 and not nested and request.operation == "GetItem" and between == "save while it reads":
+            nested = True
+            await tallies.save(held)
+            nested = False
         if nested or request.operation != "TransactWriteItems":
             return await call_next(request)
         attempts += 1
@@ -1537,6 +1541,6 @@ async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_th
     stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
     assert (stored.name, stored.clicks, stored.views) == (
         "third",
-        5 if between == "save" else 9,
+        5 if between.startswith("save") else 9,
         7 if between == "update" else 0,
     )

@@ -2416,7 +2416,8 @@ class Repository[M]:
         """
         if first.called is None or again.called is None:
             return
-        if again.planned_on is first.planned_on and again.base is first.base:
+        state = self.schema.state(again.owner)  # as it is now: a save() may have been answered while the plan read
+        if state is None or (state.reads is first.planned_on and state.last is first.base):
             again.called = first.called
             return
         for name in self._unsaved(self._copied_values(again.owner)):
