@@ -456,7 +456,7 @@ class MemberActor(Actor):
     """Creates, saves, updates and deletes versioned members with unique emails, by instance.
 
     Nobody else writes them, so a conflict is wrong: it would be with the actor's own write, which
-    the instance settles (ADR 0044, 0046) unless more are pending than it keeps.
+    the instance settles (ADR 0044, 0046) unless as many are pending as it keeps.
     """
 
     PENDING = _PENDING_WRITES
@@ -488,7 +488,7 @@ class MemberActor(Actor):
         """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``."""
         life = self.life
         before = {*life.may, (member.email, member.name)}
-        conflicts = (dynamoxy.VersionConflictError,) if life.unsettled > self.PENDING else ()
+        conflicts = (dynamoxy.VersionConflictError,) if life.unsettled >= self.PENDING else ()
         outcome = await self.call(what, make, *conflicts, write=True)
         life.calls.append(f"{self.calls[-1]} -> {(member.email, member.name)}")
         if isinstance(outcome, Refused):
