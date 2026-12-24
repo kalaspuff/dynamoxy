@@ -245,6 +245,9 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. So it is with an event loop
   whose futures have methods in Python, in which a handler may run: the call was lost, and its caller waited for good. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.
+- **A transaction of more than 200 steps is refused before it reads anything.** Its deletes and updates by key of models with `unique` fields read their items one after the
+  other before the limit of 100 operations was checked, so a client whose list of ids reached a transaction could make a request of 10,000 ids cost as many
+  reads, and fail. 0.9.1 and earlier have this: there, check the length of the list first.
 - An index that several models of one table declare keeps the `throughput=` that one of them gives, in whatever order they come. It was lost when a
   model without one came last.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.

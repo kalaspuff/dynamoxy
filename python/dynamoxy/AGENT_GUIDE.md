@@ -43,7 +43,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
    session, never from a key or cursor; give a web API's client a `cursor_secret` (section 4,
-   "Pagination"); allowlist attribute names. dynamoxy logs no item contents, and its error
+   "Pagination"); allowlist attribute names; cap the length of lists of ids and filters. dynamoxy logs no item contents, and its error
    messages leave out keys, values and the keys of maps (`.<key 1>` names a map's member;
    `error.key`, `error.value` and `FieldError.value` hold
    them). A `unique=True` value is stored in its guard item's key (section 6), which exports,
@@ -374,7 +374,8 @@ are derived, never passed to the constructor, and are recomputed on every write,
 as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
 Text values (and lists and maps) of the fields a key template reads must not contain the template's separators (the
 non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
-another item, so it raises `ValidationError` before any request. An item must store the fields a
+another item, so it raises `ValidationError` before any request. Always put one between two values:
+`"T{tenant}U{user}"` renders one key for different pairs, and nothing refuses that. An item must store the fields a
 template uses, unless they are declared `field(from_key=True)` (section 9, existing layouts).
 
 ### Pydantic models
