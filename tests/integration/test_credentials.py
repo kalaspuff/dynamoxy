@@ -239,10 +239,12 @@ async def test_failures_say_what_to_do_and_no_secret(
             assert SECRET not in text
             assert "{" not in text, "no dump of Rust structures"
             assert "\n" not in text
-        # Nothing was sent, so nothing is left to settle: the next save is an ordinary one.
         assert not dynamodb.requests
-        environment.setenv("AWS_ACCESS_KEY_ID", "AKIANOW")
-        environment.setenv("AWS_SECRET_ACCESS_KEY", "now")
+    # Nothing was sent, so nothing is left to settle: the next save is an ordinary one. By a new client, as
+    # this one keeps the environment that it connected in.
+    environment.setenv("AWS_ACCESS_KEY_ID", "AKIANOW")
+    environment.setenv("AWS_SECRET_ACCESS_KEY", "now")
+    async with connect(dynamodb, timeout=30) as client:
         await client.model(Note).save(note)
         assert dynamodb.requests == ["DynamoDB_20120810.PutItem"]
 

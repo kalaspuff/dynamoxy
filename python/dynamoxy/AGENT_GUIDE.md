@@ -1650,7 +1650,8 @@ provides credentials wins:
   there, not when the client is created.
 - Expiring credentials are renewed about 15 minutes ahead (halfway for shorter lifetimes) without holding up
   calls, and loaded again once when DynamoDB refuses them; don't write a refresh of your own or
-  recreate clients. `CredentialsError.retryable` is true when their source was slow or down (nothing was sent: answer 503).
+  recreate clients. A client keeps the identity it connected with: changing `os.environ` (`AWS_PROFILE`, keys) affects new
+  clients only; use `profile=` for several accounts in one process. `CredentialsError.retryable` is true when their source was slow or down (nothing was sent: answer 503).
 - Region: `region=`, else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the profile's `region`,
   else EC2 instance metadata. None found → `ConfigurationError` on connect, except with
   `endpoint_url`, where `us-east-1` is used.

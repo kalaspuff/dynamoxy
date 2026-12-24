@@ -59,6 +59,12 @@ send and expensive to handle), or code that runs in the build of the wheels (the
 - **Credentials stay hidden.** `Credentials` and the core's configuration hide secrets in
   `repr()`; `endpoint_url` must be `http://` or `https://` and may not hold credentials. TLS
   certificates are always verified; there is no option to turn that off.
+- **A client never becomes somebody else.** Renewing credentials takes new keys, not a new identity: the environment counts as it
+  was when the client connected, and credentials from another source, role or account than the first ones are not used,
+  whatever `os.environ` and the AWS files say by then. The client works on with the credentials it has, and fails with a
+  `CredentialsError` once they have expired, rather than read or write a table of the same name in another account. One case it
+  cannot tell: a tool that writes another account's keys into the same profile, without `aws_account_id`. Give each
+  account a profile of its own ([how it works](../adr/0063-credentials-are-renewed-ahead-by-no-call.md)).
 - **Built in the open.** Wheels are built and published from this repository's workflows, with
   actions pinned to commits, no cache shared with other runs, PyPI trusted publishing, and build
   provenance attestations; dependencies are audited daily.

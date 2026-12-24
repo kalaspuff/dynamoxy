@@ -51,7 +51,23 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
 * **Credentials of EC2 instance metadata outlast their expiry** while the service does not answer, and expired ones that a
   source hands out are used, and asked for again after 10 seconds: DynamoDB decides. The AWS SDKs call this
   static stability.
-* **A chain for each load**, which reads the files anew. Its requests to link-local addresses, the
+* **A renewal changes the credentials of a client, never its identity.** What says who the client is comes from
+  when it connected; what a tool or a service renews is read at each load:
+
+  | A load goes by | A renewal takes |
+  | --- | --- |
+  | Every `AWS_*` variable and the home directory: `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_ROLE_ARN`, the paths of token files, the container's URI and token, keys, the endpoints of STS and SSO | as it was when the client connected |
+  | The settings of the profile, and of its `source_profile`, that say whose credentials it gives: role, external ID, source, SSO session, account and role, `credential_process` | must be what they were at the first load |
+  | The keys in the profile files, the token files, the SSO token cache | anew |
+  | What the container endpoint, the metadata service, STS, SSO or the command answers | anew |
+  | The link of the chain (environment, profile, web identity, container, instance) and the account, when both credentials state one | must be those of the first credentials |
+
+  A load that finds something else fails as if the source were away: it is transient, calls go on with the credentials in
+  hand, and the error after their expiry says what changed. A new client is who the environment and the files
+  say then. A `credential_process` inherits the environment, so when that has changed the shell sets the variables
+  back before it runs the command; a variable that holds a secret would show in the list of processes, so
+  the load is refused then.
+* **A chain for each load**, which reads the files anew, once, so that what is checked is what the SDK uses. Its requests to link-local addresses, the
   IPv6 addresses of the metadata services and this host pass by `HTTP_PROXY` and `HTTPS_PROXY`.
 
 ## Alternatives
@@ -60,9 +76,18 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
 * A background timer: renews for an idle client too, and has to be stopped in every way a process can end.
   Most of what it would save is one wait after a long idle time.
 * Retrying a refusal with static credentials: nothing would be different.
+* Keeping only the name of the profile and the link of the chain: another `AWS_CONFIG_FILE`, `AWS_ROLE_ARN` or container
+  URI, or another role in the same profile, would still make a client somebody else.
+* Asking STS who the credentials are (`GetCallerIdentity`): one more request that can fail, and that a network
+  without a route to STS cannot make.
 
 ## Consequences
 
+* One process can have clients of several identities, also when it changes `os.environ` between them. A client no longer
+  notices new keys in the environment: 0.9.1 read them every 15 minutes, as the SDK does.
+* Keys that a tool writes into the same profile are taken for the same identity, whoever they belong to, unless both
+  versions name an `aws_account_id`: nothing else in the file tells.
+* `aws-config` is built with its feature `test-util`, the only way to give its loader an environment.
 * A source can be down for most of the last 15 minutes of its credentials (half of a short lifetime) without
   any call noticing. Nothing reports a failed load before the credentials expire.
 * A timeout while waiting for credentials is a `CredentialsError` that names the source, where it was a

@@ -25,6 +25,7 @@ use tokio::time::Instant;
 
 use super::credentials::{LoadFailure, Source};
 use super::errors::cause;
+use super::identity::{Basis, Environment, Keeper};
 
 /// The limit of one request to STS or SSO, which the SDK sends up to three times: it has none of
 /// its own for a service that accepts the connection and never answers. (The requests to the
@@ -212,9 +213,12 @@ impl HttpConnector for ProviderConnector {
     }
 }
 
-/// The SDK's default chain: environment, profile, web identity, container, instance metadata.
+/// The SDK's default chain: environment, profile, web identity, container, instance metadata. For a client
+/// that stays who it is ([`super::identity`]).
 #[derive(Debug)]
 pub struct Chain {
+    pub environment: Environment,
+    pub identity: Keeper,
     pub region: Option<Region>,
     pub profile: Option<String>,
     pub http: ProviderHttp,
@@ -228,11 +232,14 @@ impl Source for Chain {
     // every later one fails with "initialization error already taken"
     // (`profile::cell::ErrorTakingOnceCell`), so a role's credentials were never renewed.
     async fn load(&self, exchange: &Exchange, worked: bool) -> Result<Credentials, LoadFailure> {
+        let basis = Basis::read(&self.environment, self.profile.as_deref()).await;
         let http = ProviderHttp { exchange: exchange.clone(), ..self.http.clone() };
         let mut loader = aws_config::defaults(super::behavior_version())
             .retry_config(RetryConfig::standard())
             .timeout_config(TimeoutConfig::builder().operation_attempt_timeout(ATTEMPT_TIMEOUT).build())
-            .http_client(http);
+            .http_client(http)
+            .env(self.environment.env())
+            .profile_files(basis.files.files());
         if let Some(region) = &self.region {
             loader = loader.region(region.clone());
         }
@@ -246,12 +253,16 @@ impl Source for Chain {
         // A hanging `credential_process` is left running when the load is given up: the SDK does not
         // kill it (aws-config 1.13, `credential_process.rs`: no `kill_on_drop`), and does not tell
         // its process id.
-        provider.provide_credentials().await.map_err(|error| explain(&error, exchange.asked().as_ref(), worked))
+        let loaded = provider.provide_credentials().await;
+        let credentials = loaded.map_err(|error| explain(&error, exchange.asked().as_ref(), worked))?;
+        self.identity.check(&credentials, basis)?;
+        Ok(credentials)
     }
 }
 
 const NONE: &str = "no source provides any: neither the environment variables, nor a profile of the shared AWS \
-                    files, nor a web identity, container or EC2 instance role (configure one, or pass credentials=)";
+                    files, nor a web identity, container or EC2 instance role (configure one and create a new \
+                    client, or pass credentials=)";
 
 /// The errors of `error`'s chain, itself first.
 fn chain<'a>(error: &'a (dyn StdError + 'static)) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
@@ -320,7 +331,8 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
     }
     if let Some(text) = says("ProfileFile provider could not be built: ") {
         let problem = text.rsplit("could not be built: ").next().unwrap_or_default();
-        return failure(format!("the AWS profile cannot be used: {}", shortened(problem)), false);
+        // A tool may be writing the file: transient, if it was fine before.
+        return failure(format!("the AWS profile cannot be used: {}", shortened(problem)), worked);
     }
     if says("ECS provider").is_some() {
         return failure(
