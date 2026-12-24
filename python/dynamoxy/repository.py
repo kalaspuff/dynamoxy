@@ -307,20 +307,22 @@ class _Before:
         self.state = copy.copy(state)
         self.state.reads, self.state.forgotten = state.reads, state.forgotten
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
-        self.settled: tuple[object, dict[str, Any]] | None = None
+        self.settled: tuple[object, dict[str, Any] | None, dict[str, Any]] | None = None
 
     def settle(self, instance: Any, state: ModelState) -> None:
         """Notes the values that ``instance`` was given, before the call's own write is sent."""
-        self.settled = state.reads, _held_values(self.schema, instance)
+        self.settled = state.reads, state.last, _held_values(self.schema, instance)
 
     def restore(self, instance: Any, state: ModelState) -> None:
         """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes.
 
         A field that another task assigned since :meth:`settle` keeps that value: it is stored by the next write.
-        Not once another item was read into the instance: its values are no assignments.
+        Not once another call was answered: what it gave the instance is no assignment.
         """
         now = _held_values(self.schema, instance)
-        settled = self.settled[1] if self.settled is not None and self.settled[0] is state.reads else now
+        reads, last, settled = self.settled if self.settled is not None else (MISSING, None, now)
+        if reads is not state.reads or last is not state.last:
+            settled = now
         for name in self.schema.fields:
             if now.get(name, MISSING) is not settled.get(name, MISSING):
                 continue

@@ -1747,3 +1747,37 @@ async def test_two_calls_that_settle_one_cut_write_leave_a_versioned_instance_th
     with pytest.raises(asyncio.CancelledError):
         await saving
     assert (tally.clicks, tally.version) == held
+
+
+async def test_a_cut_settling_leaves_no_version_of_a_batch_put_that_was_deleted_since(
+    client: dynamoxy.Client, tables: None
+) -> None:
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    before = tally.version
+    settled, deleted = asyncio.Event(), asyncio.Event()
+    puts = 0
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal puts
+        puts += request.operation == "PutItem"
+        if request.operation == "PutItem" and puts == 2:  # the save found the update, and writes on top of it
+            settled.set()
+            await deleted.wait()
+            raise asyncio.CancelledError
+        response = await call_next(request)
+        if request.operation == "UpdateItem":
+            raise asyncio.CancelledError
+        return response
+
+    client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.clicks.add(1000))
+    saving = asyncio.ensure_future(tallies.save(tally))
+    await asyncio.wait_for(settled.wait(), 10)
+    await tallies.batch_put([tally])
+    await tallies.delete(tally)
+    deleted.set()
+    with pytest.raises(asyncio.CancelledError):
+        await saving
+    assert (tally.clicks, tally.version) == (0, before)
