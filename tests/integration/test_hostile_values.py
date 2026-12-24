@@ -5,6 +5,7 @@ Each once raised something else than dynamoxy's own error, or quoted the value i
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator, Mapping
 from decimal import Decimal
 from typing import Any
@@ -17,6 +18,22 @@ from dynamoxy._core import item_size
 from dynamoxy.codecs import JsonCodec
 
 
+# How deep json goes depends on the Python version and the stack's size: these give up at 1,000 levels everywhere.
+def dumps(value: Any) -> str:
+    inner = value
+    for _ in range(1_000):
+        if not isinstance(inner, list):
+            return json.dumps(value)
+        inner = inner[0]
+    raise RecursionError("maximum recursion depth exceeded")
+
+
+def loads(text: str) -> Any:
+    if text.startswith("[" * 1_000):
+        raise RecursionError("maximum recursion depth exceeded")
+    return json.loads(text)
+
+
 class Tag(Document):
     label: Attr[str]
     color: Attr[str] = field(default="red")
@@ -27,7 +44,7 @@ class Note(Model, table="hostile-notes"):
     sk: Attr[str] = sort_key(default="NOTE")
     data: Attr[dynamoxy.JsonValue] = field(default=None)
     items: Attr[list[dynamoxy.JsonValue]] = field(default_factory=list)
-    text: Attr[Any] = field(default=None, codec=JsonCodec())
+    text: Attr[Any] = field(default=None, codec=JsonCodec(dumps=dumps, loads=loads))
     anything: Attr[Any] = field(default=None)
     amount: Attr[Decimal] = field(default=Decimal(1))
     tag: Attr[Tag | None] = field(default=None)
@@ -49,7 +66,7 @@ NAN = Decimal("NaN918273645")
 REFUSED: list[tuple[str, Any, str]] = [
     ("data", nested(5_000), "nested too deeply"),
     ("items", [nested(5_000)], "nested too deeply"),
-    ("text", nested(200_000), "nested too deeply"),
+    ("text", nested(5_000), "nested too deeply"),
     ("amount", NAN, "cannot store NaN"),
     ("amount", "sNaN918273645", "cannot store NaN"),
     ("tag", {"label": "x", "a@b": 1}, "'a@b' is not a field of Tag"),
@@ -92,7 +109,7 @@ async def test_json_text_nested_too_deeply_is_an_item_that_does_not_decode(clien
     await client.create_tables(Note)
     notes = client.model(Note)
     await notes.put(Note(note_id="good", text=[1]))
-    deep = "[" * 100_000 + "]" * 100_000
+    deep = "[" * 5_000 + "]" * 5_000
     await client.table("hostile-notes").put({"note_id": "deep", "sk": "NOTE", "text": deep})
     with pytest.raises(dynamoxy.ItemDecodeError, match="text"):
         await notes.get(Note.note_id.eq("deep"), Note.sk.eq("NOTE"))
