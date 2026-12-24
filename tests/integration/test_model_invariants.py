@@ -639,7 +639,7 @@ class MemberMachine(InvariantMachine):
                 return
             raise AssertionError("refresh() of a missing item should raise ItemNotFoundError")
         self.run(self.repository.refresh(member))
-        held.pending = []  # it holds the item as stored: nothing of its own is pending (ADR 0046)
+        held.pending, held.behind = [], ""  # it holds the item as stored: nothing of its own is pending (ADR 0046)
         assert values_of(member) == self.reference[member.member_id]
         stored = self.run(self.repository.get(self.model.member_id.eq(member.member_id), consistent=True))
         assert as_dict(stored) == as_dict(member)

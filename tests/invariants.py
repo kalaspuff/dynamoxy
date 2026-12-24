@@ -142,7 +142,7 @@ def is_partial(instance: Any) -> bool:
 
 
 def is_behind(instance: Any) -> bool:
-    """Whether ``instance`` refuses to be saved until it is read again (see :meth:`InvariantMachine.falls_behind`)."""
+    """Whether ``instance`` says that it must be read again before it is saved: :attr:`Held.behind` says why."""
     state = dynamoxy.schema_of(type(instance)).state(instance) if instance is not None else None
     return state is not None and state.behind
 
@@ -226,6 +226,9 @@ class Held:
     # create/put/save or an update that finds the item one left stored, a delete that finds the
     # item gone.
     pending: list[Pending] = dataclasses.field(default_factory=list)
+    # Why it refuses to be saved until it is read again (ADR 0066): "unread" (an update of it was answered, and cut
+    # before its item was read back) or "changes" (they are not made from its item).
+    behind: str = ""
 
     @property
     def partial(self) -> bool:
@@ -453,7 +456,7 @@ class InvariantMachine(RuleBasedStateMachine):
         self, operation: Operation, reference: Reference, versions: Versions, *, settling: str | None = None
     ) -> Outcome:
         """The expected outcome; ``settling`` (see :meth:`settling`) when it settles an earlier write."""
-        if any(step.kind in ("put", "save") and is_behind(step.instance) for step in operation.steps):
+        if any(step.kind in ("put", "save") and step.held is not None and step.held.behind for step in operation.steps):
             predicted = operation.predict(reference, versions, self.valid)
             errors = predicted.errors if isinstance(predicted, Fails) else ()
             return Fails((*BEHIND.errors, *errors), BEHIND.why)
@@ -1003,7 +1006,15 @@ class InvariantMachine(RuleBasedStateMachine):
 
         return cancel
 
-    async def settle(
+    async def settle(self, operation: Operation, *args: Any, **options: Any) -> None:
+        """Checks what ``operation`` did (:meth:`_settle`), and which instances may be saved after it."""
+        await self._settle(operation, *args, **options)
+        for step in operation.steps:
+            if step.held is not None:
+                expected = step.held.behind
+                assert is_behind(step.instance) == bool(expected), f"{step!r}: may it be saved, as {expected!r} says?"
+
+    async def _settle(
         self,
         operation: Operation,
         expected: Outcome,
@@ -1171,23 +1182,45 @@ class InvariantMachine(RuleBasedStateMachine):
             return self.kept(step, (entry, found, *found.made_on))
         return self.kept(step, (entry,))
 
-    def falls_behind(self, operation: Operation, step: Any, item: Mapping[str, Any]) -> bool:
-        """Whether a change stays in the instance of a step on top of an ``item`` that it was not made on (ADR 0066).
+    def falls_behind(self, operation: Operation, step: Any, item: Mapping[str, Any], settled: str | None) -> str:
+        """Whether an answered step leaves changes in its instance that are not made from its ``item`` (ADR 0066).
 
         The update of an instance that holds no version checks none: another writer may have changed the field since.
+        Without a version nothing ever checks it. Such a change stays one until it is replaced or stored.
         """
+        if step.kind != "update":
+            return ""
+        now = self.read_as(step, item)
+        changes = {name: value for name, value in self.changes(operation, step, settled).items() if value != now[name]}
+        if step.held is not None and step.held.behind == "changes":
+            return "changes" if changes else ""
         holding = self.holdings[id(step)]
         schema = schema_of(type(step.instance))
-        if step.kind != "update" or schema.version_field is None:
-            return False
-        if holding.base is None or self.entry_of(step).checked:
-            return False
-        was, now = self.read_as(step, holding.base), self.read_as(step, item)
-        return any(
-            was[name] != now[name]
-            for name in self.changes(operation, step, None)
-            if holding.read is None or schema.fields[name].attribute in holding.read
-        )
+        if holding.read is not None:
+            changes = {name: v for name, v in changes.items() if schema.fields[name].attribute in holding.read}
+        if schema.version_field is None:
+            theirs = any(not self.is_own(step, name, now[name]) for name in changes)
+        else:
+            checked = settled is not None or holding.base is None or self.entry_of(step).checked
+            theirs = not checked and any(holding.was[name] != now[name] for name in changes)
+        return "changes" if theirs else ""
+
+    def is_own(self, step: Any, name: str, stored: Any) -> bool:
+        """Whether the instance of a step was given the ``stored`` value of a field, or a write of it may have left it."""
+        holding = self.holdings[id(step)]
+        values = [holding.was[name]] if holding.base is not None else []
+        found = [one for write in step.held.pending for one in (*write.made_on, write)] if step.held is not None else []
+        for write in found:
+            if write.sets is None:
+                values.append(write.then[name])
+            elif name in write.sets:
+                chosen = [action for action in write.call[0] if action.attribute == name]
+                for value in list(values) if name in write.partly else [None]:
+                    fields = self.values_from(step, {**holding.was, name: value})
+                    for action in chosen:
+                        fields = action.apply(fields)
+                    values.append(self.fields_of(fields)[name])
+        return stored in values
 
     async def check_cancelled(
         self, operation: Operation, snapshots: list[Any] | None, settled: str | None = None
@@ -1195,13 +1228,28 @@ class InvariantMachine(RuleBasedStateMachine):
         """After a cancellation: each instance is as it was, forgot its stored copy, or matches its item."""
         if snapshots is None:
             return
+        items, _ = await self.items()
         steps = [step for step in operation.steps if step.instance is not None]
         for step, instance, snapshot in zip(steps, operation.instances, snapshots, strict=True):
             if self.snapshot(instance) == snapshot or (as_dict(instance) == snapshot[0] and not instance.is_loaded):
+                if (
+                    step.kind == "update"
+                    and self.cancel_answered
+                    and step.held is not None
+                    and not is_partial(instance)
+                ):
+                    step.held.behind = step.held.behind or "unread"
                 continue
             if step.kind == "delete":
                 assert not instance.is_loaded, f"{operation!r} cancelled: {instance!r} changed: {snapshot}"
+                if step.held is not None:
+                    step.held.behind = ""
                 continue
+            if step.held is not None:
+                step.held.behind = self.falls_behind(operation, step, items[step.key], settled)
+                if step.kind == "update" and self.versioned and self.cancel_answered and not operation.transaction:
+                    # It holds what the update left of the item read before, which another writer may have changed.
+                    step.held.behind = step.held.behind or "unread"
             stored = await self.read_back(step)
             assert stored is not None, f"{operation!r} cancelled: {instance!r} changed, and its item is gone"
             assert as_dict(instance) == as_dict(stored) | self.changes(operation, step, settled), (
@@ -1259,14 +1307,16 @@ class InvariantMachine(RuleBasedStateMachine):
             instance, (snapshot, _) = next(instances)
             if step.kind == "delete":
                 assert not instance.is_loaded, f"{step!r}: a deleted instance is no longer loaded"
+                if step.held is not None:
+                    step.held.behind = ""
                 continue
             stored = await self.read_back(step)
             assert stored is not None
             mine, theirs = as_dict(instance), as_dict(stored) | self.changes(operation, step, settled)
             assert mine == theirs, f"{step!r}: the instance {mine} differs from its item and its changes {theirs}"
             assert instance.is_loaded
-            behind = settled is None and after is not None and self.falls_behind(operation, step, after)
-            assert is_behind(instance) == behind, f"{step!r}: whether the instance may be saved"
+            if step.held is not None:
+                step.held.behind = self.falls_behind(operation, step, after, settled) if after is not None else ""
             if self.versioned and snapshot["created_at"] is not None and step.kind != "create":
                 assert instance.created_at == snapshot["created_at"], f"{step!r} changed created_at"
 
