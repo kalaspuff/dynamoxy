@@ -8,3 +8,6 @@ Session 1257 ran it with 0.9.1 as "old" (PyPI, in /tmp/up/old): build_new.sh, pa
 instance, delete_many() where the version has it, two updates of one instance at once) work with 0.9.1 and later. New: sealed.py (sealed and
 segment cursors, alternating versions), api.py (public API of both), claims010.py and notes010.py (statements of the 0.10.0 changelog run on both).
 CUTC=1 counts cut updates of an unversioned instance twice in both versions, as documented.
+release_check.sh repeats all checks of session 1257 on a commit (parts: setup upgrade suites apps long hostile fuzz probe packages stop); its first lines say how to start.
+apps/: the six applications that agents built from the guide alone, with their notes, and a fuzzer for each (fuzz_*.py SEED SECONDS: "bad 0").
+fuzz_import reports products as WRONG REPORT whose write was answered late, and fuzz_stock "NOT THE LAST" for a file that repeats a delivery id: both are decisions of those applications.
