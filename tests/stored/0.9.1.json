@@ -1,0 +1,2241 @@
+{
+ "cursors": {
+  "index": "eyJnc2kxcGsiOnsiUyI6IlNUQVRVUyNyZWQifSwiZ3NpMXNrIjp7IlMiOiIyMDI2LTAxLTAyVDAzOjA0OjA1LjY3ODkwMSswMDowMHwxLjUifSwicGsiOnsiUyI6IkNVU1RPTUVSI2MxIn0sInNrIjp7IlMiOiJPUkRFUiMyMDI2LTAxIzAwMDAwNyJ9fQ",
+  "query": "eyJuYW1lIjp7IlMiOiJuIn0sIm51bWJlciI6eyJOIjoiNCJ9fQ",
+  "scan": "eyJuYW1lIjp7IlMiOiJuIn0sIm51bWJlciI6eyJOIjoiNCJ9fQ",
+  "sealed index": "AcMmR9XlhqjgfLtK5mRK7m_Gf8Z2gYp0w2XHteVKotkQzABAqHhMhs_sHChJpwIjXAEEcdrv7nqBeMcu30yWOs2-2Fs66hgGSSycYmZxAqjtQYjANxU-5Nn4Llrr0y88aHj0JD7l3s6FPAJS6bYPfYLQIWDsSMT5qarATGeujQIhqe7LVjuOkZlLdas5aP8B2XfnJEc2kLyP9ubeceCAX4tqyGTjy1mG8Cdj",
+  "sealed query": "AeJkFOGDHXEq7YPLa50I01XdCta5PJ-Mh3Q-cuPAodgArqvGsYP8EANksKJJBnsCQT1AWEsSmjRR6jqrneGL35C4",
+  "sealed scan": "AQLmWzYfGoA5_8GO8NATUr0NPxtXLdV2fZwZ4cgdfnDB4hKcGPTHwwW_o_XSHO6jY8mOTWeq8lJWEOEWDH849kvc",
+  "sealed segment": "0 ASfMAfRT3I6Ka7QXI0bHl2GiPwFj6OEcmpDJ-f2ICkTn3GZnFMAvcGZa94OPtqaLmQ90_gnPKEkKWKyZptlXejWj",
+  "segment": "0 eyJrZXkiOnsibmFtZSI6eyJTIjoibiJ9LCJudW1iZXIiOnsiTiI6IjEifX0sInNlZ21lbnQiOlswLDJdfQ"
+ },
+ "release": "0.9.1",
+ "samples": [
+  "account",
+  "account with every value",
+  "any",
+  "choices",
+  "collections",
+  "customer",
+  "customer without email",
+  "defaults",
+  "documents",
+  "extra",
+  "first times",
+  "large numbers",
+  "last times",
+  "order",
+  "order outside the index",
+  "person",
+  "person with a long value",
+  "person with every value",
+  "plan",
+  "reading",
+  "remark",
+  "round",
+  "scalars",
+  "small numbers",
+  "tick",
+  "times"
+ ],
+ "tables": {
+  "accounts": [
+   {
+    "_attribute": {
+     "S": "handle"
+    },
+    "_owner": {
+     "M": {
+      "account_id": {
+       "S": "a1"
+      },
+      "sk": {
+       "S": "V#0000"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "account_id": {
+     "S": "_unique#Account#handle#h1"
+    },
+    "sk": {
+     "S": "_unique"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "handle"
+    },
+    "_owner": {
+     "M": {
+      "account_id": {
+       "S": "a2"
+      },
+      "sk": {
+       "S": "V#0012"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "account_id": {
+     "S": "_unique#Account#handle#h2"
+    },
+    "sk": {
+     "S": "_unique"
+    }
+   },
+   {
+    "_wid": {
+     "S": "b0944e0ae36c3ce4"
+    },
+    "account_id": {
+     "S": "a2"
+    },
+    "address": {
+     "M": {
+      "codes": {
+       "L": [
+        {
+         "N": "1"
+        }
+       ]
+      },
+      "since": {
+       "S": "2026-01-02T03:04:05.678901+00:00"
+      },
+      "street": {
+       "S": "s"
+      }
+     }
+    },
+    "addresses": {
+     "M": {
+      "home": {
+       "M": {
+        "codes": {
+         "L": []
+        },
+        "street": {
+         "S": ""
+        }
+       }
+      }
+     }
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.153774Z"
+    },
+    "credit": {
+     "N": "10.1"
+    },
+    "expires": {
+     "N": "1767323045"
+    },
+    "handle": {
+     "S": "h2"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "loose": {
+     "M": {
+      "known": {
+       "N": "1"
+      }
+     }
+    },
+    "nickname": {
+     "S": "nick"
+    },
+    "number": {
+     "N": "12"
+    },
+    "revision": {
+     "S": "a8cda8b4fe842bf5"
+    },
+    "settings": {
+     "S": "{\"a\":null,\"b\":1}"
+    },
+    "sk": {
+     "S": "V#0012"
+    },
+    "stored-as": {
+     "N": "9"
+    },
+    "tags": {
+     "L": [
+      {
+       "S": "a"
+      },
+      {
+       "S": "b"
+      }
+     ]
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.153774+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "c1e7c0b2f5c04864"
+    },
+    "account_id": {
+     "S": "a1"
+    },
+    "addresses": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.153338Z"
+    },
+    "credit": {
+     "N": "0"
+    },
+    "handle": {
+     "S": "h1"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "nickname": {
+     "S": ""
+    },
+    "number": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "234c12ee54393d56"
+    },
+    "sk": {
+     "S": "V#0000"
+    },
+    "stored-as": {
+     "N": "3"
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.153338+00:00"
+    }
+   }
+  ],
+  "everything": [
+   {
+    "_wid": {
+     "S": "0544e70cb0babe5f"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151499+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "999999999999999999999999999999999999990000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "10000000000000000000000000000000000001"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "6"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "150000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "revision": {
+     "S": "de0b37cbdce450ec"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151499+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "1ed93df28a2b11c2"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151605+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "-99999999999999999999999999999999999999"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "7"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "-0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    },
+    "revision": {
+     "S": "ff5ba0ce0dacfa8c"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151605+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "23d62e93e9b28db2"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "at": {
+     "S": "0001-01-01T00:00:00.000000+00:00"
+    },
+    "at_epoch": {
+     "N": "-62135596800"
+    },
+    "at_epoch_ms": {
+     "N": "-62135596800000"
+    },
+    "at_z": {
+     "S": "0001-01-01T00:00:00.000000Z"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151292+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "day": {
+     "S": "0001-01-01"
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "4"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "2d79c0a5808fc9d1"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151292+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "7481fdcfdd78e6b1"
+    },
+    "anything": {
+     "M": {
+      "i": {
+       "NS": [
+        "1",
+        "2"
+       ]
+      },
+      "l": {
+       "L": [
+        {
+         "N": "1"
+        },
+        {
+         "N": "2.5"
+        },
+        {
+         "S": ""
+        },
+        {
+         "B": ""
+        },
+        {
+         "BOOL": true
+        },
+        {
+         "M": {
+          "e": {
+           "M": {}
+          }
+         }
+        }
+       ]
+      },
+      "n": {
+       "NULL": true
+      },
+      "s": {
+       "SS": [
+        "x",
+        "y"
+       ]
+      }
+     }
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151834+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "M": {
+      "f": {
+       "N": "1.5"
+      },
+      "l": {
+       "L": [
+        {
+         "N": "1"
+        },
+        {
+         "N": "2.25"
+        }
+       ]
+      }
+     }
+    },
+    "integer": {
+     "N": "0"
+    },
+    "json_text": {
+     "S": "{\"a\":[1.5,null,{\"\\u00e9\":\"\\u2603\"}],\"z\":1}"
+    },
+    "json_value": {
+     "M": {
+      "a": {
+       "L": [
+        {
+         "N": "1"
+        },
+        {
+         "N": "2.5"
+        },
+        {
+         "NULL": true
+        },
+        {
+         "BOOL": true
+        },
+        {
+         "M": {
+          "b": {
+           "S": ""
+          }
+         }
+        }
+       ]
+      },
+      "big": {
+       "N": "1000000000000000000000000000000"
+      }
+     }
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "9"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "7b9f83e197fbfb68"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "union": {
+     "N": "1.1"
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151834+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "76a568831243bc60"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.150323+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "1"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "82440329ba399bbd"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.150323+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "a0e437ee5d6e1b6b"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "at": {
+     "S": "9999-12-31T23:59:59.999999+00:00"
+    },
+    "at_epoch": {
+     "N": "253402300799"
+    },
+    "at_z": {
+     "S": "9999-12-31T23:59:59.999999Z"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151402+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "day": {
+     "S": "9999-12-31"
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "5"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "c9e8d605e6797b69"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151402+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "c806fe3789cb69e0"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {
+      "#x.y": {
+       "N": "3"
+      },
+      "a": {
+       "N": "1"
+      },
+      "a b": {
+       "N": "2"
+      }
+     }
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151991+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "data_set": {
+     "BS": [
+      "YQ==",
+      "Yg=="
+     ]
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "decimal_set": {
+     "NS": [
+      "1",
+      "2.5"
+     ]
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "identifier_set": {
+     "SS": [
+      "12345678-1234-5678-1234-567812345678"
+     ]
+    },
+    "integer": {
+     "N": "0"
+    },
+    "integer_set": {
+     "NS": [
+      "1",
+      "3"
+     ]
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {
+      "a": {
+       "M": {
+        "b": {
+         "L": [
+          {
+           "N": "1.1"
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    "number": {
+     "N": "10"
+    },
+    "numbers": {
+     "L": [
+      {
+       "N": "3"
+      },
+      {
+       "N": "2"
+      },
+      {
+       "N": "1"
+      }
+     ]
+    },
+    "optional_integers": {
+     "L": [
+      {
+       "N": "1"
+      },
+      {
+       "NULL": true
+      }
+     ]
+    },
+    "re-named": {
+     "S": "r"
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "5ae9ad6a71f6596b"
+    },
+    "text": {
+     "S": ""
+    },
+    "text_set": {
+     "SS": [
+      "a",
+      "b"
+     ]
+    },
+    "texts": {
+     "L": [
+      {
+       "S": ""
+      },
+      {
+       "S": "a"
+      }
+     ]
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151991+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "ca69415d157d8824"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.150984+00:00"
+    },
+    "data": {
+     "B": "AP8="
+    },
+    "decimal": {
+     "N": "1.5"
+    },
+    "flag": {
+     "BOOL": true
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "-5"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "2"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "1.5"
+    },
+    "revision": {
+     "S": "ac7976808b62025f"
+    },
+    "text": {
+     "S": "héllo ☃\u0000"
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.150984+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "d107afa5876a99fc"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.152119+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "machine": {
+     "M": {
+      "by_place": {
+       "M": {
+        "shelf#1": {
+         "M": {
+          "number": {
+           "N": "3"
+          }
+         }
+        }
+       }
+      },
+      "main": {
+       "M": {
+        "made": {
+         "S": "2026-01-02T03:04:05.678901+00:00"
+        },
+        "number": {
+         "N": "1"
+        },
+        "price": {
+         "N": "2"
+        },
+        "tags": {
+         "SS": [
+          "q"
+         ]
+        }
+       }
+      },
+      "spares": {
+       "L": [
+        {
+         "M": {
+          "number": {
+           "N": "2"
+          }
+         }
+        }
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "11"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "d70359626a6884b1"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.152119+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "da17aae19336a74b"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "at": {
+     "S": "2026-01-02T03:04:05.678901+00:00"
+    },
+    "at_epoch": {
+     "N": "1767323045"
+    },
+    "at_epoch_ms": {
+     "N": "1767323045678"
+    },
+    "at_z": {
+     "S": "2026-01-02T03:04:05.678901Z"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151150+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "day": {
+     "S": "2026-02-28"
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "duration": {
+     "N": "-86399.999999"
+    },
+    "expires": {
+     "N": "1767323045"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "3"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "92091da3473921f3"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": [
+      {
+       "S": "2026-01-02T03:04:05.678901+00:00"
+      }
+     ]
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151150+00:00"
+    }
+   },
+   {
+    "_wid": {
+     "S": "deec661848cf3016"
+    },
+    "anything": {
+     "S": "-"
+    },
+    "color": {
+     "S": "blue"
+    },
+    "counts": {
+     "M": {}
+    },
+    "created": {
+     "S": "2026-12-24T08:05:17.151706+00:00"
+    },
+    "data": {
+     "B": ""
+    },
+    "decimal": {
+     "N": "0"
+    },
+    "flag": {
+     "BOOL": false
+    },
+    "floats": {
+     "S": "-"
+    },
+    "identifier": {
+     "S": "12345678-1234-5678-1234-567812345678"
+    },
+    "integer": {
+     "N": "0"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "level": {
+     "N": "10"
+    },
+    "literal": {
+     "N": "2"
+    },
+    "name": {
+     "S": "n"
+    },
+    "nested": {
+     "M": {}
+    },
+    "number": {
+     "N": "8"
+    },
+    "numbers": {
+     "L": []
+    },
+    "optional_integers": {
+     "L": []
+    },
+    "real": {
+     "N": "0"
+    },
+    "revision": {
+     "S": "e3ee21ee6916be83"
+    },
+    "text": {
+     "S": ""
+    },
+    "texts": {
+     "L": []
+    },
+    "times": {
+     "L": []
+    },
+    "updated": {
+     "S": "2026-12-24T08:05:17.151706+00:00"
+    }
+   }
+  ],
+  "extras": [
+   {
+    "_wid": {
+     "S": "568077fdad7bdac3"
+    },
+    "color": {
+     "S": "blue"
+    },
+    "extra_id": {
+     "S": "e1"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    }
+   }
+  ],
+  "people": [
+   {
+    "_attribute": {
+     "S": "badge"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#badge#5"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p1"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#email#a@x"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#email#B@x é"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p3"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#email#xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "joined"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#joined#2026-01-02T03:04:05.678901+00:00"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "secret"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#secret#b64:AP8="
+    }
+   },
+   {
+    "_attribute": {
+     "S": "share"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#share#5"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "tenant_email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p1"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#tenant_email#t1#a@x"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "tenant_email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p2"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#tenant_email#t1#B@x é"
+    }
+   },
+   {
+    "_attribute": {
+     "S": "tenant_email"
+    },
+    "_owner": {
+     "M": {
+      "person_id": {
+       "S": "p3"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "person_id": {
+     "S": "_unique#Person#tenant_email#t1#xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   {
+    "_wid": {
+     "S": "092146f05c9b06dc"
+    },
+    "badge": {
+     "N": "5"
+    },
+    "email": {
+     "S": "B@x é"
+    },
+    "joined": {
+     "S": "2026-01-02T03:04:05.678901+00:00"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "person_id": {
+     "S": "p2"
+    },
+    "revision": {
+     "S": "6eeb8b74c44e8fd2"
+    },
+    "secret": {
+     "B": "AP8="
+    },
+    "share": {
+     "N": "5"
+    },
+    "tenant": {
+     "S": "t1"
+    },
+    "tenant_email": {
+     "S": "t1#B@x é"
+    }
+   },
+   {
+    "_wid": {
+     "S": "313085c9686503b9"
+    },
+    "email": {
+     "S": "a@x"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "person_id": {
+     "S": "p1"
+    },
+    "revision": {
+     "S": "c272515a03633fcb"
+    },
+    "tenant": {
+     "S": "t1"
+    },
+    "tenant_email": {
+     "S": "t1#a@x"
+    }
+   },
+   {
+    "_wid": {
+     "S": "daace029633455bf"
+    },
+    "email": {
+     "S": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "person_id": {
+     "S": "p3"
+    },
+    "revision": {
+     "S": "c31c63303bcdd432"
+    },
+    "tenant": {
+     "S": "t1"
+    },
+    "tenant_email": {
+     "S": "t1#xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   }
+  ],
+  "plans": [
+   {
+    "_wid": {
+     "S": "0be1a7bdf81377d2"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "plan_id": {
+     "S": "p1"
+    },
+    "sk": {
+     "S": "zzz"
+    }
+   },
+   {
+    "_wid": {
+     "S": "54a20ca2e5282761"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "plan_id": {
+     "S": "p1"
+    },
+    "sk": {
+     "S": "round#1"
+    }
+   },
+   {
+    "_wid": {
+     "S": "73cf8237e236fc37"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "plan_id": {
+     "S": "p1"
+    },
+    "record_type": {
+     "S": "plan"
+    },
+    "sk": {
+     "S": "plan"
+    }
+   }
+  ],
+  "readings": [
+   {
+    "_wid": {
+     "S": "4d18556fa1c650dd"
+    },
+    "at": {
+     "S": "2026-01-02T03:04:05.678901Z"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "seen": {
+     "S": "2026-12-24T08:05:17.152282Z"
+    },
+    "sensor": {
+     "B": "AP8="
+    }
+   }
+  ],
+  "shop": [
+   {
+    "_attribute": {
+     "S": "email"
+    },
+    "_owner": {
+     "M": {
+      "pk": {
+       "S": "CUSTOMER#c1"
+      },
+      "sk": {
+       "S": "PROFILE"
+      }
+     }
+    },
+    "_type": {
+     "S": "_unique"
+    },
+    "pk": {
+     "S": "_unique#Customer#email#c@x"
+    },
+    "sk": {
+     "S": "_unique"
+    }
+   },
+   {
+    "_type": {
+     "S": "Customer"
+    },
+    "_wid": {
+     "S": "860af91698a8cd39"
+    },
+    "customer_id": {
+     "S": "c1"
+    },
+    "email": {
+     "S": "c@x"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "pk": {
+     "S": "CUSTOMER#c1"
+    },
+    "sk": {
+     "S": "PROFILE"
+    }
+   },
+   {
+    "_type": {
+     "S": "Customer"
+    },
+    "_wid": {
+     "S": "9c21e60e72eb64a9"
+    },
+    "customer_id": {
+     "S": "c2"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "pk": {
+     "S": "CUSTOMER#c2"
+    },
+    "sk": {
+     "S": "PROFILE"
+    }
+   },
+   {
+    "_type": {
+     "S": "Order"
+    },
+    "_wid": {
+     "S": "5a6284ab57579130"
+    },
+    "amount": {
+     "N": "1.5"
+    },
+    "customer_id": {
+     "S": "c1"
+    },
+    "gsi1pk": {
+     "S": "STATUS#red"
+    },
+    "gsi1sk": {
+     "S": "2026-01-02T03:04:05.678901+00:00|1.5"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "number": {
+     "N": "7"
+    },
+    "pk": {
+     "S": "CUSTOMER#c1"
+    },
+    "placed_at": {
+     "S": "2026-01-02T03:04:05.678901+00:00"
+    },
+    "sk": {
+     "S": "ORDER#2026-01#000007"
+    },
+    "status": {
+     "S": "red"
+    }
+   },
+   {
+    "_type": {
+     "S": "Order"
+    },
+    "_wid": {
+     "S": "ae9b2b11502f6fa2"
+    },
+    "amount": {
+     "N": "100"
+    },
+    "customer_id": {
+     "S": "c1"
+    },
+    "gsi1sk": {
+     "S": "2026-01-02T03:04:05.678901+00:00|100"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "number": {
+     "N": "8"
+    },
+    "pk": {
+     "S": "CUSTOMER#c1"
+    },
+    "placed_at": {
+     "S": "2026-01-02T03:04:05.678901+00:00"
+    },
+    "sk": {
+     "S": "ORDER#2026-01#000008"
+    }
+   }
+  ],
+  "ticks": [
+   {
+    "at": {
+     "N": "1767323045678"
+    },
+    "legacy": {
+     "M": {
+      "list": {
+       "L": [
+        {
+         "B": "AAE="
+        },
+        {
+         "N": "1.5"
+        }
+       ]
+      },
+      "null": {
+       "NULL": true
+      },
+      "set": {
+       "SS": [
+        "a",
+        "b"
+       ]
+      }
+     }
+    },
+    "price": {
+     "N": "-1.5"
+    },
+    "seen": {
+     "N": "1798099517"
+    }
+   }
+  ]
+ }
+}

@@ -15,7 +15,8 @@ advisories) on the repository, or by email to hello@carloscar.com.
 guarantees, and what an application must do itself.
 
 - **Credentials** come from the AWS credential chain unless `Credentials` are passed; their
-  secrets are hidden in `repr()` and never logged. Prefer IAM roles over static keys.
+  secrets are hidden in `repr()` and never logged. A client keeps the identity that it connected
+  with when they are renewed. Prefer IAM roles over static keys.
 - **No payload logging.** Events, logs, spans and metrics contain operation names, table and
   index names, counts, durations, error codes and request ids, never item contents or key values.
   `Telemetry(record_expressions=True)` adds expressions with placeholders only, never values.

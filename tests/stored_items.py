@@ -8,15 +8,16 @@ A file is written by the release itself, from PyPI, on its in-memory backend, an
     uv run --isolated --no-project --with 'dynamoxy[pydantic]==0.8.1' \
         python tests/stored_items.py > tests/stored/0.8.1.json
 
-So this module uses only what every release since 0.8.1 has, and the models and samples it holds keep
-their meaning. A file names the samples it holds: a release that stores something new adds samples and a
-file of its own.
+So this module uses only what every release since 0.8.1 has, or asks whether the release has it, and the
+models and samples it holds keep their meaning. A file names the samples it holds: a release that stores
+something new adds samples and a file of its own (0.9: cursors of scan segments, and sealed ones).
 """
 
 from __future__ import annotations
 
 import asyncio
 import enum
+import inspect
 import json
 import sys
 import uuid
@@ -243,6 +244,9 @@ SECOND, MILLISECOND = AT.replace(microsecond=0), AT.replace(microsecond=678000)
 ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
 LOW, HIGH = datetime(1, 1, 1, tzinfo=UTC), datetime.max.replace(tzinfo=UTC)
 
+#: What the sealed cursors of the files are sealed with.
+CURSOR_SECRET = "a secret of the stored cursors of tests"
+
 #: Attributes that no model declares, which another writer added to every item: writes keep them.
 UNDECLARED: dict[str, Any] = {"legacy": {"set": {"a", "b"}, "null": None, "list": [b"\x00\x01", Decimal("1.5")]}}
 
@@ -353,6 +357,15 @@ async def _store() -> dict[str, Any]:
         "index": (await shop.query(dynamoxy.F("gsi1pk") == "STATUS#red", index="gsi1").limit(1).page()).cursor,
         "scan": (await client.model(Everything).scan().limit(4).page()).cursor,
     }
+    if "cursor_secret" in inspect.signature(dynamoxy.Client.__init__).parameters:  # since 0.9
+        cursors["segment"] = await _segment_cursor(client)
+        sealing = testing.memory_client(store=client.store, cursor_secret=CURSOR_SECRET)
+        read = sealing.model(Everything).query(Everything.name.eq("n"))
+        cursors["sealed query"] = (await read.limit(4).page()).cursor
+        orders = sealing.table("shop").query(dynamoxy.F("gsi1pk") == "STATUS#red", index="gsi1")
+        cursors["sealed index"] = (await orders.limit(1).page()).cursor
+        cursors["sealed scan"] = (await sealing.model(Everything).scan().limit(4).page()).cursor
+        cursors["sealed segment"] = await _segment_cursor(sealing)
     tables = sorted({client.model(model).table.name for model in MODELS})
     return {
         "release": dynamoxy.__version__,
@@ -360,6 +373,15 @@ async def _store() -> dict[str, Any]:
         "tables": {name: _in_order(await client.table(name).scan().all()) for name in tables},
         "cursors": cursors,
     }
+
+
+async def _segment_cursor(client: dynamoxy.Client) -> str | None:
+    """A cursor of the first of two scan segments that has more than one item."""
+    for segment in range(2):
+        cursor = (await client.model(Everything).scan().segment(segment, 2).limit(1).page()).cursor
+        if cursor is not None:
+            return f"{segment} {cursor}"
+    return None
 
 
 def _in_order(items: list[dict[str, Any]]) -> list[Any]:
