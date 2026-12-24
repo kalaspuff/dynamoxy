@@ -93,6 +93,13 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
+- **Bound the lists clients send, too.** `batch_get()`, `delete_many()` and batch writers take lists of any length and
+  make as many requests as it takes: for 10,000 ids `batch_get()` sends 100 and a batch writer 400, and `delete_many()` writes in
+  transactions, at twice the write capacity. Cap the ids of
+  a request, the steps it adds to a transaction, and the terms of a filter you build from it: `|`, `&` and `filter()`
+  in a loop copy the terms so far each time (use `is_in()`, of up to 100 values, or one `dynamoxy.or_(*terms)`), and DynamoDB refuses an
+  expression over 4 KB anyway. Give `hydrate()` a `page_size()`: a page of a `KEYS_ONLY` index
+  can hold thousands of keys, whose whole items are read together.
 - **Give sets of numbers and of `UUID`s that clients fill a `max_length=`**, a few hundred, and
   check it before you build the `set`. Python hashes both without a random key, so a client can
   choose 10,000 of them that collide: building the set, which every read of the item does again,

@@ -207,6 +207,9 @@ so that a repeat stays the same request) rather than replace what the update did
   most once per transaction. Guard items count: two steps that take one unique value, or free a
   value another step takes, write its guard item twice. `commit()` refuses such a transaction
   before any request, with a `ValidationError` naming the steps and the item; split it in two.
+- `commit()` plans the steps one after the other, and reads the item of each `delete()` or `update()` by key that may
+  change a unique value: a transaction over 100 operations is refused only once it is planned, one of more than 200 steps before the
+  first hook and read. Bound a list of ids that a client sends before you add a step for each.
 - Every operation costs twice the table's capacity of the same non-transactional write; the
   index entries it writes cost what they cost outside a transaction (a put of an item with one
   global index: 2 units on the table and 1 on the index).
