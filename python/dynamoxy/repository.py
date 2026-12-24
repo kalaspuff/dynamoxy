@@ -296,6 +296,7 @@ class _Before:
         before = self.state
         state.stored, state.made, state.repository = before.stored, before.made, before.repository
         state.partial, state.behind = before.partial, before.behind
+        state.reads += 1  # these values are older than what another task's write in flight stores
         for write, snapshot in self.snapshots:
             write.snapshot = snapshot
 
@@ -994,8 +995,6 @@ class Repository[M]:
         state = self.schema.state(instance)  # its first read gives an instance one
         behind = state is not None and state.behind
         self._assign(instance, self._load(item), item)
-        if state is not None:
-            state.reads += 1
         if state is not None and consistent:
             # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
             # an eventually consistent read may predate them, and so may this one a write cut since.
@@ -1046,6 +1045,7 @@ class Repository[M]:
         state = self.schema.state(instance)
         if state is not None:
             state.stored = dict(item)
+            state.reads += 1
             state.repository = self
             state.partial, state.behind = None, False
             if self.schema._remade:
@@ -1609,9 +1609,9 @@ class Repository[M]:
             state.behind = overtaken
 
     def _overtaken(self, instance: M, planned_on: Any) -> bool:
-        """Whether another task read a versioned instance again since a put or save was planned (``planned_on``).
+        """Whether another task's read or update gave a versioned instance an item since a put or save was planned.
 
-        What it read may be older than that write. It must not pass the check of the version that the write
+        That item may be older than that write. It must not pass the check of the version that the write
         stores, so the instance is behind its item (ADR 0046).
         """
         state = self.schema.state(instance)
@@ -1947,6 +1947,11 @@ class Repository[M]:
             earlier = self._own_pending(pending, item)
             if earlier is None or settling:
                 raise
+            if self._overtaken(instance, write.planned_on):
+                # What another task's answer put into the instance is no change to write on top of the earlier write.
+                if isinstance(error, VersionConflictError):
+                    raise
+                raise self._version_conflict(write.key, write.expected, item) from error
             # The conflict is this instance's own earlier write, which was applied though it was
             # cancelled (or failed) after it was sent (ADR 0044; an update: ADR 0046).
             assert state is not None

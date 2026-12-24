@@ -830,8 +830,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
-        reads: How many times ``refresh()`` read the instance: a write in flight tells by it that the values
-            may be older than what it stores (ADR 0046).
+        reads: How many times the instance became an item that a read or an update answered: a put or save in
+            flight tells by it that the values may be older than what it stores (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None

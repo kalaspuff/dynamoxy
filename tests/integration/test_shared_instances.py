@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key
+from dynamoxy import Attr, Model, field, partition_key, testing
 
 
 class Tally(Model, table="shared-tallies"):
@@ -276,3 +277,52 @@ async def test_puts_that_overlap_leave_an_instance_that_can_be_saved(
     await tallies.save(tally)
     stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
     assert (stored.clicks, stored.views) == (2, 1)
+
+
+@pytest.mark.parametrize("block", range(4))
+async def test_no_answered_write_of_a_shared_versioned_instance_is_undone(block: int) -> None:
+    """Two tasks count on fields of their own of one instance, while calls are cut before and after they were sent."""
+    for seed in range(block * 250, (block + 1) * 250):
+        chance = random.Random(seed)
+
+        async def middleware(
+            request: dynamoxy.Request, call_next: dynamoxy.CallNext, chance: random.Random = chance
+        ) -> dynamoxy.Response:
+            fate = chance.random() if request.operation != "GetItem" else 1.0
+            for _ in range(chance.randrange(4)):
+                await asyncio.sleep(0)
+            if fate < 0.1:
+                raise asyncio.CancelledError
+            response = await call_next(request)
+            for _ in range(chance.randrange(4)):
+                await asyncio.sleep(0)
+            if fate < 0.35:
+                raise asyncio.CancelledError
+            return response
+
+        async def count(tallies: Tallies, tally: Any, name: str, chance: random.Random = chance) -> None:
+            for _ in range(3):
+                kind = chance.choice(["save", "update", "transaction"])
+                while True:
+                    try:
+                        if kind == "update":
+                            await tallies.update(tally, getattr(VersionedTally, name).add(1))
+                        elif kind == "transaction":
+                            async with tallies.client.transaction() as tx:
+                                tx.update(tally, getattr(VersionedTally, name).add(1))
+                        else:
+                            setattr(tally, name, getattr(tally, name) + 1)
+                            await tallies.save(tally)
+                        break
+                    except asyncio.CancelledError:
+                        continue
+                    except (dynamoxy.VersionConflictError, dynamoxy.TransactionCanceledError):
+                        await tallies.refresh(tally)
+
+        async with testing.memory_client(tables=(VersionedTally,)) as client:
+            tallies: Tallies = client.model(VersionedTally)
+            tally = await tallies.create(VersionedTally(tally_id="t1"))
+            client.use(middleware)
+            await asyncio.gather(count(tallies, tally, "views"), count(tallies, tally, "clicks"))
+            (stored,) = testing.items(client, VersionedTally)
+            assert min(stored["views"], stored["clicks"]) >= 3, f"seed {seed}: {stored}"

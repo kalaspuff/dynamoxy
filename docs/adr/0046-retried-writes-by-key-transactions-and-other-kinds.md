@@ -149,8 +149,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   write on top, and a hook that counts or appends stored its change twice).
 * Tasks may share an instance. The answer of a write ends the pending writes that it was planned with, and
   not one that was cut meanwhile: that one stays pending, or its call made again would apply it twice. (The first
-  version forgot it.) A put or save that finds, as it is answered, that the instance was read again while it was in flight leaves an
-  instance with a version behind its item, since the read may be older than the write. Of two updates
+  version forgot it.) A put or save that finds, as it is answered or cut, that a read or an update gave the instance an item while it was in flight leaves an
+  instance with a version behind its item, since that item may be older than the write; nor does it settle an earlier write then, as the
+  older values would pass for changes to write on top. Of two updates
   that were both cut and applied, only the later one can be recognized by the item: a token is for that.
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
