@@ -447,7 +447,7 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 ### Open questions
 
 Round 8 answered the questions that were open after round 7. What it left open, `scripts/probe_backends.py` asks
-(`throttled_token`, `tokens`, `tokens_by_the_clock`, `restore` and `batch_get`), in its next run on AWS:
+(`throttled_token`, `tokens`, `tokens_by_the_clock`, `restore`, `batch_get` and `sizes`), in its next run on AWS:
 
 - whether a transaction cancelled for throttling keeps its token (nothing was throttled in round 8), and one
   cancelled with a `ValidationError` reason for something else than the table's key (an index key, an
@@ -456,7 +456,10 @@ Round 8 answered the questions that were open after round 7. What it left open, 
 - which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
   write up to that time;
 - whether the keys that `BatchGetItem` leaves for its 16 MB are charged like those it leaves for a partition's
-  1 MB, and whether exactly 1 MiB reaches that limit. The in-memory backend charges them, and reads on.
+  1 MB, and whether exactly 1 MiB reaches that limit. The in-memory backend charges them, and reads on;
+- which mistake a `BatchWriteItem` with a key given twice and an item over 400 KB is refused for (`sizes`, #492). The
+  in-memory backend names the first one it meets, table by table in the order of their names, and MiniStack in the order
+  they are sent, which the AWS SDK leaves to chance.
 
 ### What no probe settles
 
