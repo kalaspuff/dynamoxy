@@ -2126,7 +2126,7 @@ class ModelSchema:
             value, was = get(name, MISSING), stored.get(attribute)
             kind = type(value)
             if encode is kind:  # a list or dict of plain values, stored as it is: != tells all
-                if value == was and kind is type(was) and value is not was:
+                if value == was and kind is type(was):
                     continue
             elif (value is was and kind in _ATOMS) or value is MISSING:
                 continue

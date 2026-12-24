@@ -677,3 +677,26 @@ async def test_an_update_of_a_part_goes_on_when_the_item_holds_the_assigned_valu
     await users.update(Profile.user_id.eq(user.user_id), Profile.city.set("Oslo"))
     await users.update(user, Profile.logins.add(1))
     assert (user.logins, user.city) == (6, "Oslo")
+
+
+@pytest.mark.parametrize("how", ["update", "transaction"])
+async def test_an_update_whose_item_does_not_load_ends_the_change_that_it_replaced(
+    client: dynamoxy.Client, how: str
+) -> None:
+    """The next ``save()`` would take back the update otherwise, which was made."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users)
+    key = {"user_id": user.user_id}
+    await users.table.update(key, F("logins").set("many"))
+    user.name, user.city = "Ada", "Oslo"
+    with pytest.raises(dynamoxy.ItemDecodeError):  # noqa: PT012
+        if how == "update":
+            await users.update(user, Profile.name.set("Grace"))
+        else:
+            async with client.transaction() as tx:
+                tx.update(user, Profile.name.set("Grace"))
+    assert [str(action.path) for action in dynamoxy.changes(user)] == ["city"]
+    await users.table.update(key, F("logins").set(2))
+    await users.update(user, Profile.logins.add(1))
+    assert (user.name, user.city, user.logins) == ("Grace", "Oslo", 3)
