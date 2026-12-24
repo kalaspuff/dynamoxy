@@ -384,11 +384,8 @@ pub fn put_item(state: &mut State, input: PutItemInput) -> Result<WriteItemOutpu
         prepare_put(table, input.item, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
             .map_err(Failure::into_error)
             .map_err(enveloped_names)?;
-    let metrics = if input.return_item_collection_metrics {
-        prepared.new.as_ref().and_then(|item| table.item_collection_metrics(item))
-    } else {
-        None
-    };
+    let metrics =
+        if input.return_item_collection_metrics { table.item_collection_metrics(&prepared.key) } else { None };
     let table_name = prepared.table.clone();
     let old = apply(state, prepared, &mut meter, 1.0);
     Ok(WriteItemOutput {
@@ -413,11 +410,8 @@ pub fn delete_item(state: &mut State, input: DeleteItemInput) -> Result<WriteIte
     let prepared =
         prepare_delete(table, &input.key, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
             .map_err(Failure::into_error)?;
-    let metrics = if input.return_item_collection_metrics {
-        table.items.get(&prepared.key).and_then(|item| table.item_collection_metrics(item))
-    } else {
-        None
-    };
+    let metrics =
+        if input.return_item_collection_metrics { table.item_collection_metrics(&prepared.key) } else { None };
     let table_name = prepared.table.clone();
     let old = apply(state, prepared, &mut meter, 1.0);
     Ok(WriteItemOutput {
@@ -464,11 +458,8 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         input.return_values_on_condition_check_failure,
     )
     .map_err(Failure::into_error)?;
-    let metrics = if input.return_item_collection_metrics {
-        prepared.new.as_ref().and_then(|item| table.item_collection_metrics(item))
-    } else {
-        None
-    };
+    let metrics =
+        if input.return_item_collection_metrics { table.item_collection_metrics(&prepared.key) } else { None };
     let mut prepared = prepared;
     let paths = std::mem::take(&mut prepared.updated_paths);
     let table_name = prepared.table.clone();

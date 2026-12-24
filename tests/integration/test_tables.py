@@ -642,6 +642,24 @@ async def test_writes_return_item_collection_metrics(client: dynamoxy.Client, ta
     assert {table: collections(metrics) for table, metrics in transaction["item_collection_metrics"].items()} == {
         name: [{"stream": "u"}]
     }
+    # A delete touches the collection its key names, also when there is no such item, and a collection that several
+    # writes touch is reported once.
+    deleted = await client.call(
+        "delete_item",
+        "DeleteItem",
+        table=name,
+        table_name=name,
+        key={"stream": "none", "seq": 1},
+        return_item_collection_metrics=True,
+    )
+    assert collections([deleted["item_collection_metrics"]]) == [{"stream": "none"}]
+    batch = await client.call(
+        "batch_write_item",
+        "BatchWriteItem",
+        request_items={name: [("delete", {"stream": "s", "seq": 8}), ("delete", {"stream": "s", "seq": 9})]},
+        return_item_collection_metrics=True,
+    )
+    assert collections(batch["item_collection_metrics"][name]) == [{"stream": "s"}]
 
 
 class Visit(Model, table="visits"):

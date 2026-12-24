@@ -34,6 +34,7 @@ on:
       - "tests/invariants.py"
       - "tests/integration/test_*_invariants.py"
       - "tests/integration/test_backend_differential.py"
+      - "tests/integration/test_partiql_differential.py"
       - "tests/hostile*.py"
       - "tests/integration/test_hostile_network.py"
   workflow_dispatch:
@@ -140,6 +141,7 @@ jobs:
           - test_single_table_invariants.py::TestSingleTable
           - test_single_table_invariants.py::TestRuledSingleTable
           - test_backend_differential.py::test_backends_agree
+          - test_partiql_differential.py::test_partiql_agrees
     env:
       UV_LOCKED: "1"
     steps:
