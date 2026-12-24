@@ -401,7 +401,7 @@ def test_a_call_that_costs_more_by_chance_is_measured_again() -> None:
             found = {"get()": cost(next(costs), garbage), "save()": cost(100_000)}
             return {name: found[name] for name in names or found}
 
-        return counting.check(base, "", measuring)[1], asked
+        return counting.check(base, "", measuring, lambda _: ["get()", "save()"])[1], asked
 
     assert check([101_000]) == ([], [()])
     assert check([103_000, 100_500]) == ([], [(), ("get()",)])
@@ -414,10 +414,30 @@ def test_a_call_that_costs_more_by_chance_is_measured_again() -> None:
     assert problems[0].startswith("get() leaves 3 objects")
 
 
-def test_a_base_that_cannot_make_the_calls_is_not_compared() -> None:
-    def measuring(path: Path, _: object) -> dict[str, dict[str, float]] | None:
-        return None if path == Path("base") else {"get()": cost(1)}
+def test_only_the_calls_that_the_base_can_make_are_compared() -> None:
+    check, asked = load("count_instructions").check, []
 
-    table, problems = load("count_instructions").check(Path("base"), "", measuring)
-    assert problems == []
+    def measuring(path: Path, names: list[str]) -> dict[str, dict[str, float]]:
+        if path != Path("base"):
+            return {"get()": cost(150), "new()": cost(5)}
+        asked.append(list(names))
+        return {name: cost(100) for name in names}
+
+    table, problems = check(Path("base"), "", measuring, lambda _: ["get()"])
+    assert asked == [["get()"]] * 3
+    assert "| new() | | 5 | new |" in table
+    assert len(problems) == 1  # the new call hides nothing of the others
+
+    table, problems = check(Path("base"), "", measuring, lambda _: [])
     assert "nothing was compared" in table
+    assert len(problems) == 1
+    accepted = problems[0].partition("To accept it: ")[2]
+    assert check(Path("base"), f"feat: x\n\n{accepted}", measuring, lambda _: [])[1] == []
+
+
+def test_a_measurement_that_fails_fails_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    counting = load("count_instructions")
+    monkeypatch.setattr(counting, "run_with", lambda *_: None)  # as when Valgrind crashes
+    with pytest.raises(SystemExit, match="could not be measured with base"):
+        counting.measured_in(Path("base"), ["get()"])
+    assert counting.possible_in(Path("base")) == []

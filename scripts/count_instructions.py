@@ -19,6 +19,12 @@ do), with the most that the call may cost::
 
     Costs-more: get() +5% (each item is checked against its type)
     Costs-more: get() leaves 3 objects (the application holds the plan)
+
+Both versions make the calls of this file. One that the other version cannot make, as it uses something new, is
+left out, and the others are compared: use what is new in the call, not in ``prepare()`` or the models. When the
+other version cannot make any of them, the check fails, as nothing is compared; to accept that::
+
+    Costs-more: not compared (the models need the new option)
 """
 
 from __future__ import annotations
@@ -39,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import dynamoxy
 from dynamoxy import Attr, field, partition_key, sort_key, testing
@@ -183,6 +189,20 @@ async def make_calls(names: Sequence[str]) -> list[tuple[str, int, float]]:
     return done
 
 
+async def calls_that_work() -> list[str]:
+    """The names of the calls that this version of dynamoxy can make."""
+    names: list[str] = []
+    async with testing.memory_client() as client:
+        for name, (_, call) in (await prepare(client)).items():
+            try:
+                await call()
+            except Exception as error:  # noqa: BLE001 - whatever this version lacks
+                print(f"{name} cannot be made: {error!r}", file=sys.stderr)
+            else:
+                names.append(name)
+    return names
+
+
 def instructions(dump: Path) -> int:
     """The instructions of one of Callgrind's files."""
     total = re.search(r"^(?:totals|summary): (\d+)", dump.read_text(), re.MULTILINE)
@@ -249,6 +269,9 @@ ACCEPTED = re.compile(
     re.MULTILINE,
 )
 
+#: ``Costs-more: not compared (why)`` in a commit's message.
+NOT_COMPARED = re.compile(r"^Costs-more: not compared(?= |$)", re.MULTILINE)
+
 
 def compare(before: Mapping[str, Mapping[str, float]], after: Costs, messages: str = "") -> tuple[str, list[str]]:
     """A Markdown table of both versions, and what costs more than it may (with what the commit ``messages`` accept)."""
@@ -287,16 +310,29 @@ def compare(before: Mapping[str, Mapping[str, float]], after: Costs, messages: s
     return "\n".join(rows), problems
 
 
-def measured_in(path: Path, names: Sequence[str]) -> Costs | None:
-    """The costs of the dynamoxy in the directory ``path``, or ``None`` when it cannot make the calls."""
+def run_with(path: Path, *arguments: str) -> Any:
+    """What a command of this script writes with the dynamoxy in the directory ``path``, or ``None`` if it fails."""
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory, "costs.json")
-        command = [sys.executable, __file__, "measure", "--output", str(output), *names]
+        output = Path(directory, "output.json")
+        command = [sys.executable, __file__, arguments[0], "--output", str(output), *arguments[1:]]
         environment = {**os.environ, "PYTHONPATH": str(path.resolve())}
         if subprocess.run(command, env=environment, check=False).returncode != 0:
             return None
-        costs: Costs = json.loads(output.read_text())
-        return costs
+        return json.loads(output.read_text())
+
+
+def measured_in(path: Path, names: Sequence[str]) -> Costs:
+    """The costs of the calls ``names`` of the dynamoxy in the directory ``path``."""
+    costs: Costs | None = run_with(path, "measure", *names)
+    if costs is None:
+        raise SystemExit(f"the calls could not be measured with {path}")
+    return costs
+
+
+def possible_in(path: Path) -> list[str]:
+    """The calls that the dynamoxy in the directory ``path`` can make."""
+    names: list[str] | None = run_with(path, "possible")
+    return names or []
 
 
 def lowest(costs: Costs, again: Costs) -> Costs:
@@ -307,21 +343,28 @@ def lowest(costs: Costs, again: Costs) -> Costs:
     return merged
 
 
-def check(base: Path, messages: str, measuring: Callable[[Path, Sequence[str]], Costs | None]) -> tuple[str, list[str]]:
+def check(
+    base: Path,
+    messages: str,
+    measuring: Callable[[Path, Sequence[str]], Costs],
+    possible: Callable[[Path], Sequence[str]],
+) -> tuple[str, list[str]]:
     """What :func:`compare` says of this version and the one in ``base``, once the calls it names are sure."""
     here = Path(dynamoxy.__file__).parent.parent
+    names = possible(base)
+    if not names:
+        nothing = "The other version cannot make any of the calls, so nothing was compared."
+        if NOT_COMPARED.search(messages):
+            return f"{nothing} (accepted)", []
+        return nothing, [f"{nothing} To accept it: Costs-more: not compared (why)"]
     after = measuring(here, ())
-    if after is None:
-        raise SystemExit("the calls could not be measured")
-    before = measuring(base, ())
-    if before is None:
-        return "The base cannot make these calls, so nothing was compared.", []
+    before = measuring(base, names)
     for _ in range(ATTEMPTS - 1):
         names = [name for name in after if compare(before, {name: after[name]}, messages)[1]]
         if not names:
             break
-        before = lowest(before, measuring(base, names) or {})
-        after = lowest(after, measuring(here, names) or {})
+        before = lowest(before, measuring(base, names))
+        after = lowest(after, measuring(here, names))
     return compare(before, after, messages)
 
 
@@ -335,12 +378,17 @@ def main(argv: list[str] | None = None) -> int:
     checking.add_argument("base", type=Path, help="the directory that holds the other version's package")
     checking.add_argument("--messages", type=Path, help="commit messages, whose Costs-more lines accept a cost")
     checking.add_argument("--summary", type=Path, help="a file to append the result to, as Markdown")
+    trying = commands.add_parser("possible")  # which calls this version can make
+    trying.add_argument("--output", type=Path, required=True)
     calling = commands.add_parser("calls")  # what runs in Valgrind
     calling.add_argument("output", type=Path)
     calling.add_argument("names", nargs="*")
     arguments = parser.parse_args(argv)
     if arguments.command == "calls":
         arguments.output.write_text(json.dumps(asyncio.run(make_calls(arguments.names))))
+        return 0
+    if arguments.command == "possible":
+        arguments.output.write_text(json.dumps(asyncio.run(calls_that_work())))
         return 0
     if arguments.command == "measure":
         print(f"dynamoxy {dynamoxy.__version__} in {Path(dynamoxy.__file__).parent}")
@@ -353,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (arguments.base / "dynamoxy" / "__init__.py").exists():
         parser.error(f"{arguments.base} holds no dynamoxy")
     messages = arguments.messages.read_text() if arguments.messages is not None else ""
-    table, problems = check(arguments.base, messages, measured_in)
+    table, problems = check(arguments.base, messages, measured_in, possible_in)
     text = "\n".join([table, "", *(f"- {problem}" for problem in problems)])
     print(text)
     if arguments.summary is not None:

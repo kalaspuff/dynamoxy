@@ -90,6 +90,9 @@ with a line in the message of a commit, which the failure spells out; an empty c
 git commit --allow-empty -m "chore: accept what the check costs" -m "Costs-more: get() +5% (checks each item's type)"
 ```
 
+A call that main cannot make, as it uses something new, is left out and the others are compared. When main can make
+none of them, the check fails and prints the line that accepts it.
+
 To see the numbers on Linux, with `valgrind` installed and the other version's package, native
 module included, in a directory of its own:
 
