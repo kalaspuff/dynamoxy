@@ -325,3 +325,61 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
     assert result.stdout.strip().partition("\n")[2].strip() == (
         "### Features\n\n- Add the other thing (#7)\n- Pushed directly\n\n### Bug fixes\n\n- Fix the thing (#5)"
     )
+
+
+def test_every_call_whose_instructions_are_counted_can_be_made(tmp_path: Path) -> None:
+    # Without Valgrind, which only counts what the same process does.
+    script, output = SCRIPTS / "count_instructions.py", tmp_path / "calls.json"
+    subprocess.run([sys.executable, script, "calls", output], check=True, timeout=120)
+    made = json.loads(output.read_text())
+    assert {"get()", "query() of 100 items", "save()"} <= {name for name, _, _ in made}
+
+
+def cost(instructions: float, garbage: float = 0.0) -> dict[str, float]:
+    return {"instructions": instructions, "garbage": garbage}
+
+
+def test_a_call_that_costs_more_is_named_with_how_much_and_how_to_accept_it() -> None:
+    compare = load("count_instructions").compare
+    before = {"get()": cost(100_000), "save()": cost(200_000), "gone()": cost(1)}
+    table, problems = compare(before, {"get()": cost(101_900), "save()": cost(100_000), "new()": cost(5)})
+    assert problems == []  # within the threshold, less, and nothing to compare with
+    assert "| get() | 100,000 | 101,900 | +1.9% |" in table
+    assert "| save() | 200,000 | 100,000 | -50.0% |" in table
+    assert "| new() | | 5 | new |" in table
+    assert "| gone() | 1 | | gone |" in table
+
+    after = {"get()": cost(104_200), "save()": cost(200_000, garbage=33)}
+    table, problems = compare(before, after)
+    assert "| get() | 100,000 | 104,200 | +4.2% **more** |" in table
+    assert [problem.split(" (")[0] for problem in problems] == [
+        "get() takes 4.2% more instructions",
+        "save() leaves 33 objects to the garbage collector",
+    ]
+    # What the problems say to write accepts them.
+    messages = "\n".join(problem.partition("To accept it: ")[2] for problem in problems)
+    assert messages == "Costs-more: get() +5% (why)\nCosts-more: save() leaves 33 objects (why)"
+    table, problems = compare(before, after, f"feat: x\n\n{messages}\n\nCo-authored-by: A <a@example.com>")
+    assert problems == []
+    assert "+4.2% (accepted)" in table
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Costs-more: get() +5%",
+        "Costs-more: save() +50%",
+        "Costs-more: get()",
+        "get() +50%",
+        "Costs-more: get() leaves 9 objects",
+    ],
+)
+def test_a_cost_is_accepted_for_its_call_and_up_to_its_limit_only(message: str) -> None:
+    _, problems = load("count_instructions").compare({"get()": cost(100_000)}, {"get()": cost(106_000)}, message)
+    assert len(problems) == 1
+
+
+def test_objects_that_a_call_left_before_are_no_problem() -> None:
+    compare = load("count_instructions").compare
+    assert compare({"tx": cost(100, 33)}, {"tx": cost(100, 33.2)})[1] == []
+    assert len(compare({"tx": cost(100, 33)}, {"tx": cost(100, 34)})[1]) == 1

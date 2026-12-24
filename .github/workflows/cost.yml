@@ -1,0 +1,64 @@
+name: Cost
+
+# Counts the instructions of common calls of a pull request and of what it is merged into, on one
+# machine, and fails when a call costs more (scripts/count_instructions.py says how to accept that).
+on:
+  pull_request:
+
+concurrency:
+  group: cost-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_LOCKED: "1"
+
+jobs:
+  instructions:
+    name: Instructions per call
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The merge of the pull request (HEAD) into its base (HEAD^1): what the two differ in is the
+      # pull request. All commits, for their messages.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Install Valgrind
+        run: sudo apt-get update -q && sudo apt-get install -qy valgrind
+      - run: uv sync
+      - name: Build the base
+        # The same native module where no Rust code changed.
+        run: |
+          git worktree add "$RUNNER_TEMP/base" HEAD^1
+          if git diff --quiet HEAD^1 HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml pyproject.toml; then
+            cp python/dynamoxy/_core*.so "$RUNNER_TEMP/base/python/dynamoxy/"
+          else
+            cd "$RUNNER_TEMP/base"
+            # Its own directory: Cargo takes two checkouts for one in a shared one.
+            CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" uv sync
+          fi
+      - name: Count
+        # The calls of the pull request's script, also for the base.
+        run: |
+          uv run --no-sync python scripts/count_instructions.py measure after.json
+          if ! PYTHONPATH="$RUNNER_TEMP/base/python" \
+              uv run --no-sync python scripts/count_instructions.py measure before.json; then
+            echo "::warning::the base cannot make these calls, so nothing is compared"
+            echo '{}' > before.json
+          fi
+      - name: Compare
+        run: |
+          git log --format=%B HEAD^1..HEAD^2 > messages.txt
+          uv run --no-sync python scripts/count_instructions.py compare before.json after.json \
+            --messages messages.txt --summary "$GITHUB_STEP_SUMMARY"
