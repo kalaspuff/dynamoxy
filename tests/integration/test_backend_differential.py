@@ -28,6 +28,7 @@ import asyncio
 import dataclasses
 import os
 import re
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Context, Decimal
 from typing import Any, Literal
@@ -390,6 +391,10 @@ class Operation:
     #: The keys (table, key) it may write, read back after it.
     touches: list[tuple[str, dict[str, Any]]]
     text: str
+    #: How many segments a scan reads, one after another.
+    segments: int | None = None
+    #: A transaction's ``ClientRequestToken``, which :func:`perform` makes one of the example.
+    token: str | None = None
 
     def __repr__(self) -> str:
         return self.text
@@ -421,6 +426,7 @@ def put_items(draw: st.DrawFn) -> Operation:
     return_values = draw(st.sampled_from(["NONE", "ALL_OLD"]))
     on_failure = draw(st.sampled_from(["NONE", "ALL_OLD"]))
     capacity = draw(CAPACITY)
+    metrics = rarely(draw, 4) or None
     unused = draw(maybe_unused_value())
     builder = Builder()
     rendered = condition(builder) if condition else None
@@ -439,6 +445,7 @@ def put_items(draw: st.DrawFn) -> Operation:
                 "return_values": return_values,
                 "return_values_on_condition_check_failure": on_failure,
                 "return_consumed_capacity": capacity,
+                "return_item_collection_metrics": metrics,
             }
         )
 
@@ -458,6 +465,7 @@ def update_items(draw: st.DrawFn) -> Operation:
     return_values = draw(st.sampled_from(["NONE", "ALL_OLD", "UPDATED_OLD", "ALL_NEW", "UPDATED_NEW"]))
     on_failure = draw(st.sampled_from(["NONE", "ALL_OLD"]))
     capacity = draw(CAPACITY)
+    metrics = rarely(draw, 4) or None
     unused = draw(maybe_unused_value())
     builder = Builder()
     update_text = update(builder)
@@ -478,6 +486,7 @@ def update_items(draw: st.DrawFn) -> Operation:
                 "return_values": return_values,
                 "return_values_on_condition_check_failure": on_failure,
                 "return_consumed_capacity": capacity,
+                "return_item_collection_metrics": metrics,
             }
         )
 
@@ -525,6 +534,7 @@ def delete_items(draw: st.DrawFn) -> Operation:
     condition = draw(st.none() | conditions())
     return_values = draw(st.sampled_from(["NONE", "ALL_OLD"]))
     capacity = draw(CAPACITY)
+    metrics = rarely(draw, 4) or None
     builder = Builder()
     rendered = condition(builder) if condition else None
     names, values_ = builder.arguments().values()
@@ -540,6 +550,7 @@ def delete_items(draw: st.DrawFn) -> Operation:
                 "return_values": return_values,
                 "return_values_on_condition_check_failure": "ALL_OLD",
                 "return_consumed_capacity": capacity,
+                "return_item_collection_metrics": metrics,
             }
         )
 
@@ -637,6 +648,7 @@ def reads(draw: st.DrawFn, operation: str) -> Operation:
     forward = draw(st.booleans())
     consistent = draw(st.booleans()) if index is None or index.startswith("lsi") else False
     capacity = draw(CAPACITY)
+    segments = draw(st.sampled_from([1, 2, 3, 7])) if operation == "Scan" and rarely(draw, 3) else None
     builder = Builder()
     key_text = key_condition(builder) if key_condition else None
     filter_text = filter_(builder) if filter_ else None
@@ -673,8 +685,9 @@ def reads(draw: st.DrawFn, operation: str) -> Operation:
         select=select,
         limit=limit,
         forward=forward if operation == "Query" else None,
+        segments=segments,
     )
-    return Operation(operation, table, params, [], text)
+    return Operation(operation, table, params, [], text, segments=segments)
 
 
 @st.composite
@@ -743,6 +756,7 @@ def batch_of(
         return {
             "request_items": {client.table_name(table): writes for table, writes in requests.items()},
             "return_consumed_capacity": "TOTAL",
+            "return_item_collection_metrics": True,
         }
 
     shown = {table: [(kind, short(item)) for kind, item in writes] for table, writes in requests.items()}
@@ -816,13 +830,19 @@ def transact_writes(draw: st.DrawFn) -> Operation:
         for action in actions:
             fields = {key: value for key, value in action.items() if key != "table"}
             rendered.append(drop_none(fields | {"table_name": client.table_name(action["table"])}))
-        return {"transact_items": rendered, "return_consumed_capacity": "TOTAL"}
+        return {
+            "transact_items": rendered,
+            "return_consumed_capacity": "TOTAL",
+            "return_item_collection_metrics": True,
+        }
 
     shown = [
         {key: short(value) if key == "item" else value for key, value in action.items() if value is not None}
         for action in actions
     ]
-    return Operation("TransactWriteItems", None, params, touches, describe("TransactWriteItems", None, actions=shown))
+    token = draw(st.sampled_from(["t1", "t1", "t2"])) if rarely(draw, 3) else None
+    text = describe("TransactWriteItems", None, actions=shown, token=token)
+    return Operation("TransactWriteItems", None, params, touches, text, token=token)
 
 
 operations = st.one_of(
@@ -915,10 +935,12 @@ class Outcome:
     code: str | None = None
     message: str | None = None
     reasons: list[str] | None = None
+    #: The items a failed condition returned (``ReturnValuesOnConditionCheckFailure``).
+    old: Any = None
 
     def comparable(self) -> Any:
         if self.error is not None:
-            return ("error", self.error, self.code, self.reasons)
+            return ("error", self.error, self.code, self.reasons, self.old)
         return ("ok", self.output)
 
 
@@ -946,29 +968,41 @@ def capacity(entry: Mapping[str, Any] | None, client: dynamoxy.Client) -> Any:
     }
 
 
-async def perform(client: dynamoxy.Client, operation: Operation) -> Outcome:
+async def perform(client: dynamoxy.Client, operation: Operation, example: str = "") -> Outcome:
     method = METHODS[operation.operation]
     params = operation.params(client)
+    if operation.token is not None:
+        params["client_request_token"] = f"{operation.token}-{example}"
     try:
         if operation.operation in ("Query", "Scan"):
             pages = []
-            start = None
-            for _ in range(30):
-                output = await client.call(method, operation.operation, table=None, **params, exclusive_start_key=start)
-                pages.append(output)
-                start = output["last_evaluated_key"]
-                if start is None:
-                    break
+            parts = operation.segments
+            for part in [{}] if parts is None else [{"segment": n, "total_segments": parts} for n in range(parts)]:
+                start = None
+                for _ in range(30):
+                    page = params | part | {"exclusive_start_key": start}
+                    output = await client.call(method, operation.operation, table=None, **page)
+                    pages.append(output)
+                    start = output["last_evaluated_key"]
+                    if start is None:
+                        break
             return Outcome(output=read_output(operation, pages, client))
         output = await client.call(method, operation.operation, table=None, **params)
     except dynamoxy.DynamoxyError as error:
-        reasons = None
-        message = str(error)
-        if isinstance(error, dynamoxy.TransactionCanceledError):
-            reasons = [code for code, *_ in error.reasons]
-            message += "".join(f"\n  reason: {code}: {text}" for code, text, _ in error.reasons if code != "None")
-        return Outcome(error=type(error).__name__, code=error.code, message=message, reasons=reasons)
+        return failure(error)
     return Outcome(output=write_output(operation, output, client))
+
+
+def failure(error: dynamoxy.DynamoxyError) -> Outcome:
+    reasons = None
+    message = str(error)
+    returned = getattr(error, "item", None)
+    old = canonical(returned) if isinstance(returned, dict) else None
+    if isinstance(error, dynamoxy.TransactionCanceledError):
+        reasons = [code for code, *_ in error.reasons]
+        message += "".join(f"\n  reason: {code}: {text}" for code, text, _ in error.reasons if code != "None")
+        old = [canonical(item) if item is not None else None for *_, item in error.reasons]
+    return Outcome(error=type(error).__name__, code=error.code, message=message, reasons=reasons, old=old)
 
 
 def read_output(operation: Operation, pages: list[Mapping[str, Any]], client: dynamoxy.Client) -> Any:
@@ -988,7 +1022,21 @@ def read_output(operation: Operation, pages: list[Mapping[str, Any]], client: dy
         "items": bag([item for page in pages for item in page["items"]]),
         "count": sum(page["count"] for page in pages),
         "scanned": sum(page["scanned_count"] for page in pages),
-        "pages": len(pages),
+        # Which segment an item is in is the backend's choice.
+        "pages": len(pages) if operation.segments is None else None,
+    }
+
+
+def collections(metrics: Any, client: dynamoxy.Client) -> Any:
+    """The item collections a write reports, without their sizes: DynamoDB's are estimates."""
+    if metrics is None:
+        return None
+    if "item_collection_key" in metrics:
+        return canonical(metrics["item_collection_key"])
+    return {
+        unprefixed(table, client): sorted((canonical(entry["item_collection_key"]) for entry in entries), key=repr)
+        for table, entries in metrics.items()
+        if entries
     }
 
 
@@ -998,6 +1046,7 @@ def write_output(operation: Operation, output: Mapping[str, Any], client: dynamo
         attributes = output["attributes"]
         return {
             "attributes": canonical(attributes) if attributes is not None else None,
+            "collections": collections(output["item_collection_metrics"], client),
             "capacity": capacity(output["consumed_capacity"], client),
         }
     if name == "GetItem":
@@ -1015,6 +1064,7 @@ def write_output(operation: Operation, output: Mapping[str, Any], client: dynamo
     if name == "BatchWriteItem":
         return {
             "unprocessed": sorted(unprefixed(table, client) for table in output["unprocessed_items"]),
+            "collections": collections(output["item_collection_metrics"], client),
             "capacity": sorted((capacity(entry, client) for entry in output["consumed_capacity"]), key=repr),
         }
     if name == "TransactGetItems":
@@ -1023,7 +1073,10 @@ def write_output(operation: Operation, output: Mapping[str, Any], client: dynamo
             "capacity": sorted((capacity(entry, client) for entry in output["consumed_capacity"]), key=repr),
         }
     if name == "TransactWriteItems":
-        return {"capacity": sorted((capacity(entry, client) for entry in output["consumed_capacity"]), key=repr)}
+        return {
+            "collections": collections(output["item_collection_metrics"], client),
+            "capacity": sorted((capacity(entry, client) for entry in output["consumed_capacity"]), key=repr),
+        }
     raise AssertionError(name)
 
 
@@ -1407,17 +1460,47 @@ def reasons_left_out(quirk: Quirk) -> bool:
     return all(mine == theirs or theirs == "None" for mine, theirs in zip(memory, ministack, strict=True))
 
 
-def size_of_number(quirk: Quirk) -> bool:
-    """A condition or filter with ``size(path)`` of a stored number: size() of a number has no
-    value (Developer Guide: size takes a string, binary, set, list or map), so its comparison is
-    false, as in DynamoDB Local; MiniStack gives a number a size."""
+def size_of_what_has_none(quirk: Quirk) -> bool:
+    """A condition or filter with ``size(path)`` of a stored number, boolean or NULL: size() of them has
+    no value (Developer Guide: size takes a string, binary, set, list or map), so its comparison is
+    false, as in DynamoDB Local; MiniStack gives them a size."""
     for text, names, items in quirk.conditions():
         for path in re.findall(rf"size\(({PATH})\)", text):
             for item in items:
                 value = resolve(item, path, names)
-                if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
+                if value is None or isinstance(value, (bool, int, Decimal)):
                     return True
     return False
+
+
+def collections_of_a_transaction(quirk: Quirk) -> bool:
+    """MiniStack reports the item collections of condition checks too, one collection for each action, and none of a
+    delete that found no item (which it reports of ``DeleteItem``)."""
+    memory, ministack = quirk.memory.output, quirk.ministack.output
+    if quirk.operation.operation != "TransactWriteItems" or memory is None or ministack is None:
+        return False
+    return memory | {"collections": None} == ministack | {"collections": None}
+
+
+def two_mistakes(quirk: Quirk) -> bool:
+    """A write of an item over 400 KB whose expression is wrong too: each backend names one of the two mistakes."""
+    messages = (quirk.memory.message or "", quirk.ministack.message or "")
+    named = [re.search(SIZE_REFUSAL, message) is not None for message in messages]
+    expressions = [
+        re.search(r"Invalid \w+Expression|redundant parentheses", message) is not None for message in messages
+    ]
+    return named[0] != named[1] and expressions[0] != expressions[1] and named != expressions
+
+
+def units_of_a_smaller_index_entry(quirk: Quirk) -> bool:
+    """A transaction makes an item with a local index entry smaller: only the units differ."""
+    memory, ministack = quirk.memory.output, quirk.ministack.output
+    if quirk.operation.operation != "TransactWriteItems" or memory is None or ministack is None:
+        return False
+    if any(memory[name] != ministack[name] for name in memory if name != "capacity"):
+        return False
+    replaced = [quirk.stored(table, key) for table, key in quirk.operation.touches if table == MAIN]
+    return any(item is not None and ("ls" in item or "ln" in item) for item in replaced)
 
 
 def binary_contains(quirk: Quirk) -> bool:
@@ -1527,9 +1610,10 @@ QUIRKS: list[tuple[str, str, Case]] = [
         refused_with(r"Key attributes must be scalars"),
     ),
     (
-        "takes BETWEEN with bounds in the wrong order",
-        "DynamoDB refuses it in the request (round 7, query-between-reversed)",
-        refused_with(r"The BETWEEN operator requires upper bound to be greater than or equal to lower bound"),
+        "takes BETWEEN with bounds in the wrong order, or of two types",
+        "DynamoDB refuses both in the request (round 7, query-between-reversed; bounds of two types captured by "
+        "dynoxide-rs in eu-west-2, 2026-11-29)",
+        refused_with(r"The BETWEEN operator requires (upper bound to be greater|same data type for lower)"),
     ),
     (
         "refuses a function of an item's attribute of another type than its operand",
@@ -1549,10 +1633,10 @@ QUIRKS: list[tuple[str, str, Case]] = [
         reasons_left_out,
     ),
     (
-        "gives a number a size() (size(n) >= 0 is true for a number n)",
-        "Developer Guide: size() takes a string, binary, set, list or map; DynamoDB finds such a comparison false "
-        "(round 6, size-number, size-number-filter), as the in-memory backend does",
-        size_of_number,
+        "gives a number, a boolean and NULL a size() (size(n) >= 0 is true for a number n)",
+        "Developer Guide: size() takes a string, binary, set, list or map; DynamoDB finds such a comparison of a "
+        "number false (round 6, size-number, size-number-filter), as the in-memory backend does of all three",
+        size_of_what_has_none,
     ),
     (
         "finds no binary value contains() another (contains(b'\\x01\\x02', b'\\x01') is false)",
@@ -1574,6 +1658,26 @@ QUIRKS: list[tuple[str, str, Case]] = [
         "DynamoDB refuses it as of an item that exists (round 7, missing-remove-nested-set, "
         "tx-missing-remove-nested-set)",
         takes_a_missing_parent_of_a_missing_item,
+    ),
+    (
+        "reports the item collections of a transaction's condition checks, one for each action, none of missing items",
+        "dynoxide-rs reports what the actions wrote, each collection once; an open question of docs/parity",
+        collections_of_a_transaction,
+    ),
+    (
+        "forgets the ClientRequestToken of a cancelled transaction",
+        "DynamoDB keeps it with the request it came with (round 8, token-*)",
+        refused_with(r"Specified idempotent token was used with different request parameters"),
+    ),
+    (
+        "names another mistake of a write that has two, its item's size and an expression's",
+        "which one DynamoDB names is an open question of docs/parity: either answer is accepted",
+        two_mistakes,
+    ),
+    (
+        "bills a transaction the old size of a local index entry that it makes smaller",
+        "what DynamoDB bills is an open question of docs/parity: either answer is accepted",
+        units_of_a_smaller_index_entry,
     ),
 ]
 
@@ -1600,10 +1704,21 @@ class Backends:
     endpoint: str
 
     async def clear(self) -> None:
-        """Empties both backends' tables; MiniStack's are made anew when it stores items it cannot delete."""
+        """Empties both backends' tables; MiniStack's are made anew when it stores items it cannot delete, or
+        dynamoxy cannot read."""
         testing.clear(self.memory)
-        await clear_ministack(self.ministack)
-        if any((await raw_items(self.ministack)).values()):
+        try:
+            await clear_ministack(self.ministack)
+            left = any((await raw_items(self.ministack)).values())
+        except dynamoxy.TransportError as error:
+            # MiniStack stores numbers outside DynamoDB's range (arithmetic), which dynamoxy refuses to read.
+            if UNREADABLE not in str(error):
+                raise
+            left = True
+        except dynamoxy.ValidationError:
+            # MiniStack refuses to delete an item whose key it should not have stored (an empty one).
+            left = True
+        if left:
             # MiniStack takes some keys of the wrong type (an update of a key attribute), which it
             # then refuses in deletes.
             await drop_ministack(self.ministack)
@@ -1684,6 +1799,10 @@ async def clear_ministack(client: dynamoxy.Client) -> None:
             )
 
 
+#: What dynamoxy says of a stored number outside DynamoDB's range.
+UNREADABLE = "unexpected response from DynamoDB: invalid number"
+
+
 async def get(client: dynamoxy.Client, table: str, key: Mapping[str, Any]) -> Any:
     try:
         output = await client.call(
@@ -1691,15 +1810,20 @@ async def get(client: dynamoxy.Client, table: str, key: Mapping[str, Any]) -> An
         )
     except dynamoxy.ValidationError as error:
         return ("invalid key", type(error).__name__)
+    except dynamoxy.TransportError as error:
+        if UNREADABLE not in str(error):
+            raise
+        return ("unreadable", str(error))
     return canonical(output["item"]) if output["item"] is not None else None
 
 
 async def run_example(backends: Backends, steps: list[Operation]) -> None:
     await backends.clear()
+    example = uuid.uuid4().hex[:12]
     for number, operation in enumerate(steps):
         before = await raw_items(backends.memory)
-        memory = await perform(backends.memory, operation)
-        ministack = await perform(backends.ministack, operation)
+        memory = await perform(backends.memory, operation, example)
+        ministack = await perform(backends.ministack, operation, example)
         if without_capacity(memory, ministack):
             event(f"MiniStack returns no consumed capacity of {operation.operation}")
         note(f"step {number}: {operation!r}\n  memory:    {memory}\n  ministack: {ministack}")

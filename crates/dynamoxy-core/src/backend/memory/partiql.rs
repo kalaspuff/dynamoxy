@@ -3,41 +3,55 @@
 //! ```text
 //! SELECT * | path, ... FROM "table"["index"] [WHERE condition] [ORDER BY key [ASC|DESC], ...]
 //! INSERT INTO "table" VALUE {'attr': value, ...}
-//! UPDATE "table" SET path = value [, ...] [REMOVE path [, ...]] WHERE key = value [AND ...] [RETURNING ALL NEW *|ALL OLD *]
+//! UPDATE "table" SET path = value [, ...] [REMOVE path [, ...]] WHERE key = value [AND ...] [RETURNING (ALL|MODIFIED) (OLD|NEW) *]
 //! DELETE FROM "table" WHERE key = value [AND ...] [RETURNING ALL OLD *]
 //! ```
 //!
 //! Values: `?` parameters, `'strings'`, numbers, `TRUE`, `FALSE`, `NULL`, `[lists]`, `{'maps': ...}`,
-//! `<<sets>>`. Conditions: `= <> != < <= > >=`, `BETWEEN`, `IN [...]`, `IS [NOT] MISSING`,
-//! `IS [NOT] NULL`, `AND`, `OR`, `NOT`, `begins_with`, `contains`, `attribute_type`, `size`.
+//! `<<sets>>`. Conditions: `= <> != < <= > >=`, `[NOT] BETWEEN`, `[NOT] IN [...]`,
+//! `IS [NOT] MISSING` (or a type: `NULL`, `STRING`, ...), `AND`, `OR`, `NOT`, `begins_with`,
+//! `contains`, `attribute_type`, `size`.
 //! `SET` values: `value`, `path + value`, `path - value`, `list_append(path, value)`,
 //! `set_add(path, <<...>>)`, `set_delete(path, <<...>>)`.
 //!
 //! WHERE conditions become the same [`Condition`] AST as expressions, so evaluation matches.
+//! What DynamoDB refuses of a statement it can read is in [`super::partiql_checks`].
 //!
 //! `ORDER BY` follows DynamoDB, which runs such a SELECT as one query per partition key value:
 //! the WHERE clause must name the partition key values (`=` or `IN`, joined by `AND`, or `OR`s of
 //! them), the keys are the partition and sort key of the table or index, and with more than one
 //! partition key value the partition key must be one of them. Results are ordered by partition
 //! key value, then by sort key, each in the direction of its first `ORDER BY` key (ascending by
-//! default), and pages continue in that order.
+//! default), and pages continue in that order. An `ORDER BY` without the sort key returns each
+//! partition by sort key descending, whichever direction the partition key has (captured against
+//! DynamoDB by dynoxide-rs in eu-west-2 and us-east-1 on 2026-10-09).
+//!
+//! A `SELECT` returns the value of each path under the last name in it: `a.b` as `b`, `a.l[0]` as
+//! `l[0]`, not nested as a `ProjectionExpression` does.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
-use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table, read_units};
+use super::partiql_checks::{
+    KeyRanges, check_key_type, check_overlaps_of, check_projection, check_read_keys, check_statement,
+    check_update_operands, check_update_paths, named_item, reads_by_key, selected_name,
+};
+use super::table::{
+    CapacityMeter, HASH_KEY_TOO_LARGE, Index, KEY_MISMATCH, KeyAttribute, KeyInfo, PageRead, RANGE_KEY_TOO_LARGE,
+    StoredKey, Table, read_units, write_units,
+};
 use super::{State, table_not_found};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{
     Comparator, Condition, Operand, Path, PathElement, SetValue, UpdateExpression, UpdateOperand, condition_paths,
-    evaluate, is_idempotent, project, validate_update,
+    evaluate, is_idempotent, project, resolve,
 };
 use crate::types::{
     BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchStatementError, BatchStatementResponse,
     ExecuteStatementInput, ExecuteStatementOutput, ExecuteTransactionInput, ExecuteTransactionOutput,
-    ParameterizedStatement, ReturnValuesOnConditionCheckFailure,
+    ReturnValuesOnConditionCheckFailure,
 };
 use crate::value::{AttributeValue, Item, Number, item_size};
 
@@ -182,21 +196,30 @@ fn location(text: &[char], (start, end): Span) -> String {
 
 /// Which attributes an `UPDATE` / `DELETE` returns.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Returning {
+pub(super) enum Returning {
     None,
     AllOld,
     AllNew,
+    /// Only the paths the statement sets or removes, before it or after it.
+    ModifiedOld,
+    ModifiedNew,
+}
+
+impl Returning {
+    fn returns_old(self) -> bool {
+        matches!(self, Self::AllOld | Self::ModifiedOld)
+    }
 }
 
 /// One key of an `ORDER BY` clause.
 #[derive(Debug)]
-struct OrderKey {
+pub(super) struct OrderKey {
     name: String,
     descending: bool,
 }
 
 #[derive(Debug)]
-enum Statement {
+pub(super) enum Statement {
     Select {
         table: String,
         index: Option<String>,
@@ -236,6 +259,20 @@ impl Statement {
     }
 }
 
+/// The types `IS` tests besides `MISSING`, and DynamoDB's names of them. Captured against DynamoDB
+/// by dynoxide-rs (`tests/partiql_is_and_grammar.rs`).
+const IS_TYPES: [(&str, &str); 9] = [
+    ("NULL", "NULL"),
+    ("BOOL", "BOOL"),
+    ("BOOLEAN", "BOOL"),
+    ("NUMERIC", "N"),
+    ("STRING", "S"),
+    ("BLOB", "B"),
+    ("STRUCT", "M"),
+    ("TUPLE", "M"),
+    ("LIST", "L"),
+];
+
 /// How deep parentheses, `NOT` and the brackets of values may nest. Values hold at most 32
 /// levels and conditions this deep are contrived; the parser refuses deeper statements before its
 /// recursion could exhaust the stack of the thread it runs on (2 MiB for runtime threads, and
@@ -252,7 +289,13 @@ struct Parser<'a> {
     next_parameter: usize,
     /// How many parentheses, `NOT`s and value brackets enclose the current position.
     depth: usize,
+    /// While the item of an `INSERT` is read (outside its lists), the keys that enclose the
+    /// current position, without the attribute they are in.
+    item_path: Option<String>,
 }
+
+/// DynamoDB's refusal of a `<<set>>` whose first member is a parameter.
+const PARAMETER_IN_BAG: &str = "Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags";
 
 impl Parser<'_> {
     /// Runs `parse` one nesting level deeper (see [`MAX_NESTING`]).
@@ -371,6 +414,15 @@ impl Parser<'_> {
         Ok(value)
     }
 
+    /// DynamoDB's refusal of a `?` within a value, where it takes literals only.
+    fn misplaced_parameter(&self) -> Error {
+        invalid(format!(
+            "Unsupported data type: Parameter under key root{} at {}",
+            self.item_path.as_deref().unwrap_or_default(),
+            self.at(self.position)
+        ))
+    }
+
     fn literal(&mut self) -> Result<AttributeValue> {
         match self.next() {
             Some(Token::Param) => self.parameter(),
@@ -382,6 +434,7 @@ impl Parser<'_> {
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("false") => Ok(AttributeValue::Bool(false)),
             Some(Token::Word(word)) if word.eq_ignore_ascii_case("null") => Ok(AttributeValue::Null),
             Some(Token::Symbol("[")) => self.nested(|parser| {
+                let item_path = parser.item_path.take();
                 let mut values = Vec::new();
                 while !parser.at_symbol("]") {
                     values.push(parser.literal()?);
@@ -390,9 +443,12 @@ impl Parser<'_> {
                     }
                 }
                 parser.symbol("]")?;
+                parser.item_path = item_path;
                 Ok(AttributeValue::L(values))
             }),
             Some(Token::Symbol("{")) => self.nested(|parser| {
+                // The item itself, or a map in it (whose keys a refusal names).
+                let within = parser.item_path.clone().filter(|_| parser.depth > 1);
                 let mut map = Item::new();
                 while !parser.at_symbol("}") {
                     let key = match parser.next() {
@@ -400,7 +456,16 @@ impl Parser<'_> {
                         _ => return Err(parser.error()),
                     };
                     parser.symbol(":")?;
+                    if let Some(path) = &within {
+                        parser.item_path = Some(format!("{path}.{key}"));
+                        if parser.peek() == Some(&Token::Param) {
+                            return Err(parser.misplaced_parameter());
+                        }
+                    }
                     map.insert(key, parser.literal()?);
+                    if within.is_some() {
+                        parser.item_path.clone_from(&within);
+                    }
                     if !parser.at_symbol("}") {
                         parser.symbol(",")?;
                     }
@@ -411,6 +476,14 @@ impl Parser<'_> {
             Some(Token::Symbol("<<")) => self.nested(|parser| {
                 let mut values = Vec::new();
                 while !parser.at_symbol(">>") {
+                    // Captured against DynamoDB by dynoxide-rs (tests/partiql_literal_refusals.rs).
+                    if parser.peek() == Some(&Token::Param) {
+                        return Err(if values.is_empty() {
+                            invalid(format!("{PARAMETER_IN_BAG} at {}", parser.at(parser.position)))
+                        } else {
+                            parser.misplaced_parameter()
+                        });
+                    }
                     values.push(parser.literal()?);
                     if !parser.at_symbol(">>") {
                         parser.symbol(",")?;
@@ -506,7 +579,7 @@ impl Parser<'_> {
                 Condition::AttributeNotExists(path)
             } else {
                 self.symbol(",")?;
-                let argument = Operand::Value(self.literal()?);
+                let argument = self.operand()?;
                 match lower.as_str() {
                     "begins_with" => Condition::BeginsWith(path, argument),
                     "contains" => Condition::Contains(path, argument),
@@ -526,21 +599,29 @@ impl Parser<'_> {
             let Operand::Path(path) = left else { return Err(self.error()) };
             let condition = if self.at_keyword("MISSING") {
                 self.position += 1;
-                Condition::AttributeNotExists(path)
-            } else if self.at_keyword("NULL") {
-                self.position += 1;
-                Condition::AttributeType(path, Operand::Value(AttributeValue::s("NULL")))
+                return Ok(if negated {
+                    Condition::AttributeExists(path)
+                } else {
+                    Condition::AttributeNotExists(path)
+                });
+            } else if let Some((_, kind)) = IS_TYPES.iter().find(|(word, _)| self.at_keyword(word)) {
+                Condition::AttributeType(path, Operand::Value(AttributeValue::s(*kind)))
             } else {
-                return Err(self.error());
+                return Err(invalid("Statement wasn't well formed, can't be processed: Expected type name"));
             };
+            self.position += 1;
             return Ok(if negated { Condition::Not(Box::new(condition)) } else { condition });
         }
+        // `x NOT IN [...]` is `NOT x IN [...]`, and so is `x NOT BETWEEN ...`.
+        let negated = self.at_keyword("NOT");
+        self.position += usize::from(negated);
+        let negate = |condition: Condition| if negated { Condition::Not(Box::new(condition)) } else { condition };
         if self.at_keyword("BETWEEN") {
             self.position += 1;
             let low = self.operand()?;
             self.keyword("AND")?;
             let high = self.operand()?;
-            return Ok(Condition::Between(left, low, high));
+            return Ok(negate(Condition::Between(left, low, high)));
         }
         if self.at_keyword("IN") {
             self.position += 1;
@@ -554,7 +635,10 @@ impl Parser<'_> {
                 }
             }
             self.position += 1;
-            return Ok(Condition::In(left, candidates));
+            return Ok(negate(Condition::In(left, candidates)));
+        }
+        if negated {
+            return Err(self.error());
         }
         let comparator = match self.next() {
             Some(Token::Symbol("=")) => Comparator::Eq,
@@ -583,13 +667,14 @@ impl Parser<'_> {
             return Ok(Returning::None);
         }
         self.position += 1;
-        self.keyword("ALL")?;
-        let returning = if self.at_keyword("OLD") {
-            Returning::AllOld
-        } else if self.at_keyword("NEW") {
-            Returning::AllNew
-        } else {
-            return Err(self.error());
+        let modified = self.at_keyword("MODIFIED");
+        self.keyword(if modified { "MODIFIED" } else { "ALL" })?;
+        let returning = match (self.at_keyword("OLD"), self.at_keyword("NEW")) {
+            (true, _) if modified => Returning::ModifiedOld,
+            (true, _) => Returning::AllOld,
+            (_, true) if modified => Returning::ModifiedNew,
+            (_, true) => Returning::AllNew,
+            _ => return Err(self.error()),
         };
         self.position += 1;
         if !self.at_symbol("*") {
@@ -642,7 +727,10 @@ impl Parser<'_> {
                 ));
             }
             self.keyword("VALUE")?;
-            let AttributeValue::M(item) = self.literal()? else {
+            self.item_path = Some(String::new());
+            let value = self.literal()?;
+            self.item_path = None;
+            let AttributeValue::M(item) = value else {
                 return Err(invalid("Unsupported operation: Inserting a value that is not a tuple is not supported"));
             };
             Statement::Insert { table, item }
@@ -700,10 +788,16 @@ impl Parser<'_> {
             self.keyword("WHERE")?;
             let condition = self.condition()?;
             let returning = self.returning()?;
-            if returning == Returning::AllNew {
-                return Err(invalid(
-                    "Invalid returning clause: RETURNING ALL NEW *. Only RETURNING ALL OLD * is allowed in DELETE statements.",
-                ));
+            let refused = match returning {
+                Returning::None | Returning::AllOld => None,
+                Returning::AllNew => Some("ALL NEW"),
+                Returning::ModifiedOld => Some("MODIFIED OLD"),
+                Returning::ModifiedNew => Some("MODIFIED NEW"),
+            };
+            if let Some(refused) = refused {
+                return Err(invalid(format!(
+                    "Invalid returning clause: RETURNING {refused} *. Only RETURNING ALL OLD * is allowed in DELETE statements."
+                )));
             }
             Statement::Delete { table, condition, returning }
         } else {
@@ -841,17 +935,30 @@ fn set_value(values: Vec<AttributeValue>) -> Result<AttributeValue> {
 /// `OR` chain into nested trees without nesting (dropping and evaluating them recurses).
 const MAX_STATEMENT_LENGTH: usize = 8192;
 
-fn parse(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
+/// Refuses a statement that is too long, which `member` of the request holds.
+fn check_length(statement: &str, member: &str) -> Result<()> {
     // The statement may hold values: the message leaves it out.
     if statement.chars().count() > MAX_STATEMENT_LENGTH {
         return Err(invalid(format!(
-            "1 validation error detected: Value at 'statement' failed to satisfy constraint: Member must have length \
+            "1 validation error detected: Value at '{member}' failed to satisfy constraint: Member must have length \
              less than or equal to {MAX_STATEMENT_LENGTH}"
         )));
     }
+    Ok(())
+}
+
+/// Parses a statement to run it, refusing what DynamoDB refuses before it looks up the table.
+fn checked(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
+    let statement = parse(statement, parameters)?;
+    check_statement(&statement)?;
+    Ok(statement)
+}
+
+fn parse(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
+    check_length(statement, "statement")?;
     let (tokens, spans) = lex(statement)?;
     let text = statement.chars().collect();
-    Parser { tokens, spans, text, position: 0, parameters, next_parameter: 0, depth: 0 }.statement()
+    Parser { tokens, spans, text, position: 0, parameters, next_parameter: 0, depth: 0, item_path: None }.statement()
 }
 
 /// What a statement does, for the client's retries of attempts that may have been applied (any
@@ -862,7 +969,7 @@ pub(crate) enum Effect {
     Read,
     /// A write that may be sent again: `INSERT`, `DELETE` or an idempotent `UPDATE`.
     Resendable {
-        /// `RETURNING ALL OLD *`.
+        /// `RETURNING ALL OLD *` or `MODIFIED OLD *`.
         returns_old: bool,
         /// A `DELETE`.
         delete: bool,
@@ -892,11 +999,11 @@ pub(crate) fn effect(statement: &str, parameters: &[AttributeValue]) -> Effect {
         Ok(Statement::Select { .. }) => Effect::Read,
         Ok(Statement::Insert { .. }) => Effect::Resendable { returns_old: false, delete: false },
         Ok(Statement::Update { update, returning, .. }) if is_idempotent(&update) => {
-            Effect::Resendable { returns_old: returning == Returning::AllOld, delete: false }
+            Effect::Resendable { returns_old: returning.returns_old(), delete: false }
         }
         Ok(Statement::Update { .. }) => Effect::Once,
         Ok(Statement::Delete { returning, .. }) => {
-            Effect::Resendable { returns_old: returning == Returning::AllOld, delete: true }
+            Effect::Resendable { returns_old: returning.returns_old(), delete: true }
         }
         // Syntax this subset does not parse: reads are safe to send again, writes may not be.
         Err(_) => {
@@ -952,23 +1059,28 @@ fn partition_values(condition: &Condition, partition: &str) -> Option<Vec<Attrib
     }
 }
 
-/// Checks an `ORDER BY` clause like DynamoDB and returns the directions of the partition and
-/// the sort key (`true`: descending).
-fn order_directions(order: &[OrderKey], condition: Option<&Condition>, key: &KeyInfo) -> Result<(bool, bool)> {
-    let condition =
-        condition.ok_or_else(|| invalid("Must have WHERE clause in the statement when using ORDER BY clause."))?;
-    let values = partition_values(condition, &key.partition.name).ok_or_else(|| {
-        invalid("Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.")
-    })?;
-    let sort = key.sort.as_ref().map(|sort| sort.name.as_str());
-    if let Some(other) =
-        order.iter().find(|entry| entry.name != key.partition.name && Some(entry.name.as_str()) != sort)
-    {
-        return Err(invalid(format!(
-            "Variable reference {} in ORDER BY clause must be part of the primary key",
-            other.name
-        )));
+/// Checks what an `ORDER BY` clause names like DynamoDB.
+fn check_order(order: &[OrderKey], condition: Option<&Condition>, key: &KeyInfo) -> Result<()> {
+    if condition.is_none() {
+        return Err(invalid("Must have WHERE clause in the statement when using ORDER BY clause."));
     }
+    if let Some(other) = order.iter().find(|entry| !key.has(&entry.name)) {
+        return Err(invalid(format!("Attribute {} in ORDER BY clause must be part of the primary key", other.name)));
+    }
+    Ok(())
+}
+
+/// The directions of the partition and the sort key of a checked `ORDER BY` clause (`true`:
+/// descending), and what the clause needs of the WHERE clause.
+fn order_directions(order: &[OrderKey], condition: Option<&Condition>, key: &KeyInfo) -> Result<(bool, bool)> {
+    let values = condition
+        .filter(|condition| reads_by_key(key, condition))
+        .and_then(|condition| partition_values(condition, &key.partition.name))
+        .ok_or_else(|| {
+            invalid(
+                "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
+            )
+        })?;
     let direction =
         |name: Option<&str>| order.iter().find(|entry| Some(entry.name.as_str()) == name).map(|entry| entry.descending);
     let partition = direction(Some(&key.partition.name));
@@ -977,7 +1089,7 @@ fn order_directions(order: &[OrderKey], condition: Option<&Condition>, key: &Key
             "Must have hash key in ORDER BY clause when more than one hash key condition specified in WHERE clause.",
         ));
     }
-    Ok((partition.unwrap_or(false), direction(sort).unwrap_or(false)))
+    Ok((partition.unwrap_or(false), direction(key.sort.as_ref().map(|sort| sort.name.as_str())).unwrap_or(true)))
 }
 
 /// The order of two values of a key attribute (by value, as DynamoDB orders keys).
@@ -988,22 +1100,6 @@ fn key_order(left: &Item, right: &Item, name: &str) -> std::cmp::Ordering {
     }
 }
 
-/// The full primary key named by a WHERE clause (required by UPDATE and DELETE).
-fn full_key(table: &Table, condition: &Condition) -> Result<Item> {
-    let mut found = Vec::new();
-    equalities(condition, &mut found);
-    let mut key = Item::new();
-    for name in table.key.names() {
-        let value = found
-            .iter()
-            .find(|(attribute, _)| attribute == name)
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| invalid("Where clause does not contain a mandatory equality on all key attributes"))?;
-        key.insert(name.to_owned(), value);
-    }
-    Ok(key)
-}
-
 /// The item a statement reads or writes: its table name and key (for a write, the key
 /// [`prepare_write`] writes). `None` when the table does not exist or the statement names no
 /// full key.
@@ -1011,46 +1107,83 @@ fn addressed_item<'a>(state: &State, statement: &'a Statement) -> Option<(&'a st
     let table = state.tables.get(statement.table())?;
     let key = match statement {
         Statement::Insert { item, .. } => table.key.item_key(item),
-        Statement::Update { condition, .. }
-        | Statement::Delete { condition, .. }
-        | Statement::Select { condition: Some(condition), .. } => {
-            full_key(table, condition).and_then(|key| table.key.exact_key(&key))
+        Statement::Update { condition, .. } | Statement::Delete { condition, .. } => {
+            write_key(table, condition).and_then(|key| table.key.exact_key(&key))
         }
-        Statement::Select { condition: None, .. } => return None,
+        Statement::Select { condition: Some(condition), index: None, .. } => {
+            table.key.exact_key(&named_item(&table.key, condition)?)
+        }
+        Statement::Select { .. } => return None,
     };
     Some((statement.table(), key.ok()?))
 }
 
-/// The key an `UPDATE` or `DELETE` writes: like [`full_key`], refusing a key attribute given
-/// two values ("Multiple conditions on same key pk. Only single item Update/Insert/Delete are
-/// supported", captured against DynamoDB by dynoxide-rs); the same value twice is one key.
-fn write_key(table: &Table, condition: &Condition) -> Result<Item> {
+/// The value an `UPDATE` or `DELETE` gives each key attribute it names, in its top-level
+/// equalities, and the refusal of a key attribute given two values ("Multiple conditions on same
+/// key pk. Only single item Update/Insert/Delete are supported", captured against DynamoDB by
+/// dynoxide-rs); the same value twice is one key.
+fn named_keys(key: &KeyInfo, condition: &Condition) -> impl Iterator<Item = Result<(KeyAttribute, AttributeValue)>> {
     let mut found = Vec::new();
     equalities(condition, &mut found);
-    for name in table.key.names() {
-        let mut values = found.iter().filter(|(attribute, _)| attribute == name).map(|(_, value)| value);
-        if let Some(first) = values.next()
-            && values.any(|value| value != first)
-        {
-            return Err(invalid(format!(
-                "Multiple conditions on same key {name}. Only single item Update/Insert/Delete are supported"
-            )));
+    key.attributes().cloned().collect::<Vec<_>>().into_iter().filter_map(move |attribute| {
+        let mut values = found.iter().filter(|(name, _)| *name == attribute.name).map(|(_, value)| value);
+        let first = values.next()?.clone();
+        if values.any(|value| *value != first) {
+            return Some(Err(invalid(format!(
+                "Multiple conditions on same key {}. Only single item Update/Insert/Delete are supported",
+                attribute.name
+            ))));
         }
+        Some(Ok((attribute, first)))
+    })
+}
+
+/// The key an `UPDATE` or `DELETE` writes, which its WHERE clause has to name in full.
+fn write_key(table: &Table, condition: &Condition) -> Result<Item> {
+    let mut key = Item::new();
+    for named in named_keys(&table.key, condition) {
+        let (attribute, value) = named?;
+        check_key_type(&attribute, &value)?;
+        key.insert(attribute.name, value);
     }
-    full_key(table, condition)
+    if key.len() < table.key.names().len() {
+        return Err(invalid("Where clause does not contain a mandatory equality on all key attributes"));
+    }
+    Ok(key)
+}
+
+/// Whether a WHERE clause asks more than which key its item has.
+fn asks_more_than_the_key(key: &KeyInfo, condition: &Condition) -> bool {
+    match condition {
+        Condition::And(left, right) => asks_more_than_the_key(key, left) || asks_more_than_the_key(key, right),
+        Condition::Compare(Operand::Path(path), Comparator::Eq, Operand::Value(_))
+        | Condition::Compare(Operand::Value(_), Comparator::Eq, Operand::Path(path)) => {
+            !path.is_top_level() || !key.has(path.root())
+        }
+        _ => true,
+    }
 }
 
 /// Prepares a write statement (shared by single statements, batches and transactions).
 /// `on_failure` says what a failed condition returns (`ALL_OLD`: the stored item).
+///
+/// A key of the wrong type has PartiQL's own message in an `INSERT`, too, except in a transaction,
+/// which checks it like `PutItem` (`in_transaction`).
 fn prepare_write(
     state: &State,
     statement: &Statement,
     on_failure: ReturnValuesOnConditionCheckFailure,
+    in_transaction: bool,
 ) -> Result<(Prepared, Returning), Failure> {
     let table = state.table(statement.table())?;
     let none = ReturnValuesOnConditionCheckFailure::None;
     match statement {
         Statement::Insert { item, .. } => {
+            if !in_transaction {
+                for attribute in table.key.attributes() {
+                    item.get(&attribute.name).map_or(Ok(()), |value| check_key_type(attribute, value))?;
+                }
+            }
             let key = table.validate_item(item)?;
             if table.items.contains_key(&key) {
                 return Err(Failure::Invalid(
@@ -1060,11 +1193,14 @@ fn prepare_write(
             Ok((prepare_put(table, item.clone(), None, none)?, Returning::None))
         }
         Statement::Update { update, condition, returning, .. } => {
-            validate_update(update, &table.key.names())?;
             let key = write_key(table, condition)?;
+            check_update_paths(update, &table.key)?;
             let stored = table.key.exact_key(&key)?;
-            if !table.items.contains_key(&stored) {
+            let Some(old) = table.items.get(&stored) else {
                 return Err(Failure::Condition(None));
+            };
+            if evaluate(condition, old) {
+                check_update_operands(update)?;
             }
             Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure)?, *returning))
         }
@@ -1088,11 +1224,18 @@ fn prepare_write(
     }
 }
 
-fn returned(prepared_old: Option<Item>, prepared_new: Option<Item>, returning: Returning) -> Vec<Item> {
+/// What a write returns, `paths` being those it changed. A `MODIFIED` clause that leaves nothing
+/// returns no row (captured against DynamoDB by dynoxide-rs, `tests/partiql.rs`).
+fn returned(old: Option<Item>, new: Option<Item>, returning: Returning, paths: &[Path]) -> Vec<Item> {
+    let modified = |item: Option<Item>| {
+        item.map(|item| project(&item, paths)).into_iter().filter(|item| !item.is_empty()).collect()
+    };
     match returning {
         Returning::None => Vec::new(),
-        Returning::AllOld => prepared_old.into_iter().collect(),
-        Returning::AllNew => prepared_new.into_iter().collect(),
+        Returning::AllOld => old.into_iter().collect(),
+        Returning::AllNew => new.into_iter().collect(),
+        Returning::ModifiedOld => modified(old),
+        Returning::ModifiedNew => modified(new),
     }
 }
 
@@ -1246,28 +1389,22 @@ fn check_index_attributes(
 }
 
 /// Whether a WHERE clause is keyed on `partition` the way DynamoDB decides to query rather than
-/// scan an index: it has no `OR` once `NOT` is pushed down to its conditions, and one of the
-/// conditions it joins with `AND` is `partition = ...` or `partition IN [...]`.
+/// scan an index: one of the conditions it joins with `AND` is `partition = ...` or
+/// `partition IN [...]`, also beside an `OR` of others (captured by dynoxide-rs in eu-west-2 and
+/// us-east-1, 2026-10-23).
 fn keys_partition(condition: &Condition, partition: &str) -> bool {
-    fn conjunction(condition: &Condition, negated: bool) -> bool {
-        match condition {
-            Condition::And(left, right) if !negated => conjunction(left, negated) && conjunction(right, negated),
-            Condition::Or(left, right) if negated => conjunction(left, negated) && conjunction(right, negated),
-            Condition::And(..) | Condition::Or(..) => false,
-            Condition::Not(inner) => conjunction(inner, !negated),
-            _ => true,
-        }
+    let is_partition = |operand: &Operand| matches!(operand, Operand::Path(path) if path.is_top_level() && path.root() == partition);
+    match condition {
+        Condition::And(left, right) => keys_partition(left, partition) || keys_partition(right, partition),
+        Condition::Compare(left, Comparator::Eq, right) => is_partition(left) || is_partition(right),
+        Condition::In(value, _) => is_partition(value),
+        _ => false,
     }
-    fn names_partition(condition: &Condition, partition: &str) -> bool {
-        let is_partition = |operand: &Operand| matches!(operand, Operand::Path(path) if path.is_top_level() && path.root() == partition);
-        match condition {
-            Condition::And(left, right) => names_partition(left, partition) || names_partition(right, partition),
-            Condition::Compare(left, Comparator::Eq, right) => is_partition(left) || is_partition(right),
-            Condition::In(value, _) => is_partition(value),
-            _ => false,
-        }
-    }
-    conjunction(condition, false) && names_partition(condition, partition)
+}
+
+/// What a `SELECT` of `paths` returns of an item: the value of each path under its own name.
+fn selected(item: &Item, paths: &[Path]) -> Item {
+    paths.iter().filter_map(|path| Some((selected_name(path), resolve(item, path)?.clone()))).collect()
 }
 
 fn select(
@@ -1287,17 +1424,31 @@ fn select(
         None => None,
     };
     if consistent && index.is_some_and(|index| index.global) {
-        return Err(invalid("Consistent reads are not supported on global secondary indexes"));
+        return Err(invalid("Strongly consistent read is not supported on Global Secondary Indexes"));
     }
     let key = index.map_or(&table.key, |index| &index.key);
+    // The keys an ORDER BY names are checked before the WHERE clause, and what it needs of the
+    // WHERE clause after it (captured against DynamoDB by dynoxide-rs).
+    if !order.is_empty() {
+        check_order(order, condition.as_ref(), key)?;
+    }
+    if let Some(condition) = condition {
+        check_read_keys(key, condition)?;
+    }
     let directions = if order.is_empty() { None } else { Some(order_directions(order, condition.as_ref(), key)?) };
+    if let Some(paths) = projection {
+        check_projection(paths)?;
+    }
     if let Some(index) = index {
         check_index_attributes(index, &table.key, projection.as_deref(), condition.as_ref())?;
     }
     // A WHERE clause that names the partition key values is one query per value (no scan): only
     // their items are read, evaluated (`Limit`) and charged.
-    let partitions: Option<Vec<StoredKey>> =
-        condition.as_ref().and_then(|condition| partition_values(condition, &key.partition.name)).map(|values| {
+    let partitions: Option<Vec<StoredKey>> = condition
+        .as_ref()
+        .filter(|condition| reads_by_key(key, condition))
+        .and_then(|condition| partition_values(condition, &key.partition.name))
+        .map(|values| {
             let mut partitions: Vec<StoredKey> = values.into_iter().map(|value| StoredKey::new(value, None)).collect();
             partitions.sort();
             partitions.dedup();
@@ -1384,7 +1535,14 @@ fn select(
     let mut output = ExecuteStatementOutput::default();
     let mut read = PageRead::new(consistent);
     let mut last = None;
-    let mut rows = rows.peekable();
+    // Of the partitions, a sort key condition reads the keys it gives alone. A page that `Limit`
+    // ends has a `NextToken` even when no key is left, except after a plain read of a key range
+    // in ascending order (captured against DynamoDB by dynoxide-rs in eu-west-2 and us-east-1 on
+    // 2026-11-06 and 2026-11-13).
+    let ranges = KeyRanges::new(key, condition.as_ref());
+    let ends_with_last_key = ranges.ends_with_last_key() && directions.is_none_or(|(_, descending)| !descending);
+    let mut limit_reached = false;
+    let mut rows = rows.filter(|item| ranges.take(item)).peekable();
     for (row, item) in rows.by_ref().enumerate() {
         let visible = match index {
             Some(index) => index.projected(item, &table.key),
@@ -1397,16 +1555,17 @@ fn select(
         }
         if condition.as_ref().is_none_or(|condition| evaluate(condition, &visible)) {
             output.items.push(match projection {
-                Some(paths) => project(if fetch { item } else { &visible }, paths),
+                Some(paths) => selected(if fetch { item } else { &visible }, paths),
                 None => visible.into_owned(),
             });
         }
-        if limit.is_some_and(|limit| row + 1 >= limit as usize) || read.is_full() {
+        limit_reached = limit.is_some_and(|limit| row + 1 >= limit as usize);
+        if limit_reached || read.is_full() {
             break;
         }
     }
     if let Some(last) = last
-        && rows.peek().is_some()
+        && (rows.peek().is_some() || (limit_reached && !ends_with_last_key))
     {
         let mut last_key = table.key.key_of(last);
         if let Some(index) = index {
@@ -1429,7 +1588,7 @@ pub fn execute_statement(state: &mut State, input: &ExecuteStatementInput) -> Re
             "1 validation error detected: Value '0' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1",
         ));
     }
-    let statement = parse(&input.statement, &input.parameters)?;
+    let statement = checked(&input.statement, &input.parameters)?;
     if statement.is_read() {
         return select(
             state,
@@ -1441,7 +1600,8 @@ pub fn execute_statement(state: &mut State, input: &ExecuteStatementInput) -> Re
         );
     }
     let on_failure = input.return_values_on_condition_check_failure;
-    let (prepared, returning) = prepare_write(state, &statement, on_failure).map_err(Failure::into_error)?;
+    let (mut prepared, returning) = prepare_write(state, &statement, on_failure, false).map_err(Failure::into_error)?;
+    let paths = std::mem::take(&mut prepared.updated_paths);
     let table_name = prepared.table.clone();
     let new = prepared.new.clone();
     let mut meter = CapacityMeter::default();
@@ -1455,7 +1615,7 @@ pub fn execute_statement(state: &mut State, input: &ExecuteStatementInput) -> Re
         None
     };
     Ok(ExecuteStatementOutput {
-        items: returned(old, new, returning),
+        items: returned(old, new, returning, &paths),
         next_token: None,
         last_evaluated_key: None,
         consumed_capacity: meter.table_report(&table_name, input.return_consumed_capacity),
@@ -1488,6 +1648,12 @@ fn statement_error(error: &Error) -> BatchStatementError {
     BatchStatementError { code, message: Some(message), item: None }
 }
 
+/// The reason a statement DynamoDB refuses cancels its transaction for.
+fn invalid_reason(error: &Error) -> CancellationReason {
+    let error = statement_error(error);
+    CancellationReason { code: error.code, message: error.message, item: None }
+}
+
 /// The error of a statement whose condition failed, with the stored item when it asked for it.
 fn condition_failed(item: Option<Item>) -> BatchStatementError {
     BatchStatementError {
@@ -1511,8 +1677,11 @@ pub fn batch_execute_statement(
             "1 validation error detected: Value at 'statements' failed to satisfy constraint: Member must have length less than or equal to 25 and greater than or equal to 1",
         ));
     }
+    for (index, request) in input.statements.iter().enumerate() {
+        check_length(&request.statement, &format!("statements.{}.member.statement", index + 1))?;
+    }
     let parsed: Vec<Result<Statement>> =
-        input.statements.iter().map(|request| parse(&request.statement, &request.parameters)).collect();
+        input.statements.iter().map(|request| checked(&request.statement, &request.parameters)).collect();
     let statements = || parsed.iter().filter_map(|statement| statement.as_ref().ok());
     if statements().any(Statement::is_read) && statements().any(|statement| !statement.is_read()) {
         return Err(invalid("Read and write requests together in the same batch is not supported."));
@@ -1528,83 +1697,131 @@ pub fn batch_execute_statement(
     let refused = refused_tables(state, statements());
     let mut output = BatchExecuteStatementOutput::default();
     let mut meter = CapacityMeter::default();
+    // What the failed writes tried to write, charged only when another statement ran.
+    let mut failed: Vec<(String, f64)> = Vec::new();
     for (request, statement) in input.statements.iter().zip(parsed) {
         let response = match statement {
-            Err(error) => BatchStatementResponse { error: Some(statement_error(&error)), table_name: None, item: None },
-            Ok(statement) if refused.contains(statement.table()) => BatchStatementResponse {
-                error: Some(statement_error(&table_not_found())),
-                table_name: Some(statement.table().to_owned()),
-                item: None,
-            },
-            Ok(statement) if statement.is_read() => {
+            Err(error) => refused_statement(&error, None),
+            Ok(statement) if refused.contains(statement.table()) => {
+                refused_statement(&table_not_found(), Some(statement.table()))
+            }
+            Ok(statement) if statement.is_read() => batch_read(state, &statement, request.consistent_read, &mut meter),
+            Ok(statement) => {
                 let table_name = statement.table().to_owned();
-                match state.tables.get(&table_name) {
-                    Some(table)
-                        if !matches!(
-                            &statement,
-                            Statement::Select { condition: Some(condition), index: None, .. }
-                                if full_key(table, condition).is_ok()
-                        ) =>
-                    {
+                match prepare_write(state, &statement, request.return_values_on_condition_check_failure, false) {
+                    Ok((mut prepared, returning)) => {
+                        let (new, writes) = (prepared.new.clone(), prepared.writes);
+                        let paths = std::mem::take(&mut prepared.updated_paths);
+                        let old = if writes {
+                            apply(state, prepared, &mut meter, 1.0)
+                        } else {
+                            // A DELETE of a missing item is charged a write of the table.
+                            if let Some(table) = state.tables.get(&table_name) {
+                                meter.write(table, None, None, 1.0);
+                            }
+                            None
+                        };
+                        let item = returned(old, new, returning, &paths).into_iter().next();
+                        BatchStatementResponse { error: None, table_name: Some(table_name), item }
+                    }
+                    Err(Failure::Condition(item)) => {
+                        failed.push((table_name.clone(), 1.0));
                         BatchStatementResponse {
-                            error: Some(BatchStatementError {
-                                code: "ValidationError".into(),
-                                message: Some("Select statements within BatchExecuteStatement must specify the primary key in the where clause.".into()),
-                                item: None,
-                            }),
-                            table_name: None,
+                            error: Some(condition_failed(item)),
+                            table_name: Some(table_name),
                             item: None,
                         }
                     }
-                    _ => {
-                        let mode = crate::types::ReturnConsumedCapacity::Total;
-                        match select(state, &statement, request.consistent_read, None, None, mode) {
-                            Ok(result) => {
-                                // Each keyed read is charged on the table, summed per table.
-                                if let Some(capacity) = &result.consumed_capacity {
-                                    meter.read(&table_name, None, capacity.capacity_units);
-                                }
-                                BatchStatementResponse {
-                                    error: None,
-                                    table_name: Some(table_name),
-                                    item: result.items.into_iter().next(),
-                                }
-                            }
-                            Err(error) => BatchStatementResponse {
-                                error: Some(statement_error(&error)),
-                                table_name: Some(table_name),
-                                item: None,
-                            },
+                    Err(Failure::Invalid(error)) => {
+                        // Refused by its text, or by its key: nothing was tried, and only the
+                        // latter names the table.
+                        let of_its_key = refused_for_its_key(&error);
+                        let read = names_stored_item(state, &statement);
+                        let read = read
+                            && !matches!((&statement, state.tables.get(&table_name)), (Statement::Update { update, .. }, Some(table))
+                                if check_update_paths(update, &table.key).is_err());
+                        if read && !of_its_key {
+                            let units = match &statement {
+                                Statement::Insert { item, .. } => write_units(item_size(item)),
+                                _ => 1.0,
+                            };
+                            failed.push((table_name.clone(), units));
                         }
+                        refused_statement(&error, (read || of_its_key).then_some(&table_name))
                     }
-                }
-            }
-            Ok(statement) => {
-                let table_name = statement.table().to_owned();
-                match prepare_write(state, &statement, request.return_values_on_condition_check_failure) {
-                    Ok((prepared, _)) => {
-                        if prepared.writes {
-                            apply(state, prepared, &mut meter, 1.0);
-                        }
-                        BatchStatementResponse { error: None, table_name: Some(table_name), item: None }
-                    }
-                    Err(Failure::Condition(item)) => BatchStatementResponse {
-                        error: Some(condition_failed(item)),
-                        table_name: Some(table_name),
-                        item: None,
-                    },
-                    Err(Failure::Invalid(error)) => BatchStatementResponse {
-                        error: Some(statement_error(&error)),
-                        table_name: Some(table_name),
-                        item: None,
-                    },
                 }
             }
         };
         output.responses.push(response);
     }
+    for (table, units) in failed {
+        // Reported in its table's total, for a table another statement read or wrote.
+        if meter.charged(&table) {
+            meter.write_of(&table, units);
+        }
+    }
     output.consumed_capacity = meter.reports(input.return_consumed_capacity);
     Ok(output)
+}
+
+/// The answer to a statement of a batch that DynamoDB refuses. It names the table for a statement
+/// that ran and failed, and leaves it out for one it refused before that.
+fn refused_statement(error: &Error, table: Option<&str>) -> BatchStatementResponse {
+    BatchStatementResponse { error: Some(statement_error(error)), table_name: table.map(str::to_owned), item: None }
+}
+
+/// Whether DynamoDB refuses a write for a key over its size limits or an update of a key
+/// attribute: before it reads the item, so that it costs nothing, but naming the table.
+fn refused_for_its_key(error: &Error) -> bool {
+    error.as_service().is_some_and(|service| {
+        [HASH_KEY_TOO_LARGE, RANGE_KEY_TOO_LARGE].contains(&service.message.as_str())
+            || service.message.starts_with("One or more parameter values were invalid: Cannot update attribute ")
+    })
+}
+
+/// Whether an `UPDATE`, `DELETE` or `INSERT` names an item the table holds: a refusal is then for
+/// what that item is.
+fn names_stored_item(state: &State, statement: &Statement) -> bool {
+    addressed_item(state, statement)
+        .is_some_and(|(table, key)| state.tables.get(table).is_some_and(|table| table.items.contains_key(&key)))
+}
+
+/// A `SELECT` of a batch, which reads one item by its primary key, like `GetItem`.
+fn batch_read(
+    state: &State,
+    statement: &Statement,
+    consistent: bool,
+    meter: &mut CapacityMeter,
+) -> BatchStatementResponse {
+    let read = || -> Result<ExecuteStatementOutput> {
+        let unkeyed = || {
+            invalid("Select statements within BatchExecuteStatement must specify the primary key in the where clause.")
+        };
+        let table = state.table(statement.table())?;
+        let Statement::Select { condition: Some(condition), index: None, .. } = statement else {
+            return Err(unkeyed());
+        };
+        check_overlaps_of(&table.key, condition)?;
+        let key = named_item(&table.key, condition).ok_or_else(unkeyed)?;
+        for attribute in table.key.attributes() {
+            key.get(&attribute.name).map_or(Ok(()), |value| check_key_type(attribute, value))?;
+        }
+        select(state, statement, consistent, None, None, crate::types::ReturnConsumedCapacity::Total)
+    };
+    match read() {
+        Ok(result) => {
+            // Each keyed read is charged on the table, summed per table.
+            if let Some(capacity) = &result.consumed_capacity {
+                meter.read(statement.table(), None, capacity.capacity_units);
+            }
+            BatchStatementResponse {
+                error: None,
+                table_name: Some(statement.table().to_owned()),
+                item: result.items.into_iter().next(),
+            }
+        }
+        Err(error) => refused_statement(&error, None),
+    }
 }
 
 /// A hash of a transaction's statements (an idempotency token may only be reused for the same request).
@@ -1613,6 +1830,48 @@ pub fn fingerprint(input: &ExecuteTransactionInput) -> u64 {
     let mut hasher = DefaultHasher::new();
     format!("{:?}", input.transact_statements).hash(&mut hasher);
     hasher.finish()
+}
+
+/// DynamoDB's refusal of a whole transaction for its statement `index`.
+fn refused_member(index: usize, error: Error) -> Error {
+    match error {
+        Error::Service(service) => {
+            invalid(format!("Validation failed in TransactStatements[{index}]: {}", service.message))
+        }
+        other => other,
+    }
+}
+
+/// Checks how a statement of a transaction names its item: a `SELECT` by the primary key alone,
+/// and an `UPDATE` or `DELETE` with values a key can have. Whether the key is of another type than
+/// the table's, which cancels the transaction.
+fn check_transaction_key(table: &Table, statement: &Statement) -> Result<bool> {
+    let differs = |attribute: &KeyAttribute, value: &AttributeValue| value.value_type() != attribute.kind.value_type();
+    match statement {
+        Statement::Insert { .. } => Ok(false),
+        Statement::Select { condition, .. } => {
+            if let Some(condition) = condition {
+                check_overlaps_of(&table.key, condition)?;
+            }
+            let key = condition.as_ref().and_then(|condition| named_item(&table.key, condition)).ok_or_else(|| {
+                invalid("Select statements within ExecuteTransaction must specify the primary key in the where clause.")
+            })?;
+            Ok(table
+                .key
+                .attributes()
+                .any(|attribute| key.get(&attribute.name).is_some_and(|value| differs(attribute, value))))
+        }
+        Statement::Update { condition, .. } | Statement::Delete { condition, .. } => {
+            let mut mismatched = false;
+            for (attribute, value) in named_keys(&table.key, condition).flatten() {
+                if !value.is_key_scalar() {
+                    check_key_type(&attribute, &value)?;
+                }
+                mismatched |= differs(&attribute, &value);
+            }
+            Ok(mismatched)
+        }
+    }
 }
 
 /// `ExecuteTransaction`: all reads or all writes; writes are applied all or nothing.
@@ -1633,21 +1892,26 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             "1 validation error detected: Value '{token}' at 'clientRequestToken' failed to satisfy constraint: Member must have length less than or equal to 36"
         )));
     }
-    let statements = input
-        .transact_statements
-        .iter()
-        .map(|statement: &ParameterizedStatement| parse(&statement.statement, &statement.parameters))
-        .collect::<Result<Vec<_>>>()?;
-    for (index, statement) in statements.iter().enumerate() {
-        let returning = match statement {
-            Statement::Update { returning, .. } | Statement::Delete { returning, .. } => *returning,
-            _ => Returning::None,
-        };
-        if returning != Returning::None {
-            return Err(invalid(format!(
-                "Validation failed in TransactStatements[{index}]: RETURNING clause is not supported in ExecuteTransaction."
-            )));
+    for (index, request) in input.transact_statements.iter().enumerate() {
+        check_length(&request.statement, &format!("transactStatements.{}.member.statement", index + 1))?;
+    }
+    let mut statements = Vec::with_capacity(input.transact_statements.len());
+    for (index, request) in input.transact_statements.iter().enumerate() {
+        let refused = |message: &str| refused_member(index, invalid(message));
+        let statement =
+            checked(&request.statement, &request.parameters).map_err(|error| refused_member(index, error))?;
+        match &statement {
+            Statement::Update { returning, .. } | Statement::Delete { returning, .. }
+                if *returning != Returning::None =>
+            {
+                return Err(refused("RETURNING clause is not supported in ExecuteTransaction."));
+            }
+            Statement::Select { index: Some(_), .. } => {
+                return Err(refused("Reads on indices are not supported within transactions."));
+            }
+            _ => {}
         }
+        statements.push(statement);
     }
     let reads = statements.iter().filter(|statement| statement.is_read()).count();
     if reads != 0 && reads != statements.len() {
@@ -1659,7 +1923,12 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
     // TransactGetItems (every write is prepared against the items as they were, so the second
     // would undo the first). A statement without a table or a full key fails on its own below.
     let mut items = BTreeSet::new();
-    for statement in &statements {
+    let mut mismatched = Vec::with_capacity(statements.len());
+    for (index, statement) in statements.iter().enumerate() {
+        mismatched.push(match state.tables.get(statement.table()) {
+            Some(table) => check_transaction_key(table, statement).map_err(|error| refused_member(index, error))?,
+            None => false,
+        });
         if let Some(item) = addressed_item(state, statement)
             && !items.insert(item)
         {
@@ -1673,6 +1942,22 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
     {
         return Ok(ExecuteTransactionOutput::default());
     }
+    for (index, statement) in statements.iter().enumerate() {
+        if let Statement::Select { projection: Some(paths), .. } = statement {
+            check_projection(paths).map_err(|error| refused_member(index, error))?;
+        }
+    }
+    // A key of another type than the table's cancels the transaction before anything else is
+    // looked at.
+    if mismatched.contains(&true) {
+        let reasons = mismatched.into_iter().map(|mismatched| {
+            if !mismatched {
+                return CancellationReason::none();
+            }
+            CancellationReason { code: "ValidationError".into(), message: Some(KEY_MISMATCH.into()), item: None }
+        });
+        return Err(ServiceError::transaction_canceled(reasons.collect()).into());
+    }
     let refused = refused_tables(state, statements.iter());
     let mut output = ExecuteTransactionOutput::default();
     let mut meter = CapacityMeter::default();
@@ -1681,17 +1966,9 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         // ResourceNotFound, None for the others (measured in eu-north-1 on 2026-10-31,
         // docs/parity).
         let mut reasons = Vec::new();
-        for (index, statement) in statements.iter().enumerate() {
-            let Statement::Select { condition: Some(condition), table, .. } = statement else {
-                return Err(invalid(format!(
-                    "Validation failed in TransactStatements[{index}]: Select statements within ExecuteTransaction must specify the primary key in the where clause."
-                )));
-            };
-            match state.tables.get(table).filter(|_| !refused.contains(table)) {
-                Some(table) => {
-                    full_key(table, condition)?;
-                    reasons.push(CancellationReason::none());
-                }
+        for statement in &statements {
+            match state.tables.get(statement.table()).filter(|table| !refused.contains(&table.name)) {
+                Some(_) => reasons.push(CancellationReason::none()),
                 None => reasons.push(CancellationReason {
                     code: "ResourceNotFound".into(),
                     message: Some("Requested resource not found".into()),
@@ -1706,25 +1983,43 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             let Statement::Select { table, .. } = statement else { continue };
             let table = state.table(table)?;
             let mode = crate::types::ReturnConsumedCapacity::None;
-            let item = select(state, statement, true, None, None, mode)?.items.into_iter().next();
+            let item = match select(state, statement, true, None, None, mode) {
+                Ok(output) => output.items.into_iter().next(),
+                Err(error) => {
+                    reasons[output.responses.len()] = invalid_reason(&error);
+                    None
+                }
+            };
             // A transactional read: 2 units per 4 KB of the item, on the table.
             meter.read(&table.name, None, 2.0 * read_units(item.as_ref().map_or(0, item_size), true));
             output.responses.push(item);
+        }
+        if reasons.iter().any(|reason| reason.code != "None") {
+            return Err(ServiceError::transaction_canceled(reasons).into());
         }
         output.consumed_capacity = meter.reports(input.return_consumed_capacity);
         return Ok(output);
     }
     let mut prepared = Vec::new();
     let mut reasons = Vec::new();
+    let mut unmet_deletes = Vec::new();
     let mut canceled = false;
     for (statement, request) in statements.iter().zip(&input.transact_statements) {
         let result = if refused.contains(statement.table()) {
             Err(Failure::Invalid(table_not_found()))
         } else {
-            prepare_write(state, statement, request.return_values_on_condition_check_failure)
+            prepare_write(state, statement, request.return_values_on_condition_check_failure, true)
         };
         match result {
             Ok((write, _)) => {
+                // A DELETE of a missing item does nothing, and its condition failed when another
+                // statement cancels the transaction.
+                let unmet = !write.writes
+                    && matches!(statement, Statement::Delete { condition, table, .. }
+                        if state.tables.get(table).is_some_and(|table| asks_more_than_the_key(&table.key, condition)));
+                if unmet {
+                    unmet_deletes.push(reasons.len());
+                }
                 reasons.push(CancellationReason::none());
                 prepared.push(write);
             }
@@ -1738,16 +2033,15 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             }
             Err(Failure::Invalid(error)) => {
                 canceled = true;
-                let code = statement_error(&error).code;
-                let message = match &error {
-                    Error::Service(service) => service.message.clone(),
-                    other => other.to_string(),
-                };
-                reasons.push(CancellationReason { code, message: Some(message), item: None });
+                reasons.push(invalid_reason(&error));
             }
         }
     }
     if canceled {
+        for index in unmet_deletes {
+            reasons[index].code = "ConditionalCheckFailed".into();
+            reasons[index].message = Some("The conditional request failed".into());
+        }
         if let Some((token, fingerprint)) = token {
             state.tokens.record(token, fingerprint, current, None);
         }
@@ -1756,6 +2050,9 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
     for write in prepared {
         if write.writes {
             apply(state, write, &mut meter, 2.0);
+        } else if let Some(table) = state.tables.get(&write.table) {
+            // A DELETE of a missing item is charged a write of the table.
+            meter.write(table, None, None, 2.0);
         }
     }
     if let Some((token, fingerprint)) = token {
