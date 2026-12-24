@@ -836,6 +836,8 @@ class Large(Writer):
     """The task of a process that writes and reads items near 400 KB."""
 
     ITEMS = 9
+    #: Write units of one of its steps, more or less: the item, and now and then what a cut one is charged.
+    COST = 450
 
     @staticmethod
     def blob(op: str, kilobytes: int) -> str:
@@ -845,9 +847,10 @@ class Large(Writer):
     async def run(self, until: float) -> None:
         """Its writes, spread over the time: they cost a good part of the budget."""
         started = time.monotonic()
-        rounds = self.crew.large_rounds
-        for step in range(rounds * self.ITEMS):
-            due = started + (until - started) * 0.9 * step / (rounds * self.ITEMS)
+        steps = self.crew.large_rounds * self.ITEMS
+        for step in range(steps):
+            self.crew.pace.planned = (steps - step) * self.COST
+            due = started + (until - started) * 0.9 * step / steps
             await asyncio.sleep(max(0.0, due - time.monotonic()))
             if time.monotonic() >= until:
                 return
@@ -855,6 +858,7 @@ class Large(Writer):
             if step % self.ITEMS == self.ITEMS - 1:
                 await self.pages()
                 await self.grow()
+        self.crew.pace.planned = 0.0
 
     async def put(self, number: int) -> None:
         op = self.op()
@@ -925,7 +929,8 @@ class Pace:
 
     Each slot of the clock has an even part of what is left, which is used at once: the processes, whose clocks are
     the same, then all write in the same moments, and meet each other as often as they can. A call that cost a
-    lot, such as a cut one that is charged for all its attempts, makes the later slots smaller, and nobody waits for it.
+    lot, such as a cut one that is charged for all its attempts, makes the later slots smaller, and nobody waits for it:
+    a slot makes up for what the one before it spent too much, but for no more than its own part.
     """
 
     #: How much of the budget the steps may use up: what is left is for the last calls and their attempts.
@@ -941,16 +946,24 @@ class Pace:
         self._now = -1  # the slot that these are of
         self._quota: tuple[float, ...] = ()
         self._before = Budget()
+        #: Write units for calls that come at times of their own: the steps leave them alone.
+        self.planned = 0.0
 
     def room(self, slot: int, left: float) -> bool:
         """Whether the slot numbered ``slot`` has something for one more step, with ``left`` seconds to go."""
         spent, limit = dataclasses.astuple(self.meter.spent), dataclasses.astuple(self.meter.limit)
         remains = [most * self.SHARE - cost for cost, most in zip(spent, limit, strict=True)]
+        remains[0] -= self.planned
         if min(remains) <= 0:
             return False
         if slot != self._now:
+            even = [rest / max(1.0, left / self.slot) for rest in remains]
+            over = [0.0] * len(even)
+            if self._quota:
+                last = zip(spent, dataclasses.astuple(self._before), self._quota, strict=True)
+                over = [max(0.0, cost - old - quota) for cost, old, quota in last]
+            self._quota = tuple(part - min(part, too_much) for part, too_much in zip(even, over, strict=True))
             self._now, self._before = slot, self.meter.spent
-            self._quota = tuple(rest / max(1.0, left / self.slot) for rest in remains)
         before = dataclasses.astuple(self._before)
         # The steps that are going on will cost what one did so far, on average.
         ahead = len(self.going) / max(self.steps, 1)
