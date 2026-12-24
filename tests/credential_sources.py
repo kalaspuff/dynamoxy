@@ -128,8 +128,9 @@ class FakeAws(Server):
     """Every service that hands out credentials.
 
     ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"throttled"`` (429), ``"no refresh"`` (500, of the
-    SSO token service only), ``"denied"`` (403) or ``"hang"`` (no answer until ``mode`` changes). ``token`` is
-    the only one it takes, when set: ``rotate`` is called after each load to make the next.
+    SSO token service only; ``"no refresh, hangs"``: no answer), ``"denied"`` (403) or ``"hang"`` (no answer until
+    ``mode`` changes). ``token`` is the only one it takes, when set: ``rotate`` is called after each load to make
+    the next.
     """
 
     def __init__(self, lifetime: float) -> None:
@@ -163,7 +164,7 @@ class FakeAws(Server):
             self.most_at_once = max(self.most_at_once, self._at_once)
             self.requests.append(f"{request.command} {request.path}")
         try:
-            while self.mode == "hang":
+            while self.mode == "hang" or (self.mode == "no refresh, hangs" and request.path == "/token"):
                 if self.closing.wait(0.01):
                     return None
             if self.mode == "down":
