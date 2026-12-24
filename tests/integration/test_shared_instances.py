@@ -1071,6 +1071,42 @@ async def test_an_update_cut_after_settling_does_not_take_back_what_was_read_mea
     assert (stored.clicks, stored.views) == (1, 1)
 
 
+async def test_an_update_found_stored_does_not_take_back_what_another_task_was_answered(
+    client: dynamoxy.Client,
+) -> None:
+    """The item was read before the other task's update, and its answer came after that one's."""
+    await client.create_tables(NamedTally)
+    tallies = client.model(NamedTally)
+    tally = await tallies.create(NamedTally(tally_id="t1", name="Ada"))
+    token, cut = uuid.uuid4().hex, True
+    has_read, answer = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if cut and request.operation == "TransactWriteItems":
+            raise asyncio.CancelledError
+        if request.operation == "GetItem" and asyncio.current_task() is repeating and not has_read.is_set():
+            has_read.set()
+            await answer.wait()
+        return response
+
+    repeating: asyncio.Future[Any] | None = None
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, NamedTally.name.set("Grace"), token=token)
+    cut = False
+    repeating = asyncio.ensure_future(tallies.update(tally, NamedTally.name.set("Grace"), token=uuid.uuid4().hex))
+    await asyncio.wait_for(has_read.wait(), 10)
+    await tallies.update(tally, NamedTally.clicks.add(1))
+    answer.set()
+    await repeating
+    remove()
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert (tally.name, tally.clicks) == ("Grace", 1)
+
+
 @pytest.mark.usefixtures("tables")
 async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_applications(
     client: dynamoxy.Client,

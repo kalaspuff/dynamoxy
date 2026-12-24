@@ -2630,13 +2630,15 @@ class Repository[M]:
         puts: int,
         token: str | None = None,
         refused: _WritePlan | None = None,
+        held: tuple[object, object] | None = None,
     ) -> M:
         """Ends ``earlier`` (an update applied, its answer lost) as if its answer had come.
 
         The same update (actions, condition, upsert) returns the instance as the item it left,
         with that update's ``after_update`` hooks: it is not applied twice. Another update is
         applied on that item, as a new one; until it answers, the instance stays as it was.
-        ``refused`` is the update that found the item, if one was sent: the item is an answer to it.
+        ``refused`` is the update that found the item, if one was sent: the item is an answer to it. Else ``held``
+        is the ``(state.reads, state.fell)`` of the call.
         """
         others = [write for write in pending if not write.is_same(earlier)]
         call = earlier.call if earlier.mode == "update" else None  # patch() settles a save by one without actions
@@ -2648,6 +2650,8 @@ class Repository[M]:
         if same:
             if refused is not None:
                 self._assign_answer(instance, refused, item, applied=False)
+            elif held not in (None, (state.reads, state.fell)) and self.schema.version_field is None:
+                self._fall_behind(instance)  # another task's answer may be newer than the item: nothing tells
             else:
                 self._assign_written(instance, item, "update", applied=False)
             await self._end_settled(instance, state, others, earlier, puts)
@@ -3537,12 +3541,13 @@ class Repository[M]:
             state = self.schema.state(own) if own is not None else None
             pending = list(state.pending or ()) if state is not None else []
             puts = state.puts if state is not None else 0
+            held = (state.reads, state.fell) if state is not None else None
             looked = own is not None and self._may_be_renamed(own, pending)
             if looked and own is not None and state is not None:
                 found = await self._look_for_pending("update", own, pending, token)
                 if found is not None:
                     return await self._settle_update(
-                        own, actions, condition, upsert, state, pending, *found, puts=puts, token=token
+                        own, actions, condition, upsert, state, pending, *found, puts=puts, token=token, held=held
                     )
             try:
                 return await self._update_with_token(target, actions, condition, upsert, token, hooked=looked)
@@ -3552,7 +3557,17 @@ class Repository[M]:
                 if earlier is None or own is None or state is None or error.item is None:
                     raise
                 return await self._settle_update(
-                    own, actions, condition, upsert, state, pending, earlier, error.item, puts=puts, token=token
+                    own,
+                    actions,
+                    condition,
+                    upsert,
+                    state,
+                    pending,
+                    earlier,
+                    error.item,
+                    puts=puts,
+                    token=token,
+                    held=held,
                 )
         return await self._update(target, actions, condition, upsert)
 
