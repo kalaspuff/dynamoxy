@@ -132,6 +132,33 @@ def eager_threads() -> Iterator[None]:
     sys.setswitchinterval(interval)
 
 
+def test_a_class_that_changes_while_its_schema_is_built_is_read_again(monkeypatch: Any) -> None:
+    # Without a GIL, another thread's first use can do so in the middle of typing.get_type_hints().
+    class User(Model, table="thread-safety-again"):
+        pk: Attr[str] = partition_key()
+
+    build = User.__dict__.get("__dynamoxy_build_schema__") or User.__dynamoxy_build_schema__
+    failures = [RuntimeError("dictionary changed size during iteration")] * 2
+
+    def fail_first() -> Any:
+        if failures:
+            raise failures.pop()
+        return build()
+
+    monkeypatch.setattr(User, "__dynamoxy_build_schema__", fail_first)
+    assert schema_of(User).fields.keys() == {"pk"}
+
+    class Wrong(Model, table="thread-safety-wrong"):
+        pk: Attr[str] = partition_key()
+
+    def fail() -> Any:
+        raise RuntimeError("the application's own")
+
+    monkeypatch.setattr(Wrong, "__dynamoxy_build_schema__", fail)
+    with pytest.raises(RuntimeError, match="the application's own"):
+        schema_of(Wrong)
+
+
 def new_model() -> type[Any]:
     class User(Model, table="thread-safety-new"):
         pk: Attr[str] = partition_key()
@@ -184,6 +211,7 @@ async def test_values_that_another_thread_changes_while_they_are_written_are_sto
     members: dict[str, Any] = {"a": 1}
     elements: list[int] = [1]
     names: set[str] = {"x"}
+    ring = list(range(40))
     done = threading.Event()
 
     def change() -> None:
@@ -196,12 +224,19 @@ async def test_values_that_another_thread_changes_while_they_are_written_are_sto
             del elements[:-30]
             names.add(str(number % 40))
             names.discard(str(number % 39))
+            ring.append(ring.pop(0))
 
     changing = threading.Thread(target=change)
     changing.start()
     try:
         for _ in range(300):
-            await table.put({"pk": "p", "members": members, "elements": elements, "names": names})
+            await table.put({"pk": "p", "members": members, "elements": elements, "names": names, "ring": ring})
+            stored = await table.get({"pk": "p"})
+            assert stored is not None
+            first = stored["ring"][0]
+            # 39 elements between the pop and the append
+            assert stored["ring"] == [(first + index) % 40 for index in range(len(stored["ring"]))]
+            assert len(stored["ring"]) in (39, 40)
     finally:
         done.set()
         changing.join()

@@ -2992,6 +2992,22 @@ class _KnownValues(dict[str, Any]):
         return super().__contains__(key)
 
 
+def _build_schema(builder: Callable[[], ModelSchema]) -> ModelSchema:
+    """The schema that ``builder`` makes, also when other threads use the model's classes for the first time too.
+
+    A build reads the classes' members, and :func:`typing.get_type_hints` does so without a copy. Without a GIL
+    another thread can store the schema of the model, or of a base, in the middle of that. Each class gets its
+    schema once, so a few more attempts are enough; any other error is raised again by them.
+    """
+    for _ in range(4):
+        try:
+            return builder()
+        except RuntimeError as error:  # "dictionary changed size during iteration"
+            if type(error) is not RuntimeError:  # a RecursionError
+                raise
+    return builder()
+
+
 def schema_of(model: type[Any]) -> ModelSchema:
     """The schema of a model class (built on first use, then cached).
 
@@ -3006,11 +3022,10 @@ def schema_of(model: type[Any]) -> ModelSchema:
         if any(base.__name__ == "BaseModel" and base.__module__.startswith("pydantic") for base in model.__mro__):
             from dynamoxy._pydantic import build_plain_schema
 
-            schema = build_plain_schema(model)
+            builder = functools.partial(build_plain_schema, model)
         else:
             raise TypeError(f"{model!r} is not a dynamoxy model (subclass dynamoxy.Model or dynamoxy.PydanticModel)")
-    else:
-        schema = builder()
+    schema = _build_schema(builder)
     with _REGISTRY_LOCK:  # not held while a schema is built: that runs code of the application (annotations)
         existing = model.__dict__.get("__dynamoxy_schema__")
         if existing is not None:
