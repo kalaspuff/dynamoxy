@@ -198,13 +198,20 @@ pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result
                     return Err(operand_type_error(kind, "BETWEEN", value));
                 }
             }
-            if let (Some(low), Some(high)) = (literal(low), literal(high))
-                && low.cmp_scalar(high) == Some(Ordering::Greater)
-            {
+            if let (Some(low), Some(high)) = (literal(low), literal(high)) {
+                // Bounds of two types: captured against DynamoDB in a Scan's filter by dynoxide-rs
+                // (tests/condition_operand_checks.rs, eu-west-2, 2026-11-29).
+                let required = if low.value_type() != high.value_type() {
+                    "same data type for lower and upper bounds"
+                } else if low.cmp_scalar(high) == Some(Ordering::Greater) {
+                    "upper bound to be greater than or equal to lower bound"
+                } else {
+                    return Ok(());
+                };
                 return Err(invalid(
                     kind,
                     format!(
-                        "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {low:?}, upper bound operand: AttributeValue: {high:?}"
+                        "The BETWEEN operator requires {required}; lower bound operand: AttributeValue: {low:?}, upper bound operand: AttributeValue: {high:?}"
                     ),
                 ));
             }

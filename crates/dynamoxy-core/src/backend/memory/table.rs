@@ -21,14 +21,14 @@ const MAX_PARTITION_KEY_SIZE: usize = 2048;
 const MAX_SORT_KEY_SIZE: usize = 1024;
 
 /// DynamoDB's refusal of a key without exactly the key attributes, of the right types.
-const KEY_MISMATCH: &str = "The provided key element does not match the schema";
+pub(super) const KEY_MISMATCH: &str = "The provided key element does not match the schema";
 
 /// DynamoDB's refusal of a partition key value over [`MAX_PARTITION_KEY_SIZE`].
-const HASH_KEY_TOO_LARGE: &str =
+pub(super) const HASH_KEY_TOO_LARGE: &str =
     "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes";
 
 /// DynamoDB's refusal of a sort key value over [`MAX_SORT_KEY_SIZE`].
-const RANGE_KEY_TOO_LARGE: &str = "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes";
+pub(super) const RANGE_KEY_TOO_LARGE: &str = "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes";
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_exception(message)
@@ -763,12 +763,18 @@ impl Table {
         }
     }
 
-    /// Item collection metrics for the partition of `item` (tables with local secondary indexes).
-    pub fn item_collection_metrics(&self, item: &Item) -> Option<ItemCollectionMetrics> {
-        if !self.indexes.iter().any(|index| !index.global) {
+    /// Whether the table has item collections: the items of a partition, with its local indexes.
+    pub fn has_item_collections(&self) -> bool {
+        self.indexes.iter().any(|index| !index.global)
+    }
+
+    /// Item collection metrics for the partition of `written`, the key a write names, whether or not
+    /// it has an item (tables with local secondary indexes).
+    pub fn item_collection_metrics(&self, written: &StoredKey) -> Option<ItemCollectionMetrics> {
+        if !self.has_item_collections() {
             return None;
         }
-        let partition = item.get(&self.key.partition.name)?.clone();
+        let partition = written.partition.0.clone();
         let key = StoredKey::new(partition.clone(), None);
         let size: usize = self.items.range(&key..=&key.partition_end()).map(|(_, item)| item_size(item)).sum();
         // Whole gigabytes around the size: [0.0, 1.0] for a small collection, as DynamoDB reports
@@ -778,6 +784,16 @@ impl Table {
             item_collection_key: [(self.key.partition.name.clone(), partition)].into_iter().collect(),
             size_estimate_range_gb: vec![lower, lower + 1.0],
         })
+    }
+
+    /// Adds the item collection of a write to `reported`, which holds each collection once however
+    /// many writes of a batch or transaction touch it (dynoxide-rs, its `transact_write_items.rs`).
+    pub fn report_item_collection(&self, written: &StoredKey, reported: &mut Vec<ItemCollectionMetrics>) {
+        if let Some(metrics) = self.item_collection_metrics(written)
+            && !reported.iter().any(|other| other.item_collection_key == metrics.item_collection_key)
+        {
+            reported.push(metrics);
+        }
     }
 
     /// Describes the table with `status`.
@@ -917,6 +933,16 @@ impl CapacityMeter {
             local_secondary_indexes: if detailed { entry.local.clone() } else { BTreeMap::new() },
             global_secondary_indexes: if detailed { entry.global.clone() } else { BTreeMap::new() },
         })
+    }
+
+    /// Whether anything of a table was charged.
+    pub fn charged(&self, table: &str) -> bool {
+        self.tables.contains_key(table)
+    }
+
+    /// Records write units of a table that belong to none of its writes.
+    pub fn write_of(&mut self, table: &str, units: f64) {
+        add_capacity(&mut self.tables.entry(table.to_owned()).or_default().table, 0.0, units);
     }
 
     /// Reports for every table touched, in table name order.

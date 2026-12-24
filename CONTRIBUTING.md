@@ -44,6 +44,8 @@ documentation, [docs/parity](docs/parity/README.md), and DynamoDB Local (LocalSt
 docs/parity shows how to run) settle most cases. Fix the in-memory backend with a rule test in
 `backend/memory/tests.rs`, or add the case to the test's `QUIRKS` with its source and to
 docs/parity; a case nothing settles gets a probe in the next round of `scripts/probe_dynamodb.sh`.
+`tests/integration/test_partiql_differential.py` does the same with PartiQL statements, batches and
+transactions, with `QUIRKS` of its own.
 Once that round is merged, ask the maintainer directly to run it against AWS, with the exact
 command, what it creates and costs, how long it takes and which log to send back; never open a
 GitHub issue for it.
