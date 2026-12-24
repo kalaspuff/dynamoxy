@@ -270,12 +270,27 @@ async def test_an_outage_of_sso_is_no_ended_session(
                 await client.table("notes").get({"id": "a"})
             assert caught.value.retryable
             assert "aws sso login" not in str(caught.value)
+            assert "Unauthorized" not in str(caught.value), "that is the portal's word"
         aws.mode = "denied"  # the refresh token has expired as well
         with pytest.raises(dynamoxy.CredentialsError, match="run `aws sso login`") as caught:
             await client.table("notes").get({"id": "a"})
         assert not caught.value.retryable
         aws.mode = "ok"
         await client.table("notes").get({"id": "a"})
+
+
+async def test_an_sso_token_service_that_hangs_is_no_ended_session(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    environment.use_sso(token_expires_in=-60)
+    aws.token = "renewed"
+    aws.mode = "no refresh, hangs"
+    # The SDK gives up after three requests of six seconds.
+    async with connect(dynamodb, timeout=40) as client:
+        with pytest.raises(dynamoxy.CredentialsError, match=r"\(SSO\) at .* did not answer in time") as caught:
+            await client.table("notes").get({"id": "a"})
+        assert caught.value.retryable
+        assert "aws sso login" not in str(caught.value)
 
 
 @pytest.mark.parametrize("mode", ["down", "hang"])

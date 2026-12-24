@@ -109,6 +109,8 @@ struct Asked {
     service: Service,
     host: String,
     answer: Answer,
+    /// It asked for a new SSO access token, and is to blame for the refusal of the old one.
+    renews: bool,
 }
 
 impl Answer {
@@ -159,13 +161,14 @@ impl Exchange {
     }
 
     fn set(&self, service: Service, host: &str, answer: Answer) {
-        self.0.lock().asked = Some(Asked { service, host: host.to_owned(), answer });
+        self.0.lock().asked = Some(Asked { service, host: host.to_owned(), answer, renews: false });
     }
 
     /// The last request asked for an SSO access token.
     fn refreshed(&self) {
         let mut trail = self.0.lock();
-        trail.refresh = trail.asked.clone().filter(|asked| asked.answer.passes());
+        let away = trail.asked.as_ref().filter(|asked| asked.answer.passes());
+        trail.refresh = away.map(|asked| Asked { renews: true, ..asked.clone() });
     }
 
     /// Says what the load is waiting for.
@@ -220,12 +223,19 @@ struct ProviderConnector {
 impl HttpConnector for ProviderConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let service = Service::of(&request);
-        let refresh = service == Service::Sso && path_of(request.uri()) == "/token";
+        let renews = service == Service::Sso && path_of(request.uri()) == "/token";
         let host = authority_of(request.uri()).to_owned();
         let client = if is_local(request.uri()) { &self.http.direct } else { &self.http.proxied };
         let connector = client.http_connector(&self.settings, &self.components);
         let exchange = self.http.exchange.clone();
-        exchange.set(service, &host, Answer::Awaited(Instant::now()));
+        let told = move |exchange: &Exchange, answer: Answer| {
+            exchange.set(service, &host, answer);
+            if renews {
+                exchange.refreshed();
+            }
+        };
+        // Before the answer too: the SDK drops a request that takes too long.
+        told(&exchange, Answer::Awaited(Instant::now()));
         HttpConnectorFuture::new(async move {
             let result = connector.call(request).await;
             let answer = match &result {
@@ -236,10 +246,7 @@ impl HttpConnector for ProviderConnector {
                 }
                 Err(error) => Answer::Failed(format!("did not answer: {}", cause(error))),
             };
-            exchange.set(service, &host, answer);
-            if refresh {
-                exchange.refreshed();
-            }
+            told(&exchange, answer);
             result
         })
     }
@@ -410,7 +417,8 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
             Answer::Awaited(_) => return failure(format!("{service} did not answer in time"), true),
             Answer::Failed(what) => return failure(format!("{service} {what}"), true),
             Answer::Status(status) => {
-                let (code, text) = answered(error).unwrap_or_default();
+                // The error is about the last request, which this one made fail.
+                let (code, text) = if asked.renews { None } else { answered(error) }.unwrap_or_default();
                 let transient = asked.answer.passes()
                     || code.contains("Throttl")
                     || code.contains("TooManyRequests")
