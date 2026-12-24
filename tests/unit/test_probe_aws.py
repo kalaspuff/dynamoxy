@@ -169,7 +169,7 @@ async def test_a_budget_is_spread_over_the_time_of_a_job() -> None:
     assert len([at for at in spent if at < 0.25]) < 70, "half of the time has half of the budget"
 
 
-async def test_a_call_that_cost_a_lot_makes_later_slots_smaller_and_nobody_waits() -> None:
+async def test_a_call_that_cost_a_lot_holds_the_others_up_for_one_slot_at_most() -> None:
     budget, workload = script("probe_budget"), script("probe_workload")
     async with memory_client(logging=None) as client:
         meter = budget.Meter(client, budget.Budget(writes=1000, reads=100, requests=100, received=100))
@@ -178,11 +178,15 @@ async def test_a_call_that_cost_a_lot_makes_later_slots_smaller_and_nobody_waits
         pace.steps = 10
         meter.spent = budget.Budget(writes=400)
         assert not pace.room(1, left=99), "this slot is used up"
-        assert pace.room(2, left=98), "and the next is not"
-        meter.spent = budget.Budget(writes=400 + 450 / 49 + 1)
-        assert not pace.room(2, left=98), "which has an even part of what is left"
+        assert not pace.room(2, left=98), "the next one makes up for it"
+        assert pace.room(3, left=96), "and the one after that has a part of what is left"
+        meter.spent = budget.Budget(writes=400 + 450 / 48 + 1)
+        assert not pace.room(3, left=96), "an even one"
+        pace.planned = 440
+        assert not pace.room(5, left=92), "but for what is planned"
+        pace.planned = 0
         meter.spent = budget.Budget(writes=850)
-        assert not pace.room(3, left=96), "the rest is for the last calls"
+        assert not pace.room(6, left=90), "the rest is for the last calls"
 
 
 async def test_a_throttled_call_of_a_scenario_is_made_again(monkeypatch: pytest.MonkeyPatch) -> None:
