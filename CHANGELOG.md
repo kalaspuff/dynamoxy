@@ -34,9 +34,10 @@ were read by each other, and both can work on one table while you deploy, or rol
 - **`created_at()` and `updated_at()` are stored by the codec that their annotation names**, as in
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format` (in a
   `PydanticModel`, only where it stands inside `| None` or a `type` alias). Search for `UseCodec` on such fields and **remove it to go on as
-  before**. To keep it, change the stored form as you would that of any field: a `DateTimeCodec` reads the items stored so far, a codec of your own
-  must do so itself, but filters, conditions, index queries and keys whose template reads the field (`"N#{created_at}"`) match the new form only, until all items
-  [are rewritten](docs/guides/patterns.md#rewriting-stored-items). DynamoDB refuses text for the number key of an existing index, and the reverse.
+  before**. Do so in any case where a key template reads the field (`"N#{created_at}"`), as stored items cannot change their key, and where it is the key of an
+  index and text becomes a number or the reverse, which DynamoDB refuses. Elsewhere a `DateTimeCodec` reads the items stored so far, and a codec of your own must do so
+  itself, but filters, conditions and index queries match the new form only, until all items
+  [are rewritten](docs/guides/patterns.md#rewriting-stored-items) (with `keep_updated_at=True`).
   0.9.1 reads ISO text of the new writes, but no numbers.
 
 #### Before the deploy of 0.10.0
