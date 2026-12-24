@@ -60,6 +60,7 @@ class _Job:
     identity: Any
     instance: Any  # the target, when it is an instance
     state: ModelState | None
+    known: list[_WritePlan]  # the instance's pending writes as the call began
     others: list[Any] = field(default_factory=list)  # more instances of the same item
     write: _WritePlan | None = None
     deleted: bool = False
@@ -89,7 +90,9 @@ class DeleteMany:
             known = jobs.get(identity)
             if known is None:
                 state = repository.schema.state(instance) if instance is not None else None
-                jobs[identity] = _Job(target, key, identity, instance, state)
+                jobs[identity] = _Job(
+                    target, key, identity, instance, state, list(state.pending or ()) if state else []
+                )
             elif instance is not None and instance is not known.instance:
                 known.others.append(instance)
         self._jobs = list(jobs.values())
@@ -398,17 +401,21 @@ class DeleteMany:
 
     async def _written(self, jobs: list[_Job]) -> None:
         """Makes the instances of a pack that was applied what ``delete()`` makes them, and runs their hooks."""
+        from dynamoxy.repository import _drop_pending
+
         for job, write in _writes(jobs):
             if job.state is not None:
-                job.state.pending = None
+                _drop_pending(job.state, job.known)
             await write.apply(None)
         await self._applied(jobs)
 
     async def _settled(self, job: _Job, earlier: _WritePlan) -> None:
         """Ends the delete of an instance whose earlier delete was applied: the item is gone (ADR 0044)."""
+        from dynamoxy.repository import _drop_pending
+
         assert job.state is not None
         job.write = earlier
-        job.state.pending = None
+        _drop_pending(job.state, job.known)
         self._repository._emit_settled("delete")
         await earlier.apply(None)
         await self._applied([job])

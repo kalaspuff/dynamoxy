@@ -811,7 +811,7 @@ async with client.batch_writer() as batch:  # buffers and flushes every 100 oper
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
-in one request: the last one is kept. They are
+in one request: the last one is kept. `batch.put()` a new instance for each item, never one that is reused with another key. They are
 refused for models with unique attributes (guard items need transactions; `delete_many()` deletes many, section 6). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
@@ -1622,6 +1622,8 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next `create()`, `put()`,
   `save()`, `update()` or `patch()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) before
   it is sent: `refresh()` the instance. A `delete()` and batch puts are sent.
+- Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
+  made again. Write by key with a `token=`, or make one `update()`.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
   writes made since, and a cut `update()` can count beside the same one made again with a `token=`, without an error.
   `put()` never checks the version. `delete(token=)` made again deletes what is stored now if the first

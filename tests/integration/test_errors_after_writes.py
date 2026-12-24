@@ -427,3 +427,28 @@ async def test_a_batch_writer_that_a_hook_stops_wrote_its_flush_and_can_be_made_
         failing.clear()
         await write()
         assert len([item async for item in accounts.table.scan()]) == 25
+
+
+@pytest.mark.parametrize("mode", ["save", "delete"])
+async def test_a_write_planned_again_whose_hook_fails_is_not_pending(mode: str) -> None:
+    """The caller was told that the write was made: the same call again is another write (ADR 0046)."""
+    async with testing.memory_client(tables=(Handle,)) as client:
+        handles, failing = client.model(Handle), True
+
+        def fail(_: Handle, __: dynamoxy.HookContext) -> None:
+            if failing:
+                raise ValueError("the hook")
+
+        client.hooks.add("after_save", fail, Handle)
+        client.hooks.add("after_delete", fail, Handle)
+        failing = False
+        handle = await handles.create(Handle(account_id="a1", name="Ada"))
+        # Another writer changes the unique value, so that the instance's write is planned again.
+        await handles.update(Handle.account_id.eq("a1"), Handle.name.set("Grace"))
+        failing = True
+        with pytest.raises(ValueError, match="the hook"):
+            await getattr(handles, mode)(handle)
+        failing = False
+        again = handles.create(handle) if mode == "save" else handles.delete(handle, condition=Handle.balance == 0)
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await again

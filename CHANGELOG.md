@@ -36,6 +36,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- **A cut write is no longer forgotten when another task that shares its instance is answered.** Of two `update()` calls of one instance at
+  once, the one that was cancelled after it was applied was applied again when it was made again. A `refresh()` that read before another task's `save()`
+  of a versioned instance no longer passes the values from before that save off as the version it stored: the next `save()`
+  raises `VersionConflictError` instead of storing them.
+- **`client.batch_writer()` refuses an instance whose key changed since it was queued**, with a `ValidationError`. An instance reused for
+  several items was written under its last key each time, and an item was missing without an error when the writes were in different requests.
+- A write that was planned again because another writer changed a unique value, and whose `after_*` hook then failed, stayed
+  pending although its caller was told that it was made: a later `create()` or `delete()` of the instance succeeded where it should have been refused.
 - **Errors and logs leave out values that DynamoDB quotes in more of its messages**: a refused idempotency token, the elements of a
   set with duplicates, a text that is no number, and the request that a signature was calculated for, which holds the session
   token. A stored number that is no number, and the digits of a `Decimal("NaN123")`, are left out too.

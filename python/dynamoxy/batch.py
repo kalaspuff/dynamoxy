@@ -110,6 +110,9 @@ class BatchWriter:
     async def put(self, item: Model | PydanticModel) -> None:
         """Queues a model instance (validated now; hooks run at flush).
 
+        The flush writes the instance as it is then: queue a new instance, or a ``copy()``, for each item. One
+        whose key changed since it was queued stops the flush with a ``ValidationError``.
+
         Raises:
             ItemTooLargeError: The item is over DynamoDB's 400 KB limit (models without a
                 ``before_save`` hook; for others the flush that runs the hook raises it, naming the
@@ -123,7 +126,8 @@ class BatchWriter:
             repository.schema.validate(item)
         else:
             repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
-        await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
+        key = repository._write_key(item)
+        await self._queue(repository.table_name, "put", key, self._identity(key), item)
 
     @overload
     async def delete(self, target: Model | PydanticModel) -> None: ...
@@ -196,8 +200,16 @@ class BatchWriter:
                     model = type(instance)
                     repository = self._repository(model, instance)
                     if kind == "put":
+                        # It would take the place of the item it was queued as, without a word.
+                        if self._identity(repository._write_key(instance)) != self._identity(item):
+                            raise validation_error(  # noqa: TRY301 - handled as any write refused before the request
+                                f"the key of an instance of {model.__name__} changed after put() queued it, and the "
+                                "flush writes an instance as it is then: put() a new instance, or a copy(), for each item"
+                            )
                         if hooks.has("before_save", model):
                             await hooks.run("before_save", instance, repository._context("batch_put"))
+                            # A flush that fails queues it again, with the key that its hook may have made.
+                            pending[slot] = (table, kind, repository._write_key(instance), instance)
                         item, changes, _ = repository._prepare(instance, "batch")
                         request = (table, kind, item)
                         finalizers.append((repository, instance, changes, item, "after_save", request, slot))
