@@ -215,9 +215,10 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **PartiQL of the in-memory backend follows DynamoDB in what it took, refused or returned otherwise**, so that a test on it finds what fails in production.
   `SELECT m.a` returns the value under `a`, not in a nested `m`. `NOT IN`, `NOT BETWEEN`, `IS STRING` and `RETURNING MODIFIED NEW *` work. `ORDER BY` of the
   partition key alone reads the sort key in descending order. Refused are operands and keys of the wrong type, reversed `BETWEEN` bounds,
-  two conditions on one sort key, overlapping paths, a `SELECT` in a batch or transaction that asks more than the primary key, and statements over 8,192
+  reads that name a key twice (`pk IN ['a', 'a']`), overlapping paths, a `SELECT` in a batch or transaction that asks more than the primary key, and statements over 8,192
   characters. `Limit` counts the items read by their keys, and cancelled transactions give DynamoDB's reasons
-  ([the rules](docs/parity/README.md#partiql-compared-by-generated-statements)).
+  ([the rules](docs/parity/README.md#partiql-compared-by-generated-statements)). As dynamoxy now knows these forms, a client of DynamoDB too sends
+  an idempotent `UPDATE` with one of them again after a lost answer, where it raised `WriteOutcomeUnknownError`.
 - The in-memory backend refuses `BETWEEN` with bounds of two types in every expression, as DynamoDB does, and reports the item collection of a delete
   that finds no item, and each collection once.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members

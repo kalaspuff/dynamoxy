@@ -973,6 +973,9 @@ pub(crate) enum Effect {
         returns_old: bool,
         /// A `DELETE`.
         delete: bool,
+        /// `MODIFIED OLD *` of an `UPDATE` that only removes: once it was applied, there may be no
+        /// old value left to return.
+        removes: bool,
     },
     /// An `UPDATE` that would apply twice, or a statement this parser does not know.
     Once,
@@ -997,13 +1000,15 @@ pub(crate) fn statement_tables<'a>(
 pub(crate) fn effect(statement: &str, parameters: &[AttributeValue]) -> Effect {
     match parse(statement, parameters) {
         Ok(Statement::Select { .. }) => Effect::Read,
-        Ok(Statement::Insert { .. }) => Effect::Resendable { returns_old: false, delete: false },
+        Ok(Statement::Insert { .. }) => Effect::Resendable { returns_old: false, delete: false, removes: false },
         Ok(Statement::Update { update, returning, .. }) if is_idempotent(&update) => {
-            Effect::Resendable { returns_old: returning.returns_old(), delete: false }
+            // As for `UPDATED_OLD` (`updated_old` in client.rs).
+            let removes = returning == Returning::ModifiedOld && update.set.is_empty() && update.add.is_empty();
+            Effect::Resendable { returns_old: returning.returns_old(), delete: false, removes }
         }
         Ok(Statement::Update { .. }) => Effect::Once,
         Ok(Statement::Delete { returning, .. }) => {
-            Effect::Resendable { returns_old: returning.returns_old(), delete: true }
+            Effect::Resendable { returns_old: returning.returns_old(), delete: true, removes: false }
         }
         // Syntax this subset does not parse: reads are safe to send again, writes may not be.
         Err(_) => {

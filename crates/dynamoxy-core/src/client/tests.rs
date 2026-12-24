@@ -2944,6 +2944,19 @@ async fn old_values_of_updates_and_statements_after_a_lost_answer_are_unknown() 
     assert_eq!((unknown_item(&call), call.stats.attempts), (None, 2));
     assert_eq!(stored(&client, "a").await, Some(row(6)));
 
+    // The first attempt removed the value that the second one would return, or wrote it.
+    for (text, old) in [
+        ("UPDATE items REMOVE n WHERE pk = 'a' RETURNING MODIFIED OLD *", None),
+        ("UPDATE items SET n = 7 WHERE pk = 'a' RETURNING MODIFIED OLD *", Some(item([("n", AttributeValue::n(7))]))),
+        ("UPDATE items SET n = set_delete(n, <<7>>) WHERE pk = 'a' RETURNING MODIFIED OLD *", None),
+    ] {
+        let stored = item([("pk", AttributeValue::s("a")), ("n", AttributeValue::Ns(vec![7.into()]))]);
+        client.put_item(PutItemInput { item: stored, ..put("a") }).await.result.unwrap();
+        backend.inject_fault(lose("ExecuteStatement")).unwrap();
+        let call = client.execute_statement(statement(text)).await;
+        assert_eq!((unknown_item(&call), call.stats.attempts), (old, 2), "{text}");
+    }
+
     // The first attempt deleted the item: the second one finds nothing to return.
     backend.inject_fault(lose("ExecuteStatement")).unwrap();
     let call = client.execute_statement(statement("DELETE FROM items WHERE pk = 'a' RETURNING ALL OLD *")).await;

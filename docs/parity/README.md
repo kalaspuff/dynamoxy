@@ -489,7 +489,7 @@ the date of each). Where MiniStack disagrees with those captures, the captures d
 | `NOT IN`, `NOT BETWEEN`, `IS STRING` and other types, `begins_with(a, b)` of two attributes | evaluated |
 | `RETURNING MODIFIED OLD *`, `MODIFIED NEW *` | the paths that the update names |
 | `ORDER BY pk` | each partition in descending order of the sort key, also with `ASC` |
-| a read by key with two conditions on the sort key, a key given twice, or a negated key beside a filter | `Overlapping conditions with range keys are not supported in where clause` and others |
+| a read by key that names a key twice (`pk IN ['a', 'a']`, an `OR` of overlapping ranges of `sk`), or a negated key beside a filter | `Overlapping conditions with range keys are not supported in where clause` and others |
 | a key compared with a value of another type | `Key attribute's data type should match its data type in table's schema: Key sk` |
 | an index read by its key, with an `OR` of attributes that the index does not hold | refused, as without the `OR` |
 | wrong operands, reversed `BETWEEN` bounds, overlapping paths | refused before the table is looked up, or read |
@@ -538,7 +538,7 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 | reads and writes in one `BatchExecuteStatement` or `ExecuteTransaction`; an item named twice in one | refused | runs them |
 | a `SELECT` in a transaction or batch that asks more than the primary key | refused | runs it |
 | operands of the wrong type, `BETWEEN` bounds reversed or of two types, overlapping paths, an attribute selected twice | refused before anything is read | the condition fails first, or accepted |
-| `sk > 1 AND sk < 5`, `pk IN ['a', 'a']`, a key compared with a value of another type | refused in a read by key | accepted |
+| `pk IN ['a', 'a']`, `sk = 1 OR sk < 5` of one partition, a key compared with a value of another type | refused in a read by key | accepted |
 | the same `IN` in a scan (`... AND size(pk) > 0`) | runs | refused |
 | `ORDER BY pk, sk` | sorts by both | refused: takes one key |
 | `ORDER BY` without a `WHERE` clause that names the partition key, or by another attribute | refused | sorts |
