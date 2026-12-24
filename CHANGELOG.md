@@ -34,11 +34,20 @@ were read by each other, and both can work on one table while you deploy, or rol
 - **`created_at()` and `updated_at()` are stored by the codec that their annotation names**, as in
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format` (in a
   `PydanticModel`, only where it stands inside `| None` or a `type` alias). Search for `UseCodec` on such fields and **remove it to go on as
-  before**. Do so in any case where a key template reads the field (`"N#{created_at}"`), as stored items cannot change their key, and where it is the key of an
-  index and text becomes a number or the reverse, which DynamoDB refuses. Elsewhere a `DateTimeCodec` reads the items stored so far, and a codec of your own must do so
-  itself, but filters, conditions and index queries match the new form only, until all items
-  [are rewritten](docs/guides/patterns.md#rewriting-stored-items) (with `keep_updated_at=True`).
-  0.9.1 reads ISO text of the new writes, but no numbers.
+  before**: then nothing stored has to change. To take up the codec, wait until no 0.9.1 process is left, as these read ISO text of the new writes but no
+  numbers, and then:
+  - Rewrite the items: `await notes.rewrite(lambda note: note, keep_updated_at=True)`. A `DateTimeCodec` reads the stored form, and a codec of your own must
+    do so itself, but filters, conditions and index queries match the new form only. DynamoDB refuses the writes where the field is the number key of an
+    index and becomes text, or the reverse: keep the old form there.
+  - Where a template of the table's key reads the field (`sort_key(template="N#{created_at}")`), `rewrite()`, `save()` and `update()` leave an item under its
+    old key, and `get()` by the time finds nothing (`None`). Move each item, while nothing else writes it:
+
+    ```python
+    for note in await notes.scan(consistent=True).all():
+        async with client.transaction() as tx:
+            tx.delete(note)
+            tx.create(note.copy(created_at=note.created_at))  # the same time, under the key in the new form
+    ```
 
 #### Before the deploy of 0.10.0
 
