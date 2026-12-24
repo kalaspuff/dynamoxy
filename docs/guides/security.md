@@ -157,7 +157,8 @@ assert await list_articles("a1", ["title"]) == []
   refuses such text values with `ValidationError` before any request, and refuses values of a key
   field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
   names the fields in `KeyTemplate(..., allow_separators=[...])` and then tells values apart
-  itself ([single-table design](single-table-design.md#separators-in-values),
+  itself. A template without one between two text values (`"T{tenant_id}U{user_id}"`) tells nothing
+  apart and is not checked: put a `#` between them ([single-table design](single-table-design.md#separators-in-values),
   [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
 - **Keep secrets and personal data out of keys and unique fields where you can.** Keys and guard
   keys (which hold unique values as they are) appear in table exports, backups, streams and

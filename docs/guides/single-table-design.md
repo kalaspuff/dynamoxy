@@ -236,6 +236,13 @@ not the value ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md))
 datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,
 `-`, `/`) are values like any other.
 
+**Put a separator between any two values.** Letters and digits separate nothing, as every text holds them:
+`"T{tenant_id}U{user_id}"` renders `T1U2U3` for tenant `1` with user `2U3` and for tenant `1U2` with user `3`, and
+`"{tenant_id}{user_id}"` renders `123` for tenant `1` with user `23` and for tenant `12` with user `3`.
+A user who chooses such an id reads and replaces the other tenant's item. dynamoxy checks no
+values for such a template, and does not refuse it: write `"T#{tenant_id}#{user_id}"`. A format that cuts text (`{user_id:.8}`), or pads
+it (`{user_id:>8}`), makes keys equal too.
+
 A layout whose values must hold a separator names their fields in a `dynamoxy.KeyTemplate`, and
 takes on telling the values apart (here the path is the last value of its key):
 
