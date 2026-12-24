@@ -65,8 +65,10 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
   A load that finds something else fails as if the source were away: it is transient, calls go on with the credentials in
   hand, and the error after their expiry says what changed. A new client is who the environment and the files
   say then. A `credential_process` inherits the environment, so when that has changed the shell sets the variables
-  back before it runs the command; a variable that holds a secret would show in the list of processes, so
-  the load is refused then.
+  back before it runs the command, and nothing else about the command changes. The load is refused instead when
+  a variable cannot be given back: one that may hold a secret (keys, tokens, the container's URI) would show in
+  the list of processes, and a value that a shell or the profile's file could read as more than text (a line
+  break; on Windows anything but plain characters) could run something.
 * **A chain for each load**, which reads the files anew, once, so that what is checked is what the SDK uses. Its requests to link-local addresses, the
   IPv6 addresses of the metadata services and this host pass by `HTTP_PROXY` and `HTTPS_PROXY`.
 
