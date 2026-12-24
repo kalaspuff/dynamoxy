@@ -58,6 +58,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
 - `CredentialsError` says what failed and what to do, in a sentence. It was a dump of the SDK's error, which could hold the output of a
   `credential_process` or the URL of the container endpoint.
+- **A collection's query reads the partition of the model whose field it is given.** With models whose partition templates differ but read fields of
+  one name (`TEAM#{id}`, `PERSON#{id}`), `collection(Team, Person).query(Person.id.eq("1"))` read `TEAM#1`, without an error.
 
 ## [0.9.1] - 2026-12-23
 
