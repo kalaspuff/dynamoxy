@@ -1520,11 +1520,11 @@ class Repository[M]:
         if schema._timestamps:
             now = self.client._utcnow()
             if schema.created_at_field is not None and values.get(schema.created_at_field.name) is None:
-                changes[schema.created_at_field.name] = now
+                changes[schema.created_at_field.name] = schema.automatic_time(schema.created_at_field, now)
             updated_at = schema.updated_at_field
             if updated_at is not None:
                 kept = edited.updated_at if edited is not None else None
-                changes[updated_at.name] = now if kept is None else kept
+                changes[updated_at.name] = schema.automatic_time(updated_at, now) if kept is None else kept
         expected: str | None = None
         if schema.version_field is not None:
             expected = values.get(schema.version_field.name)
@@ -2734,7 +2734,7 @@ class Repository[M]:
             parts.append(schema._path(schema.partition_key.attribute).exists())
         parts.extend(path.not_exists() | path.is_type("NULL") for path in first)
         expected: Any = None
-        now = self.client._utcnow() if schema._timestamps else None
+        now: Any = self.client._utcnow() if schema._timestamps else None
         # Automatic fields the update changes: their new value, or MISSING when DynamoDB computes it.
         automatic: dict[str, Any] = {}
         stored_version: Any = None
@@ -2751,11 +2751,14 @@ class Repository[M]:
                     parts.append(schema._path(schema.version_field.attribute) == expected)
         if changing and schema.updated_at_field is not None and schema.updated_at_field.name not in touched:
             field = schema.updated_at_field
-            actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(field.codec.encode(now))))
-            automatic[field.name] = now
+            time = schema.automatic_time(field, now)
+            actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(field.codec.encode(time))))
+            automatic[field.name] = time
         if upsert and schema.created_at_field is not None and schema.created_at_field.name not in touched:
             field = schema.created_at_field
-            actions_list.append(schema._path(field.attribute).set_if_not_exists(field.codec.encode(now)))
+            actions_list.append(
+                schema._path(field.attribute).set_if_not_exists(field.codec.encode(schema.automatic_time(field, now)))
+            )
             automatic[field.name] = MISSING
         completion: dict[str, Any] = {}  # what an upsert writes when it creates the item
         rendered_from: dict[str, Any] | None = None

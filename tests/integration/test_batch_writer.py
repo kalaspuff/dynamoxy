@@ -11,7 +11,7 @@ import pytest
 from pydantic import Field
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, testing
+from dynamoxy import Attr, Model, field, partition_key, sort_key, testing
 from tests.models import Event, User
 
 CALLS: list[tuple[str, str]] = []
@@ -818,3 +818,31 @@ async def test_a_key_that_a_hook_makes_is_the_items(client: dynamoxy.Client) -> 
             await batch.put(event)
     items = await client.table("events").scan(consistent=True).all()
     assert sorted((item["seq"], item["kind"]) for item in items) == [(kind, str(kind)) for kind in range(5)]
+
+
+class Arrival(Model, table="arrivals"):
+    gate: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key(template="AT#{created_at}#{seq}")
+    created_at: Attr[datetime] = dynamoxy.created_at()
+    seq: Attr[int] = field(default=0)
+    note: Attr[str] = field(default="")
+
+
+async def test_a_put_tells_its_instance_the_key_that_is_made_of_its_time(client: dynamoxy.Client) -> None:
+    await client.create_tables(Arrival)
+    arrivals = client.model(Arrival)
+    arrival, reused = Arrival(gate="a"), Arrival(gate="b")
+    async with client.batch_writer() as batch:
+        await batch.put(arrival)
+        for seq in range(3):
+            reused.seq = seq
+            await batch.put(reused)
+    assert arrival.is_loaded
+    assert reused.is_loaded
+    assert reused.sk.endswith("#2"), "it is the item of its last put"
+    # Without its time and key, a save() would write a second item.
+    arrival.note = reused.note = "saved"
+    await arrivals.save(arrival)
+    await arrivals.save(reused)
+    assert [item.note for item in await arrivals.query(Arrival.gate.eq("a")).all()] == ["saved"]
+    assert [item.note for item in await arrivals.query(Arrival.gate.eq("b")).all()] == ["", "", "saved"]
