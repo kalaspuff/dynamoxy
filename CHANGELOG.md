@@ -149,6 +149,14 @@ Processes of both versions may read and write the same items, and a rollback nee
 Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls below 300: calls start to fail when it reaches zero
 ([guide](docs/guides/deployment.md#credentials-in-production)).
 
+**Look for damaged items if you ever added a field with a default to a model whose template uses it**, or removed such a field from items with `remove()`. An `update()` by 0.9.1 of an
+item without that field deleted the attribute made by the template (`label` in this example), and its guard item when it is `unique`. Do this once no process of an older version is left, as those go on doing so:
+
+1. Find them with a scan: `await users.scan().filter(User.label.not_exists()).all()`. A template with a field that is `None` leaves the attribute out rightly.
+   `verify_unique()` does not report damaged items, as no value is left to compare.
+2. Write the attribute and its guard again with `await users.rewrite(lambda user: user)`, or a `save()` of each item. An item whose `unique` value another one has taken since
+   raises `UniqueConstraintError`: `on_error=` of `rewrite()` collects those, and you decide which item keeps the value.
+
 ### Added
 
 - **Many items of a model with `unique` fields can be deleted in one call.** `users.delete_many(instances, keys or a query)`
@@ -208,6 +216,14 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   SDK's error, which could hold the output of a `credential_process` or the URL of the container endpoint.
 - With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
   once and never renewed. Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
+- **An `update()` of an item that lacks a field with a default no longer deletes the derived attributes made of that field.** When a field with a default is added to a model whose template
+  uses it, the items stored before lack it, as do those from which `remove()` took it. An `update()`, `patch()` or update in a transaction of another field of the template then removed the
+  derived attribute without an error: an index on it lost the item, and the value of a `unique` one was free for others. The template now gets what the item reads as, as in `save()`
+  ([#526](https://github.com/kalaspuff/dynamoxy/issues/526)). Items that 0.9.1 damaged stay so until you [repair them](CHANGELOG.md#after-the-deploy-of-0100).
+  - A fixed default is rendered, and is not stored in its own field.
+  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attributes that are made of it, and with its guard item when it is `unique`. So is a missing `created_at()`.
+  - When the item lacks a required field of the template, `ItemDecodeError` is raised and nothing is written.
+  - An upsert of a loaded instance that fills in such a field renders the derived attributes of it.
 - **A `save()` or `put()` after an `update()` that was cut stores what you had assigned before that update.** When the cut update turned out to be applied,
   the assignments made before it were dropped without an error: `user.name = "Ada"`, an `update()` of another field that timed out, and `save()` answered as if
   it had stored the name. The same held for a cut `patch()`, `update(token=)` or transaction. Where the update changed a part of what you had assigned (a
