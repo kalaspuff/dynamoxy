@@ -34,20 +34,13 @@ were read by each other, and both can work on one table while you deploy, or rol
 - **`created_at()` and `updated_at()` are stored by the codec that their annotation names**, as in
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format` (in a
   `PydanticModel`, only where it stands inside `| None` or a `type` alias). Search for `UseCodec` on such fields and **remove it to go on as
-  before**: then nothing stored has to change. To take up the codec, wait until no 0.9.1 process is left, as these read ISO text of the new writes but no
-  numbers, and then:
-  - Rewrite the items: `await notes.rewrite(lambda note: note, keep_updated_at=True)`. A `DateTimeCodec` reads the stored form, and a codec of your own must
-    do so itself, but filters, conditions and index queries match the new form only. DynamoDB refuses the writes where the field is the number key of an
-    index and becomes text, or the reverse: keep the old form there.
-  - Where a template of the table's key reads the field (`sort_key(template="N#{created_at}")`), `rewrite()`, `save()` and `update()` leave an item under its
-    old key, and `get()` by the time finds nothing (`None`). Move each item, while nothing else writes it:
-
-    ```python
-    for note in await notes.scan(consistent=True).all():
-        async with client.transaction() as tx:
-            tx.delete(note)
-            tx.create(note.copy(created_at=note.created_at))  # the same time, under the key in the new form
-    ```
+  before**: nothing stored has to change then.
+  - **Always remove it where a template of the table's key reads the field** (`sort_key(template="N#{created_at}")`). Stored items cannot change
+    their key, so `get()` by the time would find none of them, and `rewrite()` does not help. Remove it, too, where the field is the key of an
+    index and a number would become text, or the reverse: DynamoDB refuses such writes.
+  - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
+    the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
+    the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
 
 #### Before the deploy of 0.10.0
 

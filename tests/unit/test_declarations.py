@@ -21,6 +21,8 @@ EPOCH = DateTimeCodec("epoch")
 EPOCH_MS = DateTimeCodec("epoch_ms")
 
 type UniqueText = Annotated[str, dynamoxy.Unique()]
+type ZuluOf[T] = Annotated[T, UseCodec(ISO_Z)]
+type Swapped[A, B] = dict[B, A]
 type Zulu = Annotated[datetime, UseCodec(ISO_Z)]
 
 
@@ -156,6 +158,9 @@ def test_codecs_work_wherever_an_annotation_names_them() -> None:
         assert build(Annotated[datetime, UseCodec(ISO_Z)] | None).codec.encode(when)[-1] == "Z"
         assert build(list[Zulu]).codec.encode([when])[0][-1] == "Z"
         assert build(Annotated[str, UseCodec(upper)]).codec is upper
+        assert build(ZuluOf[datetime]).codec is ISO_Z
+        assert build(ZuluOf[datetime] | None).optional
+        assert build(Swapped[int, str]).codec.encode({"a": 1}) == {"a": 1}
         assert build(JsonValue).optional  # an alias that names itself
 
 
@@ -181,6 +186,11 @@ def test_a_ttl_keeps_a_codec_that_stores_epoch_seconds() -> None:
     assert native(Annotated[datetime, UseCodec(EPOCH)], dynamoxy.ttl()).codec is EPOCH
     assert native(Annotated[timedelta, UseCodec(days)], dynamoxy.ttl()).codec is days
     assert pydantic_model(Annotated[datetime, dynamoxy.TTL(), UseCodec(EPOCH)]).codec is EPOCH
+
+
+def test_an_automatic_time_takes_the_codec_of_an_alias_with_arguments() -> None:
+    assert native(ZuluOf[datetime], dynamoxy.created_at()).codec.inner is ISO_Z  # type: ignore[attr-defined]
+    assert pydantic_model(Annotated[ZuluOf[datetime] | None, dynamoxy.CreatedAt()], None).codec.inner is ISO_Z  # type: ignore[attr-defined]
 
 
 def test_automatic_times_are_datetimes() -> None:

@@ -1485,6 +1485,19 @@ def _is_model(annotation: Any) -> bool:
     return any(base.__module__.startswith("pydantic") and base.__name__ == "BaseModel" for base in annotation.__mro__)
 
 
+def _alias_value(annotation: Any) -> Any:
+    """What a ``type`` alias stands for, also with arguments (``Zulu[datetime]``); ``None`` when it is no alias."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return annotation.__value__
+    alias = typing.get_origin(annotation)
+    if not isinstance(alias, typing.TypeAliasType):
+        return None
+    value = alias.__value__
+    given = dict(zip(alias.__type_params__, typing.get_args(annotation), strict=False))
+    parameters = getattr(value, "__parameters__", ())  # in the order in which the value names them
+    return value[tuple(given.get(parameter, parameter) for parameter in parameters)] if parameters else value
+
+
 def _allows_none(annotation: Any) -> bool:
     """Whether a type annotation allows ``None``: ``X | None``, ``Optional[X]``, ``Literal[..., None]``.
 
@@ -1493,8 +1506,9 @@ def _allows_none(annotation: Any) -> bool:
     """
     if annotation is None or annotation is type(None):
         return True
-    if isinstance(annotation, typing.TypeAliasType):
-        return _allows_none(annotation.__value__)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return _allows_none(alias)
     origin = typing.get_origin(annotation)
     if origin is typing.Annotated:
         return _allows_none(typing.get_args(annotation)[0])
@@ -1507,8 +1521,9 @@ def _allows_none(annotation: Any) -> bool:
 
 def _is_any(annotation: Any) -> bool:
     """Whether a type annotation is ``Any`` or ``object``, also through ``Annotated`` and type aliases."""
-    if isinstance(annotation, typing.TypeAliasType):
-        return _is_any(annotation.__value__)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return _is_any(alias)
     if typing.get_origin(annotation) is typing.Annotated:
         return _is_any(typing.get_args(annotation)[0])
     return annotation is Any or annotation is object
@@ -1531,8 +1546,9 @@ def _given_codec(codec: Codec[Any], annotation: Any) -> Codec[Any]:
 
 def chosen_codecs(annotation: Any) -> list[Codec[Any]]:
     """The codecs that an attribute's annotation names (:class:`UseCodec`), also under ``| None`` or in an alias."""
-    if isinstance(annotation, typing.TypeAliasType):
-        return chosen_codecs(annotation.__value__)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return chosen_codecs(alias)
     origin = typing.get_origin(annotation)
     if origin is typing.Annotated:
         base, *metadata = typing.get_args(annotation)
@@ -1565,8 +1581,9 @@ def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format:
         return AnyCodec()
     if _is_json_value(annotation):  # its None is no attribute at the top, NULL inside lists and maps
         return _optional(JsonValueCodec())
-    if isinstance(annotation, typing.TypeAliasType):
-        return resolve_codec(annotation.__value__, where=where, datetime_format=datetime_format)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return resolve_codec(alias, where=where, datetime_format=datetime_format)
     if origin is typing.Union or origin is types.UnionType:
         arguments = typing.get_args(annotation)
         options = [argument for argument in arguments if argument is not type(None)]
