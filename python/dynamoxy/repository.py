@@ -287,7 +287,7 @@ class _Basis:
         checked: bool = False,
     ) -> None:
         #: Which call of the instance it is: a later one has a higher number.
-        self.at = 0
+        self.at: int = 0
         #: ``ModelState.reads``, ``fell``, ``last`` and ``sets`` then.
         self.reads: object = None
         self.fell: object = None
@@ -303,7 +303,7 @@ class _Basis:
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
-        self.values = values
+        self.values: dict[str, Any] | None = values
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
         self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held.
