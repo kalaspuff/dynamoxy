@@ -251,6 +251,36 @@ async def test_transactions_validate_before_writing(client_with_tables: dynamoxy
         await client.execute_transaction([], token="")
 
 
+async def test_a_transaction_of_far_too_many_steps_is_refused_before_it_reads() -> None:
+    # A delete by key of a model with unique fields reads its item, one by one: a list of ids that a
+    # client sent must not become as many reads before the transaction is refused.
+    client = dynamoxy.testing.memory_client(tables=(User,))
+    hooked: list[object] = []
+    client.hook("before_save")(lambda user, _: hooked.append(user))
+    transaction = client.transaction()
+    transaction.create(User(user_id="new", email="new@example.com", name="New"))
+    for index in range(1_000):
+        transaction.delete(User.user_id.eq(f"u{index}"))
+    with dynamoxy.testing.capture_events(client) as events:
+        with pytest.raises(dynamoxy.ValidationError, match=r"has 1001 steps, .* DynamoDB allows 100"):
+            await transaction.commit()
+        with pytest.raises(dynamoxy.ValidationError, match=r"has 1001 steps"):  # nothing was sent: as before
+            await transaction.commit()
+    assert events == []
+    assert hooked == []
+
+
+async def test_a_transaction_of_200_steps_and_100_operations_is_written(client_with_tables: dynamoxy.Client) -> None:
+    # The checks of deletes that found no item are dropped where another step writes the key.
+    async with client_with_tables.transaction() as tx:
+        for index in range(50):  # each user takes two operations, its item and the guard of its email
+            tx.delete(User.user_id.eq(f"r{index}"))
+            tx.delete(User.user_id.eq(f"r{index}"))
+            tx.delete(User.user_id.eq(f"r{index}"))
+            tx.create(User(user_id=f"r{index}", email=f"r{index}@example.com", name="R"))
+    assert await client_with_tables.model(User).get(User.user_id.eq("r49")) is not None
+
+
 async def test_aborted_blocks_do_not_commit(client_with_tables: dynamoxy.Client) -> None:
     client = client_with_tables
     with pytest.raises(RuntimeError, match="abort"):  # noqa: PT012 - the block commits

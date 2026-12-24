@@ -43,7 +43,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
    session, never from a key or cursor; give a web API's client a `cursor_secret` (section 4,
-   "Pagination"); allowlist attribute names. dynamoxy logs no item contents, and its error
+   "Pagination"); allowlist attribute names; cap the length of lists of ids and filters. dynamoxy logs no item contents, and its error
    messages leave out keys, values and the keys of maps (`.<key 1>` names a map's member;
    `error.key`, `error.value` and `FieldError.value` hold
    them). A `unique=True` value is stored in its guard item's key (section 6), which exports,
