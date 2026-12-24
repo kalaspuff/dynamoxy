@@ -253,7 +253,7 @@ fn decimal(value: &Bound<'_, PyAny>, path: &ValuePath<'_>) -> PyResult<Attribute
 
 fn set_to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResult<AttributeValue> {
     // All at once, as the members of a dict (see [`members`]).
-    let elements: Vec<Bound<'_, PyAny>> = with_critical_section(value, || value.try_iter()?.collect::<PyResult<_>>())?;
+    let elements: Vec<Bound<'_, PyAny>> = elements_at_once(value)?;
     if elements.is_empty() {
         return Err(ValidationError::new_err(format!(
             "{path}: DynamoDB does not store empty sets; leave the attribute out (or use None or an empty list)"
@@ -321,6 +321,20 @@ fn mixed_set(path: &ValuePath<'_>, value: &AttributeValue) -> PyErr {
 /// out for. The critical section keeps other threads from changing it meanwhile where there is no GIL to.
 pub fn members<'py>(dict: &Bound<'py, PyDict>) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     with_critical_section(dict, || dict.iter().collect())
+}
+
+/// The elements of a set, list or tuple, taken at once as the members of a dict are ([`members`]).
+///
+/// Not with `collect()`: it asks the iterator for its length, which the limited API answers by calling
+/// Python (`operator.length_hint`), and another thread may change the set meanwhile.
+fn elements_at_once<'py>(value: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    with_critical_section(value, || {
+        let mut elements = Vec::with_capacity(value.len()?);
+        for element in value.try_iter()? {
+            elements.push(element?);
+        }
+        Ok(elements)
+    })
 }
 
 /// The elements of a list, taken at once as the members of a dict are: a list that another thread changes
@@ -1171,7 +1185,7 @@ fn wire_to_py<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize
         if !(inner.is_instance_of::<PyList>() || inner.is_instance_of::<PyTuple>()) {
             return Err(expected("a list"));
         }
-        with_critical_section(&inner, || inner.try_iter()?.collect())
+        elements_at_once(&inner)
     };
     let set = || -> PyResult<Vec<Bound<'py, PyAny>>> {
         let elements = elements()?;
