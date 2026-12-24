@@ -109,6 +109,18 @@ struct Asked {
     service: Service,
     host: String,
     answer: Answer,
+    /// It asked for a new SSO access token, and is to blame for the refusal of the old one.
+    renews: bool,
+}
+
+impl Answer {
+    /// Whether another load may be answered better: the service was away, or busy.
+    fn passes(&self) -> bool {
+        match self {
+            Self::Awaited(_) | Self::Failed(_) => true,
+            Self::Status(status) => *status >= 500 || matches!(status, 408 | 429),
+        }
+    }
 }
 
 impl Asked {
@@ -125,6 +137,9 @@ pub struct Exchange(Arc<Mutex<Trail>>);
 #[derive(Debug, Default)]
 struct Trail {
     asked: Option<Asked>,
+    /// The request for a new SSO access token, when its service was away. The SDK then goes on with the
+    /// expired one, which is refused as if the session had ended.
+    refresh: Option<Asked>,
     /// Why the load before this one failed.
     earlier: Option<String>,
 }
@@ -132,15 +147,28 @@ struct Trail {
 impl Exchange {
     /// Of a load that follows one that failed for `earlier`.
     pub fn after(earlier: Option<String>) -> Self {
-        Self(Arc::new(Mutex::new(Trail { asked: None, earlier })))
+        Self(Arc::new(Mutex::new(Trail { earlier, ..Trail::default() })))
     }
 
+    /// The request that a failed load is explained with: the last one, or the one that made it fail.
     fn asked(&self) -> Option<Asked> {
-        self.0.lock().asked.clone()
+        let trail = self.0.lock();
+        // Only the portal's refusal of the token: any other answer is about something else.
+        let is_of_the_token =
+            |asked: &Asked| asked.service == Service::Sso && matches!(asked.answer, Answer::Status(401));
+        let refused = trail.asked.as_ref().is_some_and(is_of_the_token);
+        trail.refresh.as_ref().filter(|_| refused).or(trail.asked.as_ref()).cloned()
     }
 
     fn set(&self, service: Service, host: &str, answer: Answer) {
-        self.0.lock().asked = Some(Asked { service, host: host.to_owned(), answer });
+        self.0.lock().asked = Some(Asked { service, host: host.to_owned(), answer, renews: false });
+    }
+
+    /// The last request asked for an SSO access token.
+    fn refreshed(&self) {
+        let mut trail = self.0.lock();
+        let away = trail.asked.as_ref().filter(|asked| asked.answer.passes());
+        trail.refresh = away.map(|asked| Asked { renews: true, ..asked.clone() });
     }
 
     /// Says what the load is waiting for.
@@ -195,11 +223,19 @@ struct ProviderConnector {
 impl HttpConnector for ProviderConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let service = Service::of(&request);
+        let renews = service == Service::Sso && path_of(request.uri()) == "/token";
         let host = authority_of(request.uri()).to_owned();
         let client = if is_local(request.uri()) { &self.http.direct } else { &self.http.proxied };
         let connector = client.http_connector(&self.settings, &self.components);
         let exchange = self.http.exchange.clone();
-        exchange.set(service, &host, Answer::Awaited(Instant::now()));
+        let told = move |exchange: &Exchange, answer: Answer| {
+            exchange.set(service, &host, answer);
+            if renews {
+                exchange.refreshed();
+            }
+        };
+        // Before the answer too: the SDK drops a request that takes too long.
+        told(&exchange, Answer::Awaited(Instant::now()));
         HttpConnectorFuture::new(async move {
             let result = connector.call(request).await;
             let answer = match &result {
@@ -207,7 +243,7 @@ impl HttpConnector for ProviderConnector {
                 Err(error) if error.is_timeout() => Answer::Failed("did not answer in time".to_owned()),
                 Err(error) => Answer::Failed(format!("could not be reached: {}", cause(error))),
             };
-            exchange.set(service, &host, answer);
+            told(&exchange, answer);
             result
         })
     }
@@ -316,8 +352,9 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
         }
         return failure(message, worked);
     }
+    let away = asked.is_some_and(|asked| asked.answer.passes());
     // Without an sso-session, a missing token is only a file that cannot be read, named by its path.
-    if says("SSO token").is_some() || says(".aws/sso/cache").is_some() {
+    if !away && (says("SSO token").is_some() || says(".aws/sso/cache").is_some()) {
         return failure(
             "the SSO session of the profile has expired, or there is none: run `aws sso login`".into(),
             false,
@@ -376,9 +413,9 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
             Answer::Awaited(_) => return failure(format!("{service} did not answer in time"), true),
             Answer::Failed(what) => return failure(format!("{service} {what}"), true),
             Answer::Status(status) => {
-                let (code, text) = answered(error).unwrap_or_default();
-                let transient = *status >= 500
-                    || matches!(status, 408 | 429)
+                // The error is about the last request, which this one made fail.
+                let (code, text) = if asked.renews { None } else { answered(error) }.unwrap_or_default();
+                let transient = asked.answer.passes()
                     || code.contains("Throttl")
                     || code.contains("TooManyRequests")
                     || code == "IDPCommunicationError";
@@ -424,4 +461,29 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
 /// The first line of `text`, of at most 300 characters.
 fn shortened(text: &str) -> String {
     text.lines().next().unwrap_or_default().chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_token_is_blamed_on_the_service_that_did_not_renew_it() {
+        let blamed = |answer, after: Service, status| {
+            let exchange = Exchange::default();
+            exchange.set(Service::Sso, "oidc", answer);
+            exchange.refreshed();
+            exchange.set(after, "after", Answer::Status(status));
+            exchange.asked().unwrap().host
+        };
+        let down = || Answer::Status(500);
+        assert_eq!(blamed(down(), Service::Sso, 401), "oidc");
+        assert_eq!(blamed(Answer::Failed("closed".into()), Service::Sso, 401), "oidc");
+        // The token was still valid, and what follows failed for a reason of its own.
+        assert_eq!(blamed(down(), Service::Sso, 403), "after");
+        assert_eq!(blamed(down(), Service::Sso, 200), "after");
+        assert_eq!(blamed(down(), Service::Sts, 403), "after");
+        // The token service refused: the session has ended.
+        assert_eq!(blamed(Answer::Status(400), Service::Sso, 401), "after");
+    }
 }

@@ -44,7 +44,16 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
   nothing, so the call loads the credentials again and is sent once more, at once. When DynamoDB refuses what came
   too, the next load for a refusal rests 10 seconds, doubling up to 60, until 2 minutes passed without one. That
   holds whatever keys come back: STS hands out new ones each time, and DynamoDB refuses them all in a region
-  that the account has not enabled, which must not turn every call into a request to STS.
+  that the account has not enabled, which must not turn every call into a request to STS. A call that was refused
+  waits for the load and fails with it: sent again with the same credentials, it would tell the application that access is
+  denied, when their source is down. Calls that were not refused wait for 2 seconds at most, and not at all once the load has
+  failed: then they go on with the credentials in hand, since DynamoDB decides for each request, and one
+  odd refusal must not stop a client that works.
+* **Expired credentials do not take the place of valid ones.** A source that hands out ones that have expired already (a cache of
+  its own, not renewed yet) counts as failed while those in hand are valid. Both are judged by the same clock, so a
+  host whose clock is ahead still takes what comes.
+* **An outage of the SSO token service is no ended session.** aws-config goes on with the expired token when the token
+  service does not renew it, and SSO's portal then refuses that. The refusal is taken for the outage that caused it.
 * **Neither costs retry budget** ([ADR 0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md)). An attempt without
   credentials sent nothing to DynamoDB, and the load it waited for has a rest of its own. The retry after a
   refusal is needed by every call in flight at once, and each has only one. Attempts and deadlines still end them.

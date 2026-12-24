@@ -127,8 +127,13 @@ async fn call(cache: &Cache) -> (Result<String, LoadFailure>, Duration) {
     (key, started.elapsed() - Duration::from_millis(1))
 }
 
-fn number(cache: &Cache) -> u64 {
-    cache.0.state.lock().held.as_ref().unwrap().number
+fn held(cache: &Cache) -> Signed {
+    cache.0.state.lock().held.as_ref().unwrap().signed
+}
+
+/// The next attempt of a call that DynamoDB refused `refused` for.
+async fn retry(cache: &Cache, refused: Signed) -> (Result<String, LoadFailure>, Duration) {
+    Attempt::after(Some(refused)).run(call(cache)).await
 }
 
 /// Calls once a second for `time`: the keys used, in order, and the longest wait.
@@ -272,7 +277,7 @@ async fn a_source_that_is_down_is_not_asked_by_every_call() {
 async fn refused_credentials_are_loaded_again_once() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
     assert_eq!(call(&cache).await.0, ok(1));
-    let first = number(&cache);
+    let first = held(&cache);
     source.loads();
     // Every call in flight hears of it; all wait for one load.
     assert!(cache.refused(first) && cache.refused(first));
@@ -283,7 +288,7 @@ async fn refused_credentials_are_loaded_again_once() {
     assert_eq!(call(&cache).await, (ok(2), Duration::ZERO));
     // The source has no others: they are not loaded for every refusal.
     source.does(Does::Repeats(60 * MINUTE));
-    let second = number(&cache);
+    let second = held(&cache);
     assert!(!cache.refused(second) && !cache.refused(second));
     assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 0));
     sleep(REFUSED_REST).await;
@@ -297,8 +302,9 @@ async fn refused_for(cache: &Cache, source: &Fake, time: Duration) -> usize {
     let end = Instant::now() + time;
     while Instant::now() < end {
         assert!(call(cache).await.0.is_ok());
-        if cache.refused(number(cache)) {
-            assert!(call(cache).await.0.is_ok());
+        let refused = held(cache);
+        if cache.refused(refused) {
+            assert!(retry(cache, refused).await.0.is_ok());
         }
         sleep(SECOND).await;
     }
@@ -318,22 +324,138 @@ async fn a_refusal_of_all_credentials_does_not_hammer_the_source() {
         // Once they were accepted for a while, a refusal is news again.
         use_for(&cache, 5 * MINUTE).await;
         source.loads();
-        assert!(cache.refused(number(&cache)));
+        assert!(cache.refused(held(&cache)));
         assert!(call(&cache).await.0.is_ok());
         assert_eq!(source.loads(), 1);
         sleep(REFUSED_REST).await;
-        assert!(cache.refused(number(&cache)), "and the rest is short again");
+        assert!(cache.refused(held(&cache)), "and the rest is short again");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn refused_credentials_stay_in_use_while_the_source_is_down() {
+async fn refused_credentials_stay_in_use_while_the_source_is_down_but_not_for_the_call_they_were_refused_for() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
     assert_eq!(call(&cache).await.0, ok(1));
     source.does(Does::Fails);
-    assert!(cache.refused(number(&cache)));
-    // DynamoDB decides again: the refusal may have been a mistake of the moment.
+    let refused = held(&cache);
+    source.loads();
+    for _ in 0..3 {
+        // However often DynamoDB says so: the source is to blame, not the credentials it gave.
+        assert!(cache.refused(refused));
+        assert_eq!(retry(&cache, refused).await.0, down());
+        // DynamoDB decides again for others: the refusal may have been a mistake of the moment.
+        assert_eq!(call(&cache).await, (ok(1), Duration::ZERO));
+    }
+    assert!(source.loads() <= 6);
+    // The storm of refusals that follows is at the pace of a source that is down.
+    source.loads();
+    let end = Instant::now() + MINUTE;
+    while Instant::now() < end {
+        assert!(cache.refused(refused));
+        assert_eq!(retry(&cache, refused).await.0, down());
+    }
+    assert!(source.loads() <= 32);
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(retry(&cache, refused).await.0, ok(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_credentials_are_loaded_again_without_a_retry_that_asks_for_it() {
+    // With one attempt for each call, no call waits for the load that its refusal is worth.
+    let (cache, source) = cache(Does::Unlimited);
     assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    source.loads();
+    let refused = held(&cache);
+    let end = Instant::now() + 10 * MINUTE;
+    while Instant::now() < end {
+        assert_eq!(call(&cache).await.0, ok(1));
+        cache.refused(refused);
+        sleep(SECOND).await;
+    }
+    assert!((10..=20).contains(&source.loads()));
+    // The source is back: so is the client, within the rest of a minute.
+    source.does(Does::Unlimited);
+    let end = Instant::now() + MINUTE;
+    while Instant::now() < end && call(&cache).await.0 == ok(1) {
+        cache.refused(refused);
+        sleep(SECOND).await;
+    }
+    assert_ne!(call(&cache).await.0, ok(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_refused_call_waits_for_a_source_that_hangs() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Hangs);
+    let refused = held(&cache);
+    assert!(cache.refused(refused));
+    let retried = tokio::spawn({
+        let cache = cache.clone();
+        async move { retry(&cache, refused).await }
+    });
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(call(&cache).await, (ok(1), GRACE - Duration::from_millis(1)), "others may come soon");
+    assert_eq!(call(&cache).await, (ok(1), Duration::ZERO));
+    let (outcome, waited) = retried.await.unwrap();
+    assert!(outcome.unwrap_err().message.contains("not loaded within") && waited == LOAD_TIMEOUT);
+    // A healthy source is waited for by all, which saves each a refused request.
+    source.does(Does::Gives(60 * MINUTE, SECOND / 2));
+    assert_eq!(retry(&cache, refused).await.0, ok(2));
+    assert!(cache.refused(held(&cache)));
+    assert_eq!(call(&cache).await, (ok(3), SECOND / 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_gives_the_refused_credentials_again_ends_the_wait() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Repeats(60 * MINUTE));
+    let refused = held(&cache);
+    assert!(cache.refused(refused));
+    assert_eq!(retry(&cache, refused).await.0, ok(1), "it is asked once, and DynamoDB once more");
+    assert!(!cache.refused(held(&cache)) && !cache.refused(refused), "then the refusal stands");
+    assert_eq!(source.loads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_credentials_do_not_replace_valid_ones() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Expired);
+    source.loads();
+    let (keys, longest) = use_for(&cache, 59 * MINUTE).await;
+    assert_eq!((keys, longest), (vec![ok(1)], Duration::ZERO));
+    let loads = source.loads();
+    assert!((10..30).contains(&loads), "it is asked as a source that fails: {loads}");
+    // Once the ones in hand have expired as well, DynamoDB decides: this host's clock may be ahead.
+    sleep(MINUTE).await;
+    assert!(call(&cache).await.0.is_ok_and(|key| key != "key-1"));
+    // Nor are they refused while the ones in hand are, or came expired themselves.
+    let refused = held(&cache);
+    assert!(cache.refused(refused));
+    assert!(retry(&cache, refused).await.0.is_ok());
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    sleep(EXPIRED_REST).await;
+    call(&cache).await.0.unwrap();
+    let valid = call(&cache).await.0;
+    source.does(Does::Expired);
+    let refused = held(&cache);
+    sleep(2 * MINUTE).await;
+    assert!(cache.refused(refused));
+    assert_ne!(retry(&cache, refused).await.0, valid);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_that_is_set_ahead_takes_what_comes() {
+    // Two hours ahead from then on: whatever the source gives looks expired.
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    AHEAD.set(120 * MINUTE);
+    source.does(Does::Expired);
+    let (keys, longest) = use_for(&cache, MINUTE).await;
+    assert!(keys.iter().all(|key| key.is_ok() && *key != ok(1)) && longest.is_zero(), "{keys:?} {longest:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -465,21 +587,36 @@ async fn a_call_starts_no_load_when_another_ended_since_it_looked() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
     assert!(cache.at_hand().is_none());
     assert_eq!(call(&cache).await.0, ok(1));
-    assert!(cache.join(true).is_none(), "the first credentials came");
+    assert!(cache.join(true, None).is_none(), "the first credentials came");
     // The same after a refusal, whose load brought others.
-    let first = number(&cache);
+    let first = held(&cache);
     assert!(cache.refused(first) && cache.at_hand().is_none());
     assert_eq!(call(&cache).await.0, ok(2));
-    assert!(cache.join(true).is_none(), "the refused ones were replaced");
+    assert!(cache.join(true, None).is_none(), "the refused ones were replaced");
     assert!(cache.refused(first), "a refusal of the old ones that comes late");
     assert_eq!(call(&cache).await, (ok(2), Duration::ZERO));
     // And in the background: two calls see that the time has come, and one load is over at once.
     source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
     advance(50 * MINUTE).await;
     assert_eq!(call(&cache).await.0, ok(2));
-    assert!(cache.join(false).is_none(), "they were renewed");
+    assert!(cache.join(false, None).is_none(), "they were renewed");
     sleep(SECOND).await;
     assert_eq!((call(&cache).await.0, source.loads()), (ok(3), 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_that_failed_since_a_call_looked_is_not_followed_by_another_at_once() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    advance(50 * MINUTE).await;
+    // Two calls see that the time has come, and the load of the first is over before the second asks.
+    assert_eq!(call(&cache).await.0, ok(1));
+    sleep(Duration::from_millis(1)).await;
+    assert!(cache.join(false, None).is_none(), "the source rests first");
+    assert_eq!(source.loads(), 2);
+    // A load that waits in the background would hold up a call that needs credentials.
+    assert!(cache.0.state.lock().load.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -488,7 +625,7 @@ async fn a_refusal_while_credentials_are_renewed_waits_for_that_load() {
     assert_eq!(call(&cache).await.0, ok(1));
     advance(50 * MINUTE).await;
     assert_eq!(call(&cache).await, (ok(1), Duration::ZERO), "a load runs in the background");
-    let first = number(&cache);
+    let first = held(&cache);
     assert!(cache.refused(first) && cache.refused(first));
     assert_eq!(call(&cache).await.0, ok(2));
     assert!(cache.refused(first), "late, of credentials already replaced");
