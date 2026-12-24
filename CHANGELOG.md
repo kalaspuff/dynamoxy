@@ -41,13 +41,15 @@ were read by each other, and both can work on one table while you deploy, or rol
   - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
     the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
     the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
-- **Two kinds of values in a key template render another key**, so `get()` does not find an item that 0.9.1 stored under the old one:
-  - A `timedelta`, in a process that lowered `decimal.getcontext().prec`: at 6 digits, `partition_key(template="EVERY#{every}")` gave
-    `EVERY#3.45600E+7` for 400 days and 5 seconds, and gives `EVERY#34560005` now, as any other process always did.
-  - A `Decimal` of a subclass whose own `__str__` writes another number, such as a rounded one.
+- **Two kinds of values give another key**, so `get()` does not find an item that 0.9.1 stored under the old one. Only a key made of such a field,
+  itself or by a template, is concerned, the table's or an index's:
+  - A `timedelta`, in a process that lowered `decimal.getcontext().prec`. At 6 digits, 400 days and 5 seconds were stored as `34560000`, or as
+    `EVERY#3.45600E+7` by `template="EVERY#{every}"`. They are `34560005` and `EVERY#34560005` now, as in any other process always.
+  - A `Decimal` of a subclass that writes another number than it is, such as a rounded one: by its `__str__` where the field itself is the
+    key, by its `__format__` in a template.
 
-  If you have such keys, find their items with a query or a scan, `create()` each under its new key and delete the old one, once no 0.9.1
-  process writes them any more. A process that has neither needs nothing here.
+  A process that has neither needs nothing here. Otherwise write such items under their new keys once no 0.9.1 process is left, and delete the
+  old ones. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
 
 #### Before the deploy of 0.10.0
 
@@ -241,7 +243,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
   rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction. So was an amount given to `decrement()`.
 - A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say. A key template that reads
-  such a field renders the number too: where the two differ, the key of an item stored by 0.9.1 is another one.
+  such a field renders the number too, not what its `__format__` gives ([keys that change](CHANGELOG.md#what-changes-in-0100-without-an-error)).
 - **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
   `ItemDecodeError`; items stored so can be read now.
 - A `memoryview` that was released raises `ValidationError` as other values that cannot be stored do, instead of `ValueError`.
