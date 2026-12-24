@@ -1750,6 +1750,8 @@ reasons and the table or index each names), `credentials.renewal_failed` (alert 
 have no such field. It comes at once, then at most once a minute: count down yourself. It comes only while calls are made: read
 something on a timer), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
+A hook is not called for the `operation.*` events of its own calls (an audit write that fails); one of `request.*` or `batch.*` is
+called for its own calls' retries: don't call DynamoDB there.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
 write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.
 
@@ -1761,7 +1763,7 @@ conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.
 `aws.dynamodb.*`), and metrics are recorded: `db.client.operation.duration`,
 `db.client.response.returned_rows`, `dynamoxy.consumed_capacity`, `dynamoxy.request.attempts`,
 `dynamoxy.request.throttles`; a span of a call that failed with `ThrottlingError` has
-`dynamoxy.throttling_reasons`. Configure with `dynamoxy.Telemetry(...)` (providers, and
+`dynamoxy.throttling_reasons`, and one of a cancelled call names `asyncio.CancelledError` in `error.type`. Configure with `dynamoxy.Telemetry(...)` (providers, and
 `record_expressions=True` to add expressions, never values, to spans).
 
 ### On demand

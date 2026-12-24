@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Fixed
+
+- **An event hook is no longer called for its own calls.** An async `operation.failed` hook that writes to DynamoDB, as an audit does, was called
+  again when that write failed, and so on without end: one failed call became thousands a second, and `close()` never returned.
+- A sync event hook that raises `asyncio.CancelledError` no longer fails the call it is told of, which may have been applied.
+- A cancelled call shows in OpenTelemetry's metrics and in `dynamoxy.collect()`, and its span has the `error.type` `CancelledError`: it was left out
+  of the first two, and its span read as a success.
+
 ### Performance
 
 - Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).

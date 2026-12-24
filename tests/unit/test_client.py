@@ -526,6 +526,67 @@ async def test_closed_clients_refuse_calls() -> None:
         await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
+@pytest.mark.parametrize("pattern", ["operation.failed", "operation.*", "*"])
+async def test_a_hook_is_not_called_for_its_own_calls(pattern: str) -> None:
+    """An audit hook whose own write fails was called for that failure too, without end, and close() waited for it."""
+    client = testing.memory_client(telemetry=None, retry=dynamoxy.RetryPolicy.none())
+    audited: list[str] = []
+    seen: list[str] = []
+
+    async def write(event: dynamoxy.Event) -> None:
+        await client.table("audit").put({"id": event.kind.value})  # that table does not exist
+
+    async def audit(event: dynamoxy.Event) -> None:
+        audited.append(f"{event.kind.value} {event.fields.get('table')}")
+        if len(audited) < 50:  # (fails rather than hangs)
+            await asyncio.create_task(write(event))
+
+    client.on(pattern, audit)
+    client.on("operation.failed", lambda event: seen.append(event.fields["table"]))
+    with pytest.raises(dynamoxy.ResourceNotFoundError):
+        await client.table("users").get({"id": "1"})
+    async with asyncio.timeout(10):
+        await client.close()
+    assert [entry for entry in audited if entry.startswith("operation.")] == ["operation.failed users"]
+    assert seen.count("users") == 1
+    assert "audit" in seen, "the other hooks are told of the audit's failure"
+
+
+async def test_hooks_that_call_dynamodb_do_not_call_each_other_without_end() -> None:
+    client = testing.memory_client(telemetry=None, retry=dynamoxy.RetryPolicy.none())
+    calls: list[str] = []
+
+    def hook(name: str) -> dynamoxy.EventHook:
+        async def call(event: dynamoxy.Event) -> None:
+            calls.append(name)
+            if len(calls) < 50:
+                await client.table(name).get({"id": "1"})
+
+        return call
+
+    client.on("operation.failed", hook("first"))
+    client.on("operation.failed", hook("second"))
+    with pytest.raises(dynamoxy.ResourceNotFoundError):
+        await client.table("users").get({"id": "1"})
+    async with asyncio.timeout(10):
+        await client.close()
+    assert sorted(calls) == ["first", "first", "second", "second"], "each for the call, and for the other's"
+
+
+async def test_a_sync_hook_that_raises_a_cancellation_does_not_fail_an_applied_write() -> None:
+    def broken(event: dynamoxy.Event) -> None:
+        raise asyncio.CancelledError  # what result() of a cancelled task raises
+
+    async with testing.memory_client(telemetry=None) as client:
+        await client.table("items").create(partition_key=("pk", "S"))
+        client.on("operation.succeeded", broken)
+        client.on("hook.failed", broken)
+        with testing.capture_events(client, "hook.failed") as failures:
+            await client.table("items").put({"pk": "a"})
+        assert [event.fields["error"] for event in failures] == ["CancelledError"]
+        assert testing.items(client, "items") == [{"pk": "a"}]
+
+
 async def test_clients_work_across_event_loops() -> None:
     client = testing.memory_client()
 

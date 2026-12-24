@@ -378,6 +378,15 @@ class TelemetryRecorder:
         except Exception as failure:  # noqa: BLE001 - a span never replaces the call's outcome
             report_failure("add the outcome of a call to its span", failure)
 
+    def cancel_span(self, span: Any, error: BaseException) -> None:
+        """Marks the span of a cancelled call, which would read as a success (OpenTelemetry sets no status for it)."""
+        if span is None:
+            return
+        try:
+            span.set_attribute("error.type", type(error).__name__)
+        except Exception as failure:  # noqa: BLE001 - a span never replaces the call's outcome
+            report_failure("add the outcome of a call to its span", failure)
+
     def _add_outcome(self, span: Any, output: Any, entry: OperationRecord, error: BaseException | None) -> None:
         span.set_attribute("dynamoxy.attempts", entry.attempts)
         if entry.throttles:

@@ -90,7 +90,15 @@ is not the call they are about, so they see none of its context variables (its
 `dynamoxy.use()` scope, `collect()` blocks, the current span). Pass the client to the calls
 such a hook makes. Hooks of the events the Python layer emits (`operation.*`, `client.*`,
 `request.outcome_settled`) run in the context of the call
-that emitted them. The core records only
+that emitted them.
+
+A hook is not called for the `operation.*` events of its own calls, nor of the tasks it starts: an `operation.failed`
+hook whose audit write fails is not called for that failure, which would make it write again, without end while
+DynamoDB is down. The failure is logged, reaches the other hooks, and is raised in the hook. The core's events
+say nothing of the hook that caused them, so a hook of `request.*` or `batch.*` that calls DynamoDB is called for the retries of its own
+calls as well: let such a hook count, or notify another service.
+
+The core records only
 event kinds that logging or a hook wants, so unused kinds cost nothing.
 
 ## OpenTelemetry
@@ -126,6 +134,8 @@ Metrics:
 `returned_rows` counts the items that reads return (`GetItem`, `Query`, `Scan`, `BatchGetItem`,
 `TransactGetItems`, PartiQL `SELECT`s); writes, PartiQL ones included, record none. Capacity of PartiQL statements counts
 as reads for `SELECT` and as writes otherwise, also when DynamoDB reports only a total. A
+call that is cancelled (`asyncio.timeout()` around it, a client that went away) carries `asyncio.CancelledError` by its name as `error.type`: on its span, without the status
+`ERROR`, in its metrics and in `collect()` records, which count one attempt, as nobody waited to learn more; it emits no `operation.failed`. A
 managed batch that leaves items unprocessed (`UnprocessedItemsError`) is a
 failed operation: its span has status `ERROR`, its metrics carry `error.type`, and it emits
 `operation.failed`.
