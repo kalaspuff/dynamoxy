@@ -648,6 +648,60 @@ async def test_the_newer_answer_also_brings_what_another_writer_changed(
 
 
 @pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("last", ["update", "refresh"])
+async def test_an_update_answered_while_the_instance_is_behind_is_not_hidden_by_an_older_item(
+    client: dynamoxy.Client, last: str
+) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    steps: dict[Any, list[asyncio.Event]] = {}
+
+    async def in_steps(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        mine = steps.pop(asyncio.current_task(), None)
+        if mine is None:
+            return await call_next(request)
+        planned, go, applied, answer = mine
+        planned.set()
+        await go.wait()
+        response = await call_next(request)
+        applied.set()
+        await answer.wait()
+        return response
+
+    async def start(call: Callable[[], Awaitable[Any]]) -> tuple[asyncio.Event, asyncio.Event, asyncio.Event, Any]:
+        """The call, planned and not sent: what sends it, tells that it was applied and answers it, and its task."""
+        planned, go, applied, answer = mine = [asyncio.Event() for _ in range(4)]
+
+        async def run() -> None:
+            steps[asyncio.current_task()] = mine
+            await call()
+
+        task = asyncio.ensure_future(run())
+        await planned.wait()
+        return go, applied, answer, task
+
+    client.use(in_steps)
+    clicks = [await start(lambda: tallies.update(tally, Tally.clicks.add(1))) for _ in range(2)]
+    views = await start(lambda: tallies.update(tally, Tally.views.add(1)))
+    for go, _, answer, task in clicks:  # both change one attribute: nothing tells which answer is the later one
+        go.set()
+        answer.set()
+        await task
+    calls = {"update": lambda: tallies.update(tally, Tally.clicks.add(1)), "refresh": lambda: tallies.refresh(tally)}
+    older = await start(calls[last])
+    for go, applied, _, _ in (older, views):  # the older item is made without the view, and answered after it
+        go.set()
+        await applied.wait()
+    for _, _, answer, task in (views, older):
+        answer.set()
+        await task
+    with contextlib.suppress(dynamoxy.ConditionalCheckFailedError):  # refused until a refresh(), or right
+        await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 3 if last == "update" else 2)
+
+
+@pytest.mark.usefixtures("tables")
 async def test_an_update_answered_after_a_save_does_not_take_the_saved_values_back(client: dynamoxy.Client) -> None:
     tallies = client.model(Tally)
     tally = await tallies.create(Tally(tally_id="t1"))

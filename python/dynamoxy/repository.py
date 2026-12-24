@@ -1048,7 +1048,7 @@ class Repository[M]:
         pending = list(state.pending or ()) if state is not None else []
         reads = 0
         while True:
-            held = (state.stored, state.pending, state.reads) if state is not None else (None, None, None)
+            held = (state.stored, state.pending, state.reads, state.fell) if state is not None else (None,) * 4
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
             # older, and older values must not replace what the instance holds. It is read again, unless the instance
@@ -1056,7 +1056,7 @@ class Repository[M]:
             overtaken = state is not None and (
                 state.pending != held[1]
                 or (state.stored != held[0] and state.stored != item)
-                or (state.behind and state.reads is not held[2])
+                or (state.behind and (state.reads is not held[2] or state.fell is not held[3]))
             )
             reads += 1
             if not overtaken or reads >= _REPLANS:
@@ -1130,7 +1130,10 @@ class Repository[M]:
         mine = {str(action.path.elements[0]): mark for action in write.actions}
         state.sets = {**sets, **mine}
         if state.behind and state.fell is not write.fell:
-            return  # it fell behind since: this item need not hold what the other write left
+            # It fell behind since: this item need not hold what the other write left. Nor need that of an
+            # update that is still to be answered hold what this one set.
+            self._fall_behind(instance)
+            return
         if now is not base and now is not None:
             computed = self.schema._computed_attributes
             changed = {
