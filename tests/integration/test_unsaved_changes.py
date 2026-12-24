@@ -894,3 +894,20 @@ async def test_a_cut_save_on_the_item_of_a_cut_update_does_not_make_what_it_foun
     with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="this would undo that write"):
         await users.save(user)
     assert (await stored(users)).name == "Joan"
+
+
+async def test_a_value_that_a_cut_save_stored_on_the_item_of_a_cut_update_is_the_instances_own(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users, name="Ada")
+    cut = Cut(client)
+    await cut.after(users.update(user, Profile.logins.add(1)))
+    user.name = "Grace"
+    await cut.after(users.save(user))
+    user.name = "Joan"
+    await users.update(user, Profile.city.set("Lund"))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city, now.logins) == ("Joan", "Lund", 1)
