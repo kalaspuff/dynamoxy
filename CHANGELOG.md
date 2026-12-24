@@ -8,6 +8,25 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Breaking
+
+- **An `update()` or `patch()` of an instance keeps what you assigned to it and did not save**, in every field that it did not write itself, and the
+  next `save()` stores it ([#505](https://github.com/kalaspuff/dynamoxy/issues/505), [ADR 0066](docs/adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)).
+  The answer replaced those values before, without an error: `user.name = "Ada"`, `await users.update(user, User.logins.add(1))` and
+  `await users.save(user)` stored no name. The same holds for `update(token=)` and for the updates of a transaction. Two things to look for:
+  - Code that relied on `update()` to drop assigned values has to call `refresh()`, which still does.
+  - An action that changes a part of a value that you assigned or changed in place and did not save (`add()`, `append()`, a member of a map) raises
+    `ConditionalCheckFailedError`, or `VersionConflictError` with a `version()`, before anything is sent. One of the two changes was lost before.
+    `save()` first, or `refresh()`. An action that replaces the value (`set()`, `remove()`, every field of a `patch()`) wins over the assignment, as before.
+
+### Fixed
+
+- Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
+  ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
+  attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. What an instance holds after a
+  write is one rule now, in place of one for each case.
+- A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
+
 ## [0.10.0] - Unreleased
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time

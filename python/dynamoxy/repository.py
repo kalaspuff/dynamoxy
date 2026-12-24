@@ -1018,13 +1018,13 @@ class Repository[M]:
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
         """Reloads ``instance`` in place from DynamoDB.
 
-        A loaded instance reloads the item it was loaded from, also when a key field changed. After
-        a consistent read (the default), the writes of the instance that were cut after they were
-        sent are no longer pending: the instance holds what they did. (The next put still looks for an update whose
-        request arrives after the read.) What was changed in the instance and not saved is gone. It also ends the refusal of
-        ``save()``, ``put()`` and batch puts after a write that was applied and could not be read
-        back. ``consistent=False`` does neither: such a read may predate those writes. When another
-        task writes the instance meanwhile, the item is read again.
+        A loaded instance reloads the item it was loaded from, also when a key field changed. What was
+        changed in the instance and not saved is gone. After a consistent read (the default), the writes
+        of the instance that were cut after they were sent are no longer pending: the instance holds
+        what they did, and the next put still looks for an update whose request arrives after the read.
+        It also ends the refusal of ``save()``, ``put()`` and batch puts after a write that was applied
+        and could not be read back. ``consistent=False`` does neither: such a read may predate those
+        writes. When another task writes the instance meanwhile, the item is read again.
 
         Raises:
             ItemNotFoundError: The item no longer exists, or another model's item has its key now.
@@ -3517,8 +3517,9 @@ class Repository[M]:
     ) -> M:
         """Changes attributes in place and returns the new state.
 
-        ``target`` is an instance (its version is checked for versioned models) or a key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several
-        fields, a stored key, or a dict of key field values (``{"customer_id": "c1", "order_id": "o1"}``).
+        ``target`` is an instance (its version is checked for versioned models) or a key: a value of
+        the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several fields, a stored
+        key, or a dict of key field values (``{"customer_id": "c1", "order_id": "o1"}``).
 
         An instance becomes the item as stored, in place. What was assigned to its other fields and not saved stays
         on top, for the next ``save()``. Of a field that was assigned as well, an action that replaces the value wins,
