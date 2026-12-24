@@ -86,7 +86,7 @@ event_kinds! {
     TableUpdated => ("table.updated", Info, "A table's settings or indexes were updated."),
     TableDeleted => ("table.deleted", Info, "A table was deleted."),
     CredentialsRenewalFailed => ("credentials.renewal_failed", Warning, "New AWS credentials could not be loaded, and calls go on with those in hand: their source is slow, down or refuses, and calls fail once these have expired. Reported for the first failure, then at most once a minute while it lasts (fields source, error, failures, and expires_in_s unless they do not expire)."),
-    CredentialsRecovered => ("credentials.recovered", Info, "New AWS credentials were loaded after a credentials.renewal_failed (fields source, failures, and expires_in_s unless they do not expire)."),
+    CredentialsRecovered => ("credentials.recovered", Info, "New AWS credentials were loaded after a credentials.renewal_failed (fields source, and expires_in_s unless they do not expire)."),
 }
 
 /// One event. Fields carry ids, names and sizes - never item contents (they may hold personal data).

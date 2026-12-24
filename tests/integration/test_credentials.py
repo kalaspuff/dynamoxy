@@ -739,7 +739,7 @@ async def test_a_failed_renewal_is_an_event_without_anything_the_source_said(
     assert failed.level == "warning"
     assert recovered.level == "info"
     assert set(failed.fields) == {"source", "failures", "expires_in_s", "error"}
-    assert set(recovered.fields) == {"source", "failures", "expires_in_s"}
+    assert set(recovered.fields) == {"source", "expires_in_s"}
     assert failed.fields["source"] == recovered.fields["source"] == SOURCE_NAMES[source]
     assert 0 <= int(failed.fields["expires_in_s"]) <= 3 < int(recovered.fields["expires_in_s"]) <= 6
     assert failed.fields["error"]

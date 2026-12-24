@@ -22,7 +22,7 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | `table.updated` | `dynamoxy.table` | info | core | A table's settings or indexes were updated. |
 | `table.deleted` | `dynamoxy.table` | info | core | A table was deleted. |
 | `credentials.renewal_failed` | `dynamoxy.credentials` | warning | core | New AWS credentials could not be loaded, and calls go on with those in hand: their source is slow, down or refuses, and calls fail once these have expired. Reported for the first failure, then at most once a minute while it lasts (fields source, error, failures, and expires_in_s unless they do not expire). |
-| `credentials.recovered` | `dynamoxy.credentials` | info | core | New AWS credentials were loaded after a credentials.renewal_failed (fields source, failures, and expires_in_s unless they do not expire). |
+| `credentials.recovered` | `dynamoxy.credentials` | info | core | New AWS credentials were loaded after a credentials.renewal_failed (fields source, and expires_in_s unless they do not expire). |
 | `client.connected` | `dynamoxy.client` | info | Python | The client connected to DynamoDB (or created its in-memory backend). |
 | `client.closed` | `dynamoxy.client` | info | Python | The client was closed. |
 | `operation.succeeded` | `dynamoxy.operation` | debug | Python | An operation succeeded (operation, table, duration, attempts, consumed capacity, item counts). |

@@ -263,7 +263,9 @@ impl State {
         self.failure = outcome.as_ref().err().map(|failure| failure.message.clone());
         let mut refused = false;
         let kind = if outcome.is_ok() {
-            self.reported.take().map(|_| EventKind::CredentialsRecovered)
+            // Not with credentials that came expired: DynamoDB may refuse them all.
+            let good = self.held.as_ref().is_some_and(|held| held.expires_in(now) != Some(0));
+            self.reported.take_if(|_| good).map(|_| EventKind::CredentialsRecovered)
         } else {
             self.failures = self.failures.saturating_add(1);
             // DynamoDB decides again. The source had no say about the refusal, so the next one is worth a
@@ -350,7 +352,7 @@ impl Report {
     fn event(self) -> Event {
         let Self { kind, source, failures, expires_in, error, refused } = self;
         let message = if kind == EventKind::CredentialsRecovered {
-            format!("the AWS credentials were renewed again (failed loads before: {failures})")
+            "the AWS credentials were renewed again".to_owned()
         } else {
             let in_hand = match expires_in {
                 _ if refused => "which DynamoDB refused".to_owned(),
@@ -360,12 +362,12 @@ impl Report {
             };
             format!("the AWS credentials could not be renewed; calls go on with those in hand, {in_hand}: {error}")
         };
-        let mut event = Event::new(kind, message).field("source", source).field("failures", failures);
+        let mut event = Event::new(kind, message).field("source", source);
         if let Some(seconds) = expires_in {
             event = event.field("expires_in_s", seconds);
         }
         if kind == EventKind::CredentialsRenewalFailed {
-            event = event.field("error", error);
+            event = event.field("failures", failures).field("error", error);
         }
         event
     }
@@ -493,8 +495,11 @@ impl Cache {
             let exchange = running.load.exchange.clone();
             let outcome = tokio::time::timeout(LOAD_TIMEOUT, source.load(&exchange, worked)).await;
             running.end(outcome.unwrap_or_else(|_| {
-                let message = format!("not loaded within {} seconds: {}", LOAD_TIMEOUT.as_secs(), exchange.awaited());
-                Err(LoadFailure::new(message, true))
+                // What it waited for may be told with why the load before failed, and that with its quotes.
+                let late = format!("not loaded within {} seconds", LOAD_TIMEOUT.as_secs());
+                Err(LoadFailure::new(format!("{late}: {}", exchange.awaited()), true).without_quotes(
+                    exchange.unanswered().map_or_else(|| late.clone(), |waiting| format!("{late}: {waiting}")),
+                ))
             }));
         });
         let _ = load.task.set(task.abort_handle());
