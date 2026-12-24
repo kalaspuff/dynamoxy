@@ -747,6 +747,27 @@ def test_the_applications_decimal_context_changes_no_stored_or_read_duration(con
         assert seconds.decode(Decimal("1767225600.5")) == datetime(2026, 1, 1, 0, 0, 0, 500_000, tzinfo=UTC)
 
 
+async def test_the_applications_decimal_context_changes_no_decrement() -> None:
+    class Quota(dynamoxy.Model, table="context-quotas"):
+        name: Attr[str] = dynamoxy.partition_key()
+        left: Attr[timedelta] = dynamoxy.field(default=timedelta(days=800, seconds=10))
+        amount: Attr[Decimal] = dynamoxy.field(default=Decimal("2000000.02"))
+        extra: Attr[Any] = dynamoxy.field(default_factory=lambda: {"n": Decimal("2000000.02")})
+
+    used, spent = timedelta(days=400, seconds=5), Decimal("1000000.01")
+    async with dynamoxy.testing.memory_client(tables=(Quota,)) as client:
+        quotas = client.model(Quota)
+        quota = await quotas.create(Quota(name="q"))
+        with decimal.localcontext(prec=3):
+            await quotas.update(
+                quota, Quota.left.decrement(used), Quota.amount.decrement(spent), Quota.extra["n"].decrement(spent)
+            )
+            assert (quota.left, quota.amount, quota.extra) == (used, spent, {"n": spent})
+            await quota.decrement(Quota.left, used)
+            await quota.decrement(Quota.amount, spent)
+        assert (quota.left, quota.amount) == (timedelta(0), 0)
+
+
 @pytest.mark.parametrize("annotation", [Decimal, Any, int | Decimal])
 def test_a_decimal_subclass_is_stored_as_its_number(annotation: Any) -> None:
     held = resolve_codec(annotation).validate(Money("1.005"))

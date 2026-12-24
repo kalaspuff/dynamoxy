@@ -61,7 +61,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, dataclass_transform, overload
 
 from dynamoxy._declarations import check_native_markers
-from dynamoxy._utils import MISSING
+from dynamoxy._utils import MISSING, negated
 from dynamoxy.attributes import (
     Attr,
     FieldPath,
@@ -1488,7 +1488,7 @@ def _number_action(instance: Any, method: str, path: Path[Any], amount: Any) -> 
     if codec is not None and codec.dynamo_type not in (None, "N"):
         raise TypeError(f"{where} holds {codec.describe()} values: {method}() needs a number attribute")
     encoded = _number(where, codec, amount)
-    return _add_number(path, -encoded if method == "decrement" else encoded)
+    return _add_number(path, negated(encoded) if method == "decrement" else encoded)
 
 
 def _add_action(instance: Any, path: Path[Any], value: Any) -> UpdateAction:

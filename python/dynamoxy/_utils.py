@@ -219,6 +219,13 @@ def number_out_of_range(value: Decimal) -> str | None:
     return "outside DynamoDB's number range (magnitudes from 1E-130 to 9.9999999999999999999999999999999999999E+125)"
 
 
+def negated(number: float | Decimal) -> float | Decimal:
+    """``-number``, exact: ``-`` rounds a ``Decimal`` to the application's decimal context."""
+    if isinstance(number, Decimal) and number:
+        return number.copy_negate()
+    return -number
+
+
 def number_text(value: float | Decimal) -> str:
     """The text DynamoDB stores a number as: no exponent, no trailing fractional zeros, ``0`` for zero.
 

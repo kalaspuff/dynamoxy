@@ -219,7 +219,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
 - **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
-  rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction.
+  rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction. So was an amount given to `decrement()`.
 - A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say. A key template that reads
   such a field renders the number too: where the two differ, the key of an item stored by 0.9.1 is another one.
 - **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
