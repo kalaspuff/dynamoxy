@@ -41,6 +41,7 @@ and stores nothing for ``None``, whatever its codec.
 
 from __future__ import annotations
 
+import copy
 import enum
 import json
 import operator
@@ -52,7 +53,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
 from decimal import Context, Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, override
 
 from dynamoxy._utils import number_out_of_range, shown_name, stored_identity
 from dynamoxy.errors import ValidationError, validation_error
@@ -456,8 +457,17 @@ class DateTimeCodec(Codec[datetime]):
             (milliseconds, ``N``).
     """
 
+    #: The epoch format that stored numbers have when ``format`` is an ISO one (see :meth:`_reading`).
+    _stored_numbers: DateTimeFormat | None = None
+
     def __init__(self, format: DateTimeFormat = "iso") -> None:
         self.format: DateTimeFormat = _check_datetime_format(format, "DateTimeCodec format")
+
+    def _reading(self, stored: DateTimeFormat) -> Self:
+        """This codec of an ISO format, which reads the numbers that the epoch format ``stored`` wrote too."""
+        codec = copy.copy(self)
+        codec._stored_numbers = stored
+        return codec
 
     @property
     def dynamo_type(self) -> str:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
@@ -507,10 +517,11 @@ class DateTimeCodec(Codec[datetime]):
             # RFC 3339 allows a lower-case "z"; fromisoformat only accepts "Z".
             parsed = datetime.fromisoformat(text[:-1] + "Z" if text.endswith("z") else text)
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-        if self.format in ("iso", "iso_z") or not _is_number(value):
-            raise _type_error("ISO 8601 text" if self.format in ("iso", "iso_z") else "a number or text", value)
+        numbers = self._stored_numbers if self.format in ("iso", "iso_z") else self.format
+        if numbers is None or not _is_number(value):
+            raise _type_error("ISO 8601 text" if numbers is None else "a number or text", value)
         # Python keeps microseconds: finer fractions that other writers store are rounded.
-        unit = 1_000 if self.format == "epoch_ms" else 1_000_000
+        unit = 1_000 if numbers == "epoch_ms" else 1_000_000
         return _EPOCH + timedelta(microseconds=_microseconds(value, unit))
 
     @override
@@ -624,6 +635,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
 
     def __init__(self, enum_type: type[E]) -> None:
         self.enum_type = enum_type
+        self.none_member: E | None = next((member for member in enum_type if member.value is None), None)
         # A value may read back in another form: a float as a Decimal, a tuple as a list.
         self._stored: dict[Any, E] = {}
         for member in enum_type:
@@ -1043,8 +1055,7 @@ class OptionalCodec[T](Codec[T | None]):
 
     def __init__(self, inner: Codec[T]) -> None:
         self.inner = inner
-        members = inner.enum_type if isinstance(inner, EnumCodec) else ()
-        self._none_member = next((member for member in members if member.value is None), None)
+        self._none_member = inner.none_member if isinstance(inner, EnumCodec) else None
 
     @property
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
@@ -1483,17 +1494,6 @@ class RootModelCodec(Codec[Any]):
         return self.inner.key_type()
 
 
-def _read_from_key(model: Any) -> list[str]:
-    """The fields of a model that are declared with ``from_key``."""
-    from dynamoxy.attributes import FromKey
-
-    paths = getattr(model, "__dynamoxy_fields__", None)
-    if paths is not None:
-        return [name for name, path in paths.items() if path._options.get("from_key")]
-    fields = model.model_fields.items()
-    return [name for name, info in fields if any(isinstance(marker, FromKey) for marker in info.metadata)]
-
-
 def _is_root_model(annotation: type[Any]) -> bool:
     return bool(getattr(annotation, "__pydantic_root_model__", False)) and _is_model(annotation)
 
@@ -1535,6 +1535,19 @@ def _is_model(annotation: Any) -> bool:
     return any(base.__module__.startswith("pydantic") and base.__name__ == "BaseModel" for base in annotation.__mro__)
 
 
+def _alias_value(annotation: Any) -> Any:
+    """What a ``type`` alias stands for, also with arguments (``Zulu[datetime]``); ``None`` when it is no alias."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return annotation.__value__
+    alias = typing.get_origin(annotation)
+    if not isinstance(alias, typing.TypeAliasType):
+        return None
+    value = alias.__value__
+    given = dict(zip(alias.__type_params__, typing.get_args(annotation), strict=False))
+    parameters = getattr(value, "__parameters__", ())  # in the order in which the value names them
+    return value[tuple(given.get(parameter, parameter) for parameter in parameters)] if parameters else value
+
+
 def _allows_none(annotation: Any) -> bool:
     """Whether a type annotation allows ``None``: ``X | None``, ``Optional[X]``, ``Literal[..., None]``.
 
@@ -1543,8 +1556,9 @@ def _allows_none(annotation: Any) -> bool:
     """
     if annotation is None or annotation is type(None):
         return True
-    if isinstance(annotation, typing.TypeAliasType):
-        return _allows_none(annotation.__value__)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return _allows_none(alias)
     origin = typing.get_origin(annotation)
     if origin is typing.Annotated:
         return _allows_none(typing.get_args(annotation)[0])
@@ -1557,8 +1571,9 @@ def _allows_none(annotation: Any) -> bool:
 
 def _is_any(annotation: Any) -> bool:
     """Whether a type annotation is ``Any`` or ``object``, also through ``Annotated`` and type aliases."""
-    if isinstance(annotation, typing.TypeAliasType):
-        return _is_any(annotation.__value__)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return _is_any(alias)
     if typing.get_origin(annotation) is typing.Annotated:
         return _is_any(typing.get_args(annotation)[0])
     return annotation is Any or annotation is object
@@ -1577,6 +1592,20 @@ def _given_codec(codec: Codec[Any], annotation: Any) -> Codec[Any]:
     ``None``, as ``X | None`` attributes do.
     """
     return _optional(codec) if _allows_none(annotation) else codec
+
+
+def chosen_codecs(annotation: Any) -> list[Codec[Any]]:
+    """The codecs that an attribute's annotation names (:class:`UseCodec`), also under ``| None`` or in an alias."""
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return chosen_codecs(alias)
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        base, *metadata = typing.get_args(annotation)
+        return [*(marker.codec for marker in metadata if isinstance(marker, UseCodec)), *chosen_codecs(base)]
+    if origin is typing.Union or origin is types.UnionType:
+        return [codec for argument in typing.get_args(annotation) for codec in chosen_codecs(argument)]
+    return []
 
 
 def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format: DateTimeFormat = "iso") -> Codec[Any]:
@@ -1602,8 +1631,9 @@ def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format:
         return AnyCodec()
     if _is_json_value(annotation):  # its None is no attribute at the top, NULL inside lists and maps
         return _optional(JsonValueCodec())
-    if isinstance(annotation, typing.TypeAliasType):
-        return resolve_codec(annotation.__value__, where=where, datetime_format=datetime_format)
+    alias = _alias_value(annotation)
+    if alias is not None:
+        return resolve_codec(alias, where=where, datetime_format=datetime_format)
     if origin is typing.Union or origin is types.UnionType:
         arguments = typing.get_args(annotation)
         options = [argument for argument in arguments if argument is not type(None)]
@@ -1664,11 +1694,18 @@ def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format:
             root = annotation.model_fields["root"].annotation  # pyrefly: ignore[missing-attribute]
             return RootModelCodec(annotation, resolve_codec(root, where=where, datetime_format=datetime_format))
         if _is_model(annotation):
-            unread = _read_from_key(annotation)
-            if unread:
+            from dynamoxy._declarations import without_effect_nested
+
+            ignored = without_effect_nested(annotation)
+            if ignored is not None and ignored[1] == "from_key":
                 raise TypeError(
-                    f"{where}: {annotation.__name__}.{unread[0]} is read from the key of an item (from_key), and a "
+                    f"{where}: {annotation.__name__}.{ignored[0]} is read from the key of an item (from_key), and a "
                     "nested object has no key: use a class without from_key"
+                )
+            if ignored is not None:
+                raise TypeError(
+                    f"{where}: {annotation.__name__}.{ignored[0]} is declared with {ignored[1]}, which has no "
+                    "effect in a nested object, only in the fields of an item: declare it as a plain field"
                 )
             return DocumentCodec(annotation)
         if typing.is_typeddict(annotation):

@@ -468,6 +468,7 @@ def _field(
     del init
     if template is not None and (default is not MISSING or default_factory is not None):
         raise TypeError("a templated field cannot have a default; its value comes from the template")
+    _check_default(default, default_factory)
     return Attr(
         **_options(
             default=default,
@@ -661,6 +662,11 @@ def sort_key(
     return attribute
 
 
+def _check_default(default: Any, default_factory: Any) -> None:
+    if default is not MISSING and default_factory is not None:
+        raise TypeError("a field cannot have both default= and default_factory=: the default would have no effect")
+
+
 def _auto(
     auto: str,
     attribute_name: str | None,
@@ -765,6 +771,7 @@ def ttl(
 
     Stored as epoch seconds. ``client.create_tables()`` and ``ensure_tables()`` enable TTL on it.
     """
+    _check_default(default, default_factory)
     return Attr(
         **_options(
             auto="ttl",

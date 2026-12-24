@@ -60,6 +60,7 @@ from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, dataclass_transform, overload
 
+from dynamoxy._declarations import check_native_markers
 from dynamoxy._utils import MISSING
 from dynamoxy.attributes import (
     Attr,
@@ -322,6 +323,7 @@ class Document:
         specs = []
         for name, attribute in cls.__dynamoxy_fields__.items():
             annotation = _unwrap_attr(hints.get(name, Any))
+            check_native_markers(annotation, f"{cls.__name__}.{name}")
             specs.append(
                 make_field(
                     cls,

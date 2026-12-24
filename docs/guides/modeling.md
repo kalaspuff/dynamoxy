@@ -71,8 +71,8 @@ the important rules:
   reads back as `None` there: declare `set[X]` unless `None` means something else.
 - `X | None` fields (and `Literal["a", None]`) store nothing for `None`, also with a codec of
   their own, and a missing attribute reads back as `None`; `REMOVE` and `None` are the same.
-- Enums store their value; `Literal["a", "b"]` restricts strings (or numbers). A `str`, `int`
-  or `Literal` field holds a plain `str` or `int`: a member of a `(str, Enum)` or `(int, Enum)`
+- Enums store their value, which must differ between members once stored (`0.1` and
+  `Decimal("0.1")` do not). `Literal["a", "b"]` restricts strings (or numbers). A `str`, `int` or `Literal` field holds a plain `str` or `int`: a member of a `(str, Enum)` or `(int, Enum)`
   becomes its value, so keys, templates and unique values render what DynamoDB stores. A
   member of a plain `Enum` in a `Literal` (`Literal[Color.RED]`) is stored as its value and
   reads back as the member, as in an `Enum` field.
@@ -145,6 +145,10 @@ taking what the one before returned: a validator that normalizes (`str.strip`) r
 `pattern`, so check the format of the normalized value in the validator itself. Only a write of the
 whole item checks the constraints on what the validators returned: with `min_length=1`, a name `" "`
 stripped to `""` passes the constructor and `update()`, and `put()`, `create()` and `save()` refuse it.
+
+An option that would have no effect raises `TypeError` when the model is first used, rather than being ignored: `max_length=` of a number,
+constraints of a field with a `template=` (give them to the fields it reads), a second codec, and `unique=True`, `immutable=True`, `version()`
+or `created_at()` in a `Document`, which only the fields of an item can be.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Where the exponent
@@ -284,8 +288,8 @@ class Reading(Base, table="readings"):
 
 - A field can still choose for itself: `created_at(format="epoch_ms")`,
   `field(codec=DateTimeCodec("iso"))` or
-  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]` (`DateTimeCodec` is in
-  `dynamoxy.codecs`). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`, also with `created_at()` and `updated_at()` (`DateTimeCodec` is in
+  `dynamoxy.codecs`; a subclass can write [whole seconds](single-table-design.md#values-that-only-the-keys-hold)). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
   store when validated (native models) or written (pydantic models), so an instance equals the
   item read back.
 - A subclass can choose another format

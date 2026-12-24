@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 #[cfg(unix)]
 use pyo3::exceptions::PyNotImplementedError;
-use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyWeakrefReference};
@@ -395,6 +395,7 @@ impl Port {
         queue.extend(std::mem::take(&mut *port.shared.finished.lock()));
         let deadline = Instant::now() + STEP_BUDGET;
         let mut built = false;
+        let mut raised = None;
         while let Some((id, mut finished)) = queue.pop_front() {
             if built && Instant::now() >= deadline {
                 queue.push_front((id, finished));
@@ -418,13 +419,16 @@ impl Port {
             if let Some((_, canceller)) = entry {
                 let _ = future.call_method1(intern!(py, "remove_done_callback"), (canceller,));
             }
-            let _ = match outcome {
-                Ok(value) => future.call_method1(intern!(py, "set_result"), (value,)),
-                Err(error) => future.call_method1(intern!(py, "set_exception"), (error.into_value(py),)),
-            };
+            // The handler of a signal that arrived meanwhile runs here: what it raises on entry to the loop's
+            // `call_soon()`, before that has queued anything, would lose the future's callbacks for good.
+            let signals = py.check_signals();
+            if let Err(error) = resolve(future, outcome).and(signals) {
+                raised = Some(error);
+                break;
+            }
         }
         if queue.is_empty() {
-            return Ok(());
+            return raised.map_or(Ok(()), Err);
         }
         let schedule = {
             let mut converting = port.calls.converting.lock();
@@ -434,20 +438,50 @@ impl Port {
             !std::mem::replace(&mut converting.1, true)
         };
         if schedule && let Some(event_loop) = port.event_loop.bind(py).upgrade() {
-            event_loop.call_method1(intern!(py, "call_soon"), (slf.getattr(intern!(py, "resume"))?,))?;
+            let scheduled = slf
+                .getattr(intern!(py, "resume"))
+                .and_then(|resume| event_loop.call_method1(intern!(py, "call_soon"), (resume,)));
+            if let Err(error) = scheduled {
+                // No resume goes on with them: a drain does.
+                port.calls.converting.lock().1 = false;
+                port.shared.wake();
+                raised.get_or_insert(error);
+            }
         }
-        Ok(())
+        raised.map_or(Ok(()), Err)
+    }
+}
+
+/// Resolves a call's future with its outcome. Fails with what must end the loop, as it does when asyncio
+/// resolves a future: `KeyboardInterrupt`, `SystemExit` or the like, which a signal handler raised while the
+/// loop scheduled the future's callbacks.
+fn resolve(future: &Bound<'_, PyAny>, outcome: PyResult<Py<PyAny>>) -> PyResult<()> {
+    let py = future.py();
+    let resolved = match outcome {
+        Ok(value) => future.call_method1(intern!(py, "set_result"), (value,)),
+        Err(error) => future.call_method1(intern!(py, "set_exception"), (error.into_value(py),)),
+    };
+    match resolved {
+        Ok(_) => Ok(()),
+        Err(error) if !error.is_instance_of::<PyException>(py) => Err(error),
+        // Cancelled, or its loop is closed: nobody waits for it.
+        Err(_) => Ok(()),
     }
 }
 
 /// Builds the outcome of a finished call for a while: `None` when it is not built yet by
 /// `deadline`, else the Python result (or exception).
 fn step(py: Python<'_>, finished: &mut Finished, deadline: Instant) -> Option<PyResult<Py<PyAny>>> {
+    let panicked = |message: &str| {
+        Some(Err(DynamoxyError::new_err(format!("internal error: a dynamoxy task panicked: {message}"))))
+    };
     match finished {
-        Ok(deferred) => (deferred.0)(py, deadline),
-        Err(message) => {
-            Some(Err(DynamoxyError::new_err(format!("internal error: a dynamoxy task panicked: {message}"))))
-        }
+        // A panic here would leave this call, and those queued after it, without an answer for good.
+        Ok(deferred) => match catch_unwind(AssertUnwindSafe(|| (deferred.0)(py, deadline))) {
+            Ok(outcome) => outcome,
+            Err(payload) => panicked(&panic_message(payload)),
+        },
+        Err(message) => panicked(message),
     }
 }
 
