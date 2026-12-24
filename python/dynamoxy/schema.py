@@ -2783,18 +2783,21 @@ _UNSHARING = frozenset({DocumentCodec, SetCodec, EnumCodec, LiteralCodec})
 
 
 def _unshared(value: Any) -> Any:
-    """A stored value with plain lists, maps and sets of its own (the values in them never change)."""
+    """A stored value with plain lists, maps and sets of its own (the values in them never change).
+
+    Each container is read in one step: another thread may change it while its values are copied.
+    """
     kind = value.__class__
     if kind in _SHARED_DEFAULTS:
         return value
     if kind is dict:  # what reads give
-        return {key: _unshared(element) for key, element in value.items()}
+        return {key: _unshared(element) for key, element in list(value.items())}
     if kind is list:
-        return [_unshared(element) for element in value]
+        return [_unshared(element) for element in list(value)]
     if isinstance(value, Mapping):  # an application's defaultdict or Counter too
-        return {key: _unshared(element) for key, element in value.items()}
+        return {key: _unshared(element) for key, element in list(value.items())}
     if isinstance(value, (list, tuple)):
-        return [_unshared(element) for element in value]
+        return [_unshared(element) for element in list(value)]
     if isinstance(value, (set, frozenset)):
         return set(value)
     if isinstance(value, bytearray):
