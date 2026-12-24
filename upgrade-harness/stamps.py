@@ -48,9 +48,4 @@ async def check(port):
                 if use == "kept":
                     r = await notes.rewrite(lambda x: x, keep_updated_at=True)
                     print("   rewritten", r, await view(notes, Note, when))
-                    for old in await notes.scan(consistent=True).all():
-                        async with c.transaction() as tx:
-                            tx.delete(old)
-                            tx.create(old.copy(made=old.made))
-                    print("   moved", len(await notes.scan(consistent=True).all()), await view(notes, Note, when), (await notes.table.scan().all())[0])
 asyncio.run((store if sys.argv[1] == "store" else check)(int(sys.argv[2])))
