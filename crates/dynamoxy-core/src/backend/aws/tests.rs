@@ -235,12 +235,15 @@ async fn answers_that_cannot_be_right_are_refused() {
     let query = QueryInput { table_name: "t".into(), exclusive_start_key: start.clone(), ..Default::default() };
     let scan = ScanInput { table_name: "t".into(), exclusive_start_key: start, ..Default::default() };
     let statement = ExecuteStatementInput { statement: "s".into(), next_token: Some("t".into()), ..Default::default() };
+    let backups = ListBackupsInput { exclusive_start_backup_arn: Some("t".into()), ..Default::default() };
     let tables = ListTablesInput { exclusive_start_table_name: Some("t".into()), ..Default::default() };
     let errors = [
         stuck().await.0.query(query).await.unwrap_err(),
         stuck().await.0.scan(scan).await.unwrap_err(),
         stuck().await.0.execute_statement(statement).await.unwrap_err(),
         answering(json!({"LastEvaluatedTableName": "t"})).await.0.list_tables(tables).await.unwrap_err(),
+        stuck().await.0.list_tags_of_resource("arn", Some("t".into())).await.unwrap_err(),
+        answering(json!({"LastEvaluatedBackupArn": "t"})).await.0.list_backups(backups).await.unwrap_err(),
     ];
     for error in errors {
         assert!(error.to_string().contains("ends at the position it started from"), "{error}");

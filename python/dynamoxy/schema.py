@@ -284,7 +284,10 @@ class KeyTemplate:
             stored = inner.decode(_core.value_from_wire({"N": number_text(stored)}))
             if isinstance(stored, Decimal):
                 return number_text(stored)
-        return str(stored)
+        try:
+            return _text(stored)
+        except ValueError as error:
+            raise validation_error(f"{name}: {error}", [FieldError(name, str(error), value)]) from None
 
     def missing(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> list[str]:
         """Why :meth:`render` returns ``None`` for ``values``: a description of each missing field.
@@ -600,6 +603,18 @@ _SHARED_DEFAULTS: frozenset[type[Any]] = frozenset(
 )
 
 
+def _text(stored: Any) -> str:
+    """A stored value as a key template renders it.
+
+    Raises:
+        ValueError: It is a list or map too deep for Python to write out.
+    """
+    try:
+        return str(stored)
+    except RecursionError:
+        raise ValueError("is nested too deeply") from None
+
+
 #: Values whose text in a key may be anything a client sent (numbers, dates, ... have texts of their own).
 _RENDERED_TEXT = (str, list, tuple, dict, set, frozenset)
 
@@ -757,7 +772,7 @@ class FieldSpec:
             value = validator(value)
         if self.separators and isinstance(value, _RENDERED_TEXT) and not isinstance(value, enum.Enum):
             # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
-            rendered = value if isinstance(value, str) else str(self.codec.encode(value))
+            rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
             for characters, template in self.separators:
                 found = [char for char in characters if char in rendered]
                 if found:

@@ -1070,6 +1070,7 @@ impl Backend for AwsBackend {
     }
 
     async fn list_tags_of_resource(&self, resource_arn: &str, next_token: Option<String>) -> Result<ListTagsOutput> {
+        let start = next_token.clone();
         let output = self
             .client
             .list_tags_of_resource()
@@ -1078,6 +1079,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "ListTagsOfResource", error, no_extra))?;
+        advanced(output.next_token.as_ref(), start.as_ref())?;
         Ok(ListTagsOutput {
             tags: output.tags.unwrap_or_default().into_iter().map(|tag| (tag.key, tag.value)).collect(),
             next_token: output.next_token,
@@ -1168,6 +1170,7 @@ impl Backend for AwsBackend {
     }
 
     async fn list_backups(&self, input: ListBackupsInput) -> Result<ListBackupsOutput> {
+        let start = input.exclusive_start_backup_arn.clone();
         let output = self
             .client
             .list_backups()
@@ -1180,6 +1183,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "ListBackups", error, no_extra))?;
+        advanced(output.last_evaluated_backup_arn.as_ref(), start.as_ref())?;
         Ok(ListBackupsOutput {
             backups: output.backup_summaries.unwrap_or_default().iter().map(convert::backup_summary).collect(),
             last_evaluated_backup_arn: output.last_evaluated_backup_arn,

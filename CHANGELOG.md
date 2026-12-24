@@ -26,6 +26,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- **Breaking:** a list, map or set in a field that a key template reads (`Attr[Any]`) must not hold the template's separators in its
+  text, as a text value must not: writes raise `ValidationError`. Applications that store such values name the field in
+  `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
 - A call whose time runs out while it waits for credentials raises a `CredentialsError` that names their source and is
   `.retryable`; it was a `TransportError`. `CredentialsError.retryable` is now true when the source was slow or down.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
@@ -42,8 +45,6 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   that another thread changes while it is converted (a `PanicException`, which `except Exception` does not catch).
 - JSON text stored too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a
   `RecursionError`.
-- A list, map or set in a field that a key template reads must not hold the template's separators in its text, as a
-  text value must not ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **Calls go on while the source of the AWS credentials is slow or down.** They were renewed in the calls themselves, seconds
   before they expired, so a container endpoint, STS or metadata service that hung or failed stalled and failed every call, although

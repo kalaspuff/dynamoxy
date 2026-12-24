@@ -149,6 +149,18 @@ def test_a_list_or_map_in_a_key_holds_no_separator() -> None:
     for value in (["b#c"], {"b": "#"}, {"b#": 1}, {"x#y"}):
         with pytest.raises(dynamoxy.ValidationError, match="must not contain '#'"):
             Entry(kind="a", value=value)
+    with pytest.raises(dynamoxy.ValidationError, match="nested too deeply"):
+        Entry(kind="a", value=nested(200_000))
+
+
+async def test_a_list_nested_too_deeply_for_a_key_is_refused_where_separators_are_allowed() -> None:
+    class Entry(Model, table="hostile-allowed"):
+        pk: Attr[str] = partition_key(template=dynamoxy.KeyTemplate("ENTRY#{value}", allow_separators=["value"]))
+        value: Attr[Any]
+
+    entries = testing.memory_client(tables=[Entry]).model(Entry)
+    with pytest.raises(dynamoxy.ValidationError, match="nested too deeply"):
+        await entries.put(Entry(value=nested(200_000)))
 
 
 class Changing(Mapping[str, Any]):
