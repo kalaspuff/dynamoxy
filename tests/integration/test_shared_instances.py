@@ -1178,21 +1178,28 @@ async def test_a_save_after_a_cut_upsert_that_created_the_item_is_made(client: d
 
 
 @pytest.mark.usefixtures("tables")
-@pytest.mark.parametrize("earlier", ["update", "save", "put", "patch", "batch_put", "batch_writer", "transaction"])
+@pytest.mark.parametrize(
+    ("model", "earlier"),
+    [
+        *((Tally, how) for how in ("update", "save", "put", "patch", "batch_put", "batch_writer", "transaction")),
+        (RuledTally, "patch"),
+        (RuledTally, "patch whose hook raises"),
+    ],
+)
 async def test_an_instance_behind_stays_so_when_an_earlier_write_is_answered(
-    client: dynamoxy.Client, earlier: str
+    client: dynamoxy.Client, model: Any, earlier: str
 ) -> None:
     """The answer holds nothing of the write whose item was not read back: a save() of it undid that write."""
-    tallies = client.model(Tally)
-    tally = await tallies.create(Tally(tally_id="t1"))
+    tallies = client.model(model)
+    tally = await tallies.create(model(tally_id="t1"))
     applied, answer = asyncio.Event(), asyncio.Event()
 
     async def write() -> None:
         match earlier:
             case "update":
-                await tallies.update(tally, Tally.clicks.add(1))
-            case "patch":
-                await tallies.patch(tally, {"clicks": 1}, fields=[Tally.clicks])
+                await tallies.update(tally, model.clicks.add(1))
+            case "patch" | "patch whose hook raises":
+                await tallies.patch(tally, {"clicks": 1}, fields=[model.clicks])
             case "batch_put":
                 await tallies.batch_put([tally])
             case "batch_writer":
@@ -1213,17 +1220,24 @@ async def test_an_instance_behind_stays_so_when_an_earlier_write_is_answered(
             await answer.wait()
         return response
 
+    async def saved(_instance: Any, _context: Any) -> None:
+        raise RuntimeError("the hook's own")
+
     remove = client.use(middleware)
-    if earlier not in {"update", "patch"}:
+    if "raises" in earlier:
+        client.hook("after_save", model)(saved)
+    if earlier != "update" and "patch" not in earlier:
         tally.clicks = 1
     writing = asyncio.ensure_future(write())
     await asyncio.wait_for(applied.wait(), 10)
     await by_transaction(client, tallies, tally)
     answer.set()
-    await writing
+    with pytest.raises(RuntimeError) if "raises" in earlier else contextlib.nullcontext():
+        await writing
     remove()
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await tallies.save(tally)
-    await tallies.update(tally, Tally.clicks.add(1))
-    await tallies.save(tally)
+    await tallies.update(tally, model.clicks.add(1))
+    if "raises" not in earlier:
+        await tallies.save(tally)
     assert (tally.views, tally.clicks) == (1, 2)

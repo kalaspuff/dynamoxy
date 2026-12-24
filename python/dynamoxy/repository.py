@@ -3712,7 +3712,7 @@ class Repository[M]:
                 raise failure  # noqa: TRY301 - handled as what it raises itself
         except BaseException:
             if own is not None and state is not None:
-                self._keep_cut_patch(own, state, pending, edit, called, held, call, held_reads, puts)
+                self._keep_cut_patch(own, state, pending, edit, called, held, call, held_reads, puts, fell)
             raise
         if edit.gone:
             raise self._not_found(key, None, "does not exist")
@@ -3756,6 +3756,7 @@ class Repository[M]:
         call: tuple[dict[str, Any], Condition | None],
         held_reads: object,
         puts: int,
+        fell: object,
     ) -> None:
         """What a :meth:`patch` that raised leaves of its write on the instance ``own``.
 
@@ -3763,12 +3764,15 @@ class Repository[M]:
         stays pending, as an update does: the same patch again finds it (ADR 0046).
         """
         if edit.written:
+            late = state.fell is not fell
             _drop_pending(state, pending)
             state.note_write(edit.item, puts)
             self._fall_behind(own)
             if edit.left is not None:
                 with contextlib.suppress(Exception):  # the patch's own error is raised
                     self._assign_written(own, edit.left, "patch")
+                if late:  # another task's write was applied meanwhile, as in _patch_whole()
+                    self._fall_behind(own)
         cut = (edit.state.pending if edit.state is not None else None) or ()
         write = next((one for one in reversed(cut) if self.shares_table(one.repository)), None)
         if write is None:
