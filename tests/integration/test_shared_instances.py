@@ -1495,29 +1495,36 @@ async def test_a_field_assigned_while_a_put_is_planned_again_is_stored_by_the_ne
     assert (stored.views, stored.clicks, stored.name) == (1, 2, "first")
 
 
-@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("between", ["nothing", "update", "save"])
 async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_the_next_save(
-    client: dynamoxy.Client, answered: bool
+    client: dynamoxy.Client, between: str
 ) -> None:
-    """The update sets that field too; ``answered``: another update of the instance is answered in between."""
+    """The update sets that field too; ``between``: the other task's write of the instance that is answered meanwhile.
+
+    One that it saved itself in between is no such change: the update landed after it.
+    """
     await client.create_tables(NamedTally)
     tallies = client.model(NamedTally)
     held = await tallies.create(NamedTally(tally_id="t1", name="first"))
     await tallies.update(NamedTally.tally_id.eq("t1"), NamedTally.name.set("second"))  # another application
-    attempts = 0
+    attempts, nested = 0, False
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        nonlocal attempts
-        if request.operation != "TransactWriteItems":
+        nonlocal attempts, nested
+        if nested or request.operation != "TransactWriteItems":
             return await call_next(request)
         attempts += 1
         if attempts == 1:
             try:
                 return await call_next(request)  # refused: the unique value is another one, so it is planned again
             finally:
-                if answered:
+                nested = True
+                if between == "update":
                     await tallies.update(held, NamedTally.views.set(7))
                 held.clicks = 9  # another task's
+                if between == "save":
+                    await tallies.save(held)
+                nested = False
         await call_next(request)
         raise asyncio.CancelledError  # applied, and cut
 
@@ -1528,4 +1535,8 @@ async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_th
     assert attempts == 2
     await tallies.save(held)
     stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
-    assert (stored.name, stored.clicks, stored.views) == ("third", 9, 7 if answered else 0)
+    assert (stored.name, stored.clicks, stored.views) == (
+        "third",
+        5 if between == "save" else 9,
+        7 if between == "update" else 0,
+    )

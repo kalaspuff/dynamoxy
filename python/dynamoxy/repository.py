@@ -2412,11 +2412,11 @@ class Repository[M]:
         """Gives the update planned ``again`` the values that its call's ``first`` plan was made with.
 
         What another task assigned to the instance between the two is a change since the call; what its
-        answer or read gave the instance is not, and stays the value of the later plan.
+        answer or read gave the instance, or its save() stored, is not: that stays the value of the later plan.
         """
         if first.called is None or again.called is None:
             return
-        if again.planned_on is first.planned_on:
+        if again.planned_on is first.planned_on and again.base is first.base:
             again.called = first.called
             return
         for name in self._unsaved(self._copied_values(again.owner)):
