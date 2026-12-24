@@ -29,6 +29,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView, PySet, PyString, PyTuple,
     PyType,
@@ -249,7 +250,8 @@ fn decimal(value: &Bound<'_, PyAny>, path: &ValuePath<'_>) -> PyResult<Attribute
 }
 
 fn set_to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResult<AttributeValue> {
-    let elements: Vec<Bound<'_, PyAny>> = value.try_iter()?.collect::<PyResult<_>>()?;
+    // All at once, as the members of a dict (see [`members`]).
+    let elements: Vec<Bound<'_, PyAny>> = with_critical_section(value, || value.try_iter()?.collect::<PyResult<_>>())?;
     if elements.is_empty() {
         return Err(ValidationError::new_err(format!(
             "{path}: DynamoDB does not store empty sets; leave the attribute out (or use None or an empty list)"
@@ -314,9 +316,9 @@ fn mixed_set(path: &ValuePath<'_>, value: &AttributeValue) -> PyErr {
 
 /// The members of `dict` as they are now, taken before any of them is converted: that may run Python code,
 /// and with it another thread that changes the dict, which [`PyDict::iter`] panics on or leaves members
-/// out for.
+/// out for. The critical section keeps other threads from changing it meanwhile where there is no GIL to.
 pub fn members<'py>(dict: &Bound<'py, PyDict>) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    dict.iter().collect()
+    with_critical_section(dict, || dict.iter().collect())
 }
 
 /// Converts the members of a map whose values are `depth` levels deep.

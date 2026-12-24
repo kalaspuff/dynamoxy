@@ -174,3 +174,40 @@ def test_threads_that_use_a_new_model_at_once_share_one_schema(eager_threads: No
         for thread in threads:
             thread.join()
         assert found == [schema_of(model)] * 6
+
+
+async def test_values_that_another_thread_changes_while_they_are_written_are_stored_whole() -> None:
+    # Without a GIL (PYTHON_GIL=0 on a free-threaded build) this raised a PanicException.
+    client = testing.memory_client()
+    table = client.table("thread-safety-values")
+    await table.create(partition_key=("pk", "S"))
+    members: dict[str, Any] = {"a": 1}
+    elements: list[int] = [1]
+    names: set[str] = {"x"}
+    done = threading.Event()
+
+    def change() -> None:
+        number = 0
+        while not done.is_set():
+            number += 1
+            members[f"k{number % 50}"] = number
+            members.pop(f"k{number * 7 % 50}", None)
+            elements.append(number)
+            del elements[:-30]
+            names.add(str(number % 40))
+            names.discard(str(number % 39))
+
+    changing = threading.Thread(target=change)
+    changing.start()
+    try:
+        for _ in range(300):
+            await table.put({"pk": "p", "members": members, "elements": elements, "names": names})
+    finally:
+        done.set()
+        changing.join()
+    stored = await table.get({"pk": "p"})
+    assert stored is not None
+    assert stored["members"]["a"] == 1
+    assert "x" in stored["names"]
+    assert len(stored["elements"]) in (0, 30, 31)
+    await client.close()
