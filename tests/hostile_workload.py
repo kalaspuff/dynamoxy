@@ -1753,6 +1753,12 @@ class SharedRound:
                 self.problem(f"{write} changed item {number}")
             if now is not None and before is None and write.kind not in ("create()", *self.WHOLE):
                 self.problem(f"{write} created item {number}")
+            if now is None:  # what its instances were told was of this item, and not of the next one with its key
+                for holder in self.holders:
+                    if holder.number == number:
+                        holder.entries, holder.marks = set(), {}
+                        for one in holder.calls:
+                            one.entries[number], one.marks[number] = set(), {}
             if now is None or before is None:
                 if now is None and "delete" not in write.kind:
                     self.problem(f"{write} deleted item {number}")

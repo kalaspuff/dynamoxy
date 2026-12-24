@@ -1071,6 +1071,58 @@ async def test_an_update_cut_after_settling_does_not_take_back_what_was_read_mea
     assert (stored.clicks, stored.views) == (1, 1)
 
 
+@pytest.mark.usefixtures("tables")
+async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_applications(
+    client: dynamoxy.Client,
+) -> None:
+    """A call that settles an earlier write gives the instance its item, and takes it back when it is refused itself.
+
+    A write of another task planned in between took those values for the instance's own.
+    """
+    tallies = client.model(Tally)
+    await tallies.create(Tally(tally_id="t1", clicks=5))
+    tally = Tally(tally_id="t1")  # never loaded: its clicks are the default
+    cut, settled, planned, go = True, asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "UpdateItem" and asyncio.current_task() is refused and tally.clicks == 5:
+            settled.set()
+            await go.wait()
+            raise dynamoxy.ThrottlingError("slow down")
+        if request.operation == "TransactWriteItems":
+            planned.set()
+            await asyncio.wait([refused])
+        response = await call_next(request)
+        if cut and request.operation in {"UpdateItem", "TransactWriteItems"}:
+            raise asyncio.CancelledError
+        return response
+
+    async def write() -> None:
+        async with client.transaction() as tx:
+            tx.update(tally, Tally.views.add(4))
+
+    refused: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.views.add(1))
+    refused = asyncio.ensure_future(tallies.update(tally, Tally.views.add(2)))
+    await asyncio.wait_for(settled.wait(), 10)
+    cut = False
+    await tallies.update(Tally.key(Tally.tally_id.eq("t1")), Tally.clicks.add(1))
+    cut = True
+    writing = asyncio.ensure_future(write())
+    await asyncio.wait_for(planned.wait(), 10)
+    go.set()
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await refused
+    with pytest.raises(asyncio.CancelledError):
+        await writing
+    remove()
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (5, 6)
+
+
 async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_saw_the_item(
     client: dynamoxy.Client,
 ) -> None:

@@ -2252,7 +2252,7 @@ class Repository[M]:
         now = self._copied_values(instance)
         if earlier.planned_on not in (MISSING, state.reads):
             base = state.last
-            if base is not None:
+            if base is not None or state.forgotten is None:  # never loaded: what it was made with is its own
                 return self._unsaved(_Snapshot(now, base, state.made))
         snapshot = earlier.snapshot
         if snapshot is None:
