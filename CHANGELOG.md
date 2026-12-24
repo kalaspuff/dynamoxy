@@ -171,7 +171,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   (`users.get("u1")`, `orders.query(customer_id="c1")`), deprecated in 0.9, raise a `TypeError` that names the key's fields
   ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 - **Breaking:** a batch writer writes the item as it was at `put()`, which runs the `before_save` hooks and encodes the item once. That takes
-  a third less CPU per item, and one instance can be put for several items. A queued put is left out when the
+  a fifth less CPU per item, and one instance can be put for several items. A queued put is left out when the
   same instance was saved, updated or deleted since ([guide](docs/guides/writing-data.md#batches),
   [ADR 0064](docs/adr/0064-a-batch-writer-writes-what-was-put.md), #485).
 - **Breaking:** a list, map or set in a field that a key template reads must not hold the template's separators in its
@@ -191,7 +191,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   used, since one member read back as the other. A field `Kind | None` refuses a member whose value is `None`, which read back as no member.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
-- `update()` of an instance takes about 6% less CPU.
+- `create()` and `save()` take about 2 µs more CPU per call than in 0.9.1, for the checks of tasks that share an instance.
 
 ### Fixed
 
