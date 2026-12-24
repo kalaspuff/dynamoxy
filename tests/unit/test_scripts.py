@@ -327,6 +327,7 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
     )
 
 
+@pytest.mark.skipif(not hasattr(os, "getpgid"), reason="the script marks its calls with getpgid(): not on Windows")
 def test_every_call_whose_instructions_are_counted_can_be_made(tmp_path: Path) -> None:
     # Without Valgrind, which only counts what the same process does.
     script, output = SCRIPTS / "count_instructions.py", tmp_path / "calls.json"
