@@ -294,6 +294,8 @@ class Sequence:
             if step == "in transaction~":  # it ends those that were cut before it: only the puts still count
                 since = self.since.items()
                 self.since = {name: value for name, value in since if any(put[name] != value for put in self.at_puts)}
+                if self.model is VersionedSheet:  # without a version they may still arrive
+                    self.doubted = set(FIELDS) if self.put else {"views"}
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
         self.note_call(self.shown(), *FIELDS)
