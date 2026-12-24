@@ -1,20 +1,21 @@
 """Counts the instructions of common calls, and compares two versions of dynamoxy (#188).
 
-    uv run python scripts/count_instructions.py measure here.json            # needs valgrind, about 30 s
-    uv run python scripts/count_instructions.py compare main.json here.json  # what costs more, and by how much
+    uv run python scripts/count_instructions.py measure                      # each call's cost; needs valgrind
+    git worktree add ../main origin/main                                     # and a native module in it
+    uv run python scripts/count_instructions.py check ../main/python         # what costs more than there
 
 Time per call drifts by up to 40% within minutes on a shared machine. The number of instructions does not depend on
-what else the machine does. The calls run on the in-memory backend, one at a time: what dynamoxy itself costs, in
-Python and in the core. ``cargo bench -p dynamoxy-core --bench aws_adapter -- instructions`` counts the way through
-the AWS SDK.
+what else the machine does: the same code measured 10 times differed by 0.1 to 0.5%, once by 1.1%. The calls run on
+the in-memory backend, one at a time: what dynamoxy itself costs, in Python and in the core.
+``cargo bench -p dynamoxy-core --bench aws_adapter -- instructions`` counts the way through the AWS SDK.
 
-``measure`` measures the dynamoxy that Python imports, so ``PYTHONPATH`` picks the version. It also counts what each
-call leaves to the garbage collector: a cycle in what a call makes costs microseconds that the instructions of the
-call do not show (#496).
+What each call leaves to the garbage collector is counted too: a cycle in what a call makes costs microseconds that
+the instructions of the call do not show (#496).
 
-CI (.github/workflows/cost.yml) measures a pull request and what it is merged into, on one machine, and fails when a
-call costs more than ``THRESHOLD`` more, or leaves more to the collector. To accept that on purpose, say so in the
-message of a commit of the pull request (an empty one will do), with the most that the call may cost::
+CI (.github/workflows/cost.yml) checks a pull request against what it is merged into, on one machine. The check
+fails when a call costs over 2% more (``THRESHOLD``), or leaves more to the collector, in each of three
+measurements. To accept that on purpose, say so in the message of a commit of the pull request (an empty one will
+do), with the most that the call may cost::
 
     Costs-more: get() +5% (each item is checked against its type)
     Costs-more: get() leaves 3 objects (the application holds the plan)
@@ -46,8 +47,11 @@ from dynamoxy import Attr, field, partition_key, sort_key, testing
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-#: How much more a call may cost: well above what the same code differs between two measurements (docs/adr/0066).
+#: How much more a call may cost.
 THRESHOLD = 0.02
+
+#: How often a call that seems to cost more is measured before the check fails.
+ATTEMPTS = 3
 
 #: Each call is measured this often, and the lowest count is taken.
 ROUNDS = 5
@@ -283,17 +287,54 @@ def compare(before: Mapping[str, Mapping[str, float]], after: Costs, messages: s
     return "\n".join(rows), problems
 
 
+def measured_in(path: Path, names: Sequence[str]) -> Costs | None:
+    """The costs of the dynamoxy in the directory ``path``, or ``None`` when it cannot make the calls."""
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory, "costs.json")
+        command = [sys.executable, __file__, "measure", "--output", str(output), *names]
+        environment = {**os.environ, "PYTHONPATH": str(path.resolve())}
+        if subprocess.run(command, env=environment, check=False).returncode != 0:
+            return None
+        costs: Costs = json.loads(output.read_text())
+        return costs
+
+
+def lowest(costs: Costs, again: Costs) -> Costs:
+    """Both measurements in one: the lowest costs of each call."""
+    merged = dict(costs)
+    for name, cost in again.items():
+        merged[name] = {kind: min(value, costs[name][kind]) for kind, value in cost.items()}
+    return merged
+
+
+def check(base: Path, messages: str, measuring: Callable[[Path, Sequence[str]], Costs | None]) -> tuple[str, list[str]]:
+    """What :func:`compare` says of this version and the one in ``base``, once the calls it names are sure."""
+    here = Path(dynamoxy.__file__).parent.parent
+    after = measuring(here, ())
+    if after is None:
+        raise SystemExit("the calls could not be measured")
+    before = measuring(base, ())
+    if before is None:
+        return "The base cannot make these calls, so nothing was compared.", []
+    for _ in range(ATTEMPTS - 1):
+        names = [name for name in after if compare(before, {name: after[name]}, messages)[1]]
+        if not names:
+            break
+        before = lowest(before, measuring(base, names) or {})
+        after = lowest(after, measuring(here, names) or {})
+    return compare(before, after, messages)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Counts the instructions of common calls.")
     commands = parser.add_subparsers(dest="command", required=True)
     measuring = commands.add_parser("measure", help="count the instructions of each call")
-    measuring.add_argument("output", type=Path, help="the JSON file to write")
     measuring.add_argument("names", nargs="*", metavar="call", help="only these calls")
-    comparing = commands.add_parser("compare", help="compare two measurements, and fail when a call costs more")
-    comparing.add_argument("before", type=Path)
-    comparing.add_argument("after", type=Path)
-    comparing.add_argument("--messages", type=Path, help="commit messages, whose Costs-more lines accept a cost")
-    comparing.add_argument("--summary", type=Path, help="a file to append the result to, as Markdown")
+    measuring.add_argument("--output", type=Path, help="a JSON file to write")
+    checking = commands.add_parser("check", help="compare with another version, and fail when a call costs more")
+    checking.add_argument("base", type=Path, help="the directory that holds the other version's package")
+    checking.add_argument("--messages", type=Path, help="commit messages, whose Costs-more lines accept a cost")
+    checking.add_argument("--summary", type=Path, help="a file to append the result to, as Markdown")
     calling = commands.add_parser("calls")  # what runs in Valgrind
     calling.add_argument("output", type=Path)
     calling.add_argument("names", nargs="*")
@@ -301,25 +342,27 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "calls":
         arguments.output.write_text(json.dumps(asyncio.run(make_calls(arguments.names))))
         return 0
-    if arguments.command == "compare":
-        before, after = (json.loads(path.read_text()) for path in (arguments.before, arguments.after))
-        messages = arguments.messages.read_text() if arguments.messages is not None else ""
-        table, problems = compare(before, after, messages)
-        text = "\n".join([table, "", *(f"- {problem}" for problem in problems)])
-        print(text)
-        if arguments.summary is not None:
-            with arguments.summary.open("a") as summary:
-                summary.write(f"{text}\n")
-        if os.environ.get("GITHUB_ACTIONS"):
-            for problem in problems:
-                print(f"::error title=A call costs more::{problem.replace('%', '%25')}")
-        return 1 if problems else 0
-    print(f"dynamoxy {dynamoxy.__version__} in {Path(dynamoxy.__file__).parent}")
-    costs = measure(arguments.names)
-    arguments.output.write_text(json.dumps(costs, indent=2))
-    for name, cost in costs.items():
-        print(f"{name:<34}{cost['instructions']:>12,.0f}{cost['garbage']:>8.1f}")
-    return 0
+    if arguments.command == "measure":
+        print(f"dynamoxy {dynamoxy.__version__} in {Path(dynamoxy.__file__).parent}")
+        costs = measure(arguments.names)
+        for name, cost in costs.items():
+            print(f"{name:<34}{cost['instructions']:>12,.0f}{cost['garbage']:>8.1f}")
+        if arguments.output is not None:
+            arguments.output.write_text(json.dumps(costs, indent=2))
+        return 0
+    if not (arguments.base / "dynamoxy" / "__init__.py").exists():
+        parser.error(f"{arguments.base} holds no dynamoxy")
+    messages = arguments.messages.read_text() if arguments.messages is not None else ""
+    table, problems = check(arguments.base, messages, measured_in)
+    text = "\n".join([table, "", *(f"- {problem}" for problem in problems)])
+    print(text)
+    if arguments.summary is not None:
+        with arguments.summary.open("a") as summary:
+            summary.write(f"{text}\n")
+    if os.environ.get("GITHUB_ACTIONS"):
+        for problem in problems:
+            print(f"::error title=A call costs more::{problem.replace('%', '%25')}")
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

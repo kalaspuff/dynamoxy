@@ -383,3 +383,40 @@ def test_objects_that_a_call_left_before_are_no_problem() -> None:
     compare = load("count_instructions").compare
     assert compare({"tx": cost(100, 33)}, {"tx": cost(100, 33.2)})[1] == []
     assert len(compare({"tx": cost(100, 33)}, {"tx": cost(100, 34)})[1]) == 1
+
+
+def test_a_call_that_costs_more_by_chance_is_measured_again() -> None:
+    counting = load("count_instructions")
+    base = Path("base")
+
+    def check(after: list[float], *, garbage: float = 0.0) -> tuple[list[str], list[tuple[str, ...]]]:
+        """The problems, and the calls asked for of this version, whose costs of get() are ``after`` in turn."""
+        costs, asked = iter(after), []
+
+        def measuring(path: Path, names: tuple[str, ...]) -> dict[str, dict[str, float]]:
+            if path == base:
+                return {name: cost(100_000) for name in names or ("get()", "save()")}
+            asked.append(tuple(names))
+            found = {"get()": cost(next(costs), garbage), "save()": cost(100_000)}
+            return {name: found[name] for name in names or found}
+
+        return counting.check(base, "", measuring)[1], asked
+
+    assert check([101_000]) == ([], [()])
+    assert check([103_000, 100_500]) == ([], [(), ("get()",)])
+    problems, asked = check([103_000, 102_500, 102_800])
+    assert asked == [(), ("get()",), ("get()",)]
+    assert len(problems) == 1
+    assert problems[0].startswith("get() takes 2.5% more instructions")
+    problems, _ = check([100_000] * 3, garbage=3)
+    assert len(problems) == 1
+    assert problems[0].startswith("get() leaves 3 objects")
+
+
+def test_a_base_that_cannot_make_the_calls_is_not_compared() -> None:
+    def measuring(path: Path, _: object) -> dict[str, dict[str, float]] | None:
+        return None if path == Path("base") else {"get()": cost(1)}
+
+    table, problems = load("count_instructions").check(Path("base"), "", measuring)
+    assert problems == []
+    assert "nothing was compared" in table

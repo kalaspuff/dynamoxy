@@ -48,17 +48,8 @@ jobs:
             # Its own directory: Cargo takes two checkouts for one in a shared one.
             CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" uv sync
           fi
-      - name: Count
-        # The calls of the pull request's script, also for the base.
-        run: |
-          uv run --no-sync python scripts/count_instructions.py measure after.json
-          if ! PYTHONPATH="$RUNNER_TEMP/base/python" \
-              uv run --no-sync python scripts/count_instructions.py measure before.json; then
-            echo "::warning::the base cannot make these calls, so nothing is compared"
-            echo '{}' > before.json
-          fi
       - name: Compare
         run: |
-          git log --format=%B HEAD^1..HEAD^2 > messages.txt
-          uv run --no-sync python scripts/count_instructions.py compare before.json after.json \
-            --messages messages.txt --summary "$GITHUB_STEP_SUMMARY"
+          git log --format=%B HEAD^1..HEAD^2 > "$RUNNER_TEMP/messages.txt"
+          uv run --no-sync python scripts/count_instructions.py check "$RUNNER_TEMP/base/python" \
+            --messages "$RUNNER_TEMP/messages.txt" --summary "$GITHUB_STEP_SUMMARY"
