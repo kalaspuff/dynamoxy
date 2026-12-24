@@ -118,7 +118,7 @@ class Cases:
                 await client.table("t").get({"pk": "a"})
                 self.said[name] = ("", "")
             except dynamoxy.DynamoxyError as error:
-                self.said[name] = (type(error).__name__, error.message)
+                self.said[name] = (type(error).__name__, str(error.message))
 
     async def without_certificate(self) -> None:
         for name, handler in {
