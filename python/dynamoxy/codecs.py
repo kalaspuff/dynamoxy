@@ -1261,7 +1261,7 @@ class DictCodec[T](Codec[dict[str, T]]):
     def encode(self, value: dict[str, T]) -> dict[str, Any]:
         inner = self.inner
         if _encodes_unchanged(inner):
-            return dict(value.items())
+            return dict(_members_of(value))
         return {key: inner.encode(element) for key, element in _members_of(value)}
 
     @override

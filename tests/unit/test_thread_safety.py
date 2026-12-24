@@ -255,6 +255,9 @@ async def test_fields_that_another_thread_changes_while_they_are_written_are_sto
         days: Attr[list[date]]
         moments: Attr[set[date]]
         by_name: Attr[dict[str, date]]
+        labels: Attr[dict[str, str]]  # these are stored as they are
+        tags: Attr[set[str]]
+        ring: Attr[list[int]]
         document: Attr[dynamoxy.JsonValue]
 
     client = testing.memory_client(tables=(Shared,))
@@ -264,9 +267,13 @@ async def test_fields_that_another_thread_changes_while_they_are_written_are_sto
         days=[first_day + timedelta(days=index) for index in range(40)],
         moments={first_day},
         by_name={"a": first_day},
+        labels={"a": "x"},
+        tags={"a"},
+        ring=list(range(40)),
         document={"ring": list(range(40))},
     )
     days, moments, by_name = shared.days, shared.moments, shared.by_name  # its own, which it writes
+    labels, tags, numbered = shared.labels, shared.tags, shared.ring
     document: Any = shared.document
     done = threading.Event()
 
@@ -281,6 +288,11 @@ async def test_fields_that_another_thread_changes_while_they_are_written_are_sto
             moments.discard(first_day + timedelta(days=number * 7 % 49 + 1))
             by_name[f"k{number % 50}"] = first_day
             by_name.pop(f"k{number * 7 % 50}", None)
+            labels[f"k{number % 50}"] = "y"
+            labels.pop(f"k{number * 7 % 50}", None)
+            tags.add(f"k{number % 50}")
+            tags.discard(f"k{number * 7 % 50}")
+            numbered.append(numbered.pop(0))
             document[f"k{number % 50}"] = number
             document.pop(f"k{number * 7 % 50}", None)
 
@@ -296,6 +308,9 @@ async def test_fields_that_another_thread_changes_while_they_are_written_are_sto
             assert len(numbers) in (39, 40)  # 39 between the pop and the append
             assert first_day in stored.moments
             assert stored.by_name["a"] == first_day
+            assert stored.labels["a"] == "x"
+            assert "a" in stored.tags
+            assert stored.ring == [(stored.ring[0] + index) % 40 for index in range(len(stored.ring))]
             stored_document: Any = stored.document
             ring = stored_document["ring"]
             assert ring == [(ring[0] + index) % 40 for index in range(len(ring))]
