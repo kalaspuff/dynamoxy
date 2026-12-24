@@ -142,6 +142,7 @@ class Sequence:
         self.since: Item = {}
         self.doubted: set[str] = set()  # those fields
         self.put = False
+        self.at_put: Item = {}  # what it held as the last put was called
         self.seen = True  # the instance was made from the item, or a write of it told it about the item
         self.told = True  # whether the instance knows every update that was applied
         self.unknown = False  # whether the last write that was applied was cut
@@ -285,10 +286,12 @@ class Sequence:
             self.note_call(held, UPDATES[kind][0])
         elif kind != "refresh":
             self.note_call(held, *FIELDS)
-            self.put = True
+            self.put, self.at_put = True, held
         if kind != "refresh":
             self.doubted |= {UPDATES[kind][0]} if kind in UPDATES else set(FIELDS)
         if not answered:
+            if end == "~":  # the update ends those that were cut before it: only the put may still count
+                self.since = {name: value for name, value in self.since.items() if value != self.at_put.get(name)}
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
         self.note_call(self.shown(), *FIELDS)
