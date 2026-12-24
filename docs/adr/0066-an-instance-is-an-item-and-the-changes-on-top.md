@@ -49,6 +49,7 @@ What tells that values belong together, when tasks share an instance:
 
 * With a `version()`, changes go on top of an item only if it follows, by the instance's own writes, from the item that they were made
   on. Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
+  An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
 * Without one, they go on top of any item. The answers of two updates come in any order: the one that holds what the other set is the newer item. If neither
   does, the instance takes over what this update set. If both set one attribute to different values, nothing tells their order, and the instance is behind its item.
 * An answer ends the cut writes that its write knew of when it was planned, attempt by attempt: another attempt with the same token that was cut

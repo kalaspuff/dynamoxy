@@ -117,6 +117,9 @@ MIXED = Fails(
     "an update of a part of a value that was changed in the instance and not saved",
 )
 PARTIAL = Fails((ValueError,), "a partial instance cannot write the whole item")
+BEHIND = Fails(
+    (dynamoxy.VersionConflictError,), "a field was changed in the instance, and by another writer since it was read"
+)
 
 
 def with_value(reference: Reference, key: Hashable, value: Any) -> dict[Any, Any]:
@@ -138,6 +141,12 @@ def is_partial(instance: Any) -> bool:
     return state is not None and state.partial is not None
 
 
+def is_behind(instance: Any) -> bool:
+    """Whether ``instance`` refuses to be saved until it is read again (see :meth:`InvariantMachine.falls_behind`)."""
+    state = dynamoxy.schema_of(type(instance)).state(instance) if instance is not None else None
+    return state is not None and state.behind
+
+
 def loaded_item(instance: Any) -> dict[str, Any] | None:
     """The item ``instance`` was loaded with (as last read or written)."""
     state = dynamoxy.schema_of(type(instance)).state(instance)
@@ -151,6 +160,7 @@ class Holding:
     now: Mapping[str, Any]  # its values, by field
     was: Mapping[str, Any]  # those of the item that it was given last (of none: what an item without them reads)
     base: dict[str, Any] | None  # that item, the object itself: another one with the same values was given since
+    read: frozenset[str] | None = None  # the attributes that a projection read, for a partial instance
 
     @property
     def unsaved(self) -> set[str]:
@@ -443,6 +453,10 @@ class InvariantMachine(RuleBasedStateMachine):
         self, operation: Operation, reference: Reference, versions: Versions, *, settling: str | None = None
     ) -> Outcome:
         """The expected outcome; ``settling`` (see :meth:`settling`) when it settles an earlier write."""
+        if any(step.kind in ("put", "save") and is_behind(step.instance) for step in operation.steps):
+            predicted = operation.predict(reference, versions, self.valid)
+            errors = predicted.errors if isinstance(predicted, Fails) else ()
+            return Fails((*BEHIND.errors, *errors), BEHIND.why)
         if settling == "nothing":
             return Ok(dict(reference))
         if settling == "canceled":
@@ -516,7 +530,8 @@ class InvariantMachine(RuleBasedStateMachine):
             held = step.instance.__dict__  # without the fields that a projection left out
             now = {name: held[name] for name in was if name in held}
             now = {name: frozenset(value) if isinstance(value, set) else value for name, value in now.items()}
-            self.holdings[id(step)] = Holding(now, was, base)
+            read = state.read if state is not None and state.partial is not None else None
+            self.holdings[id(step)] = Holding(now, was, base, read)
 
     def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
         """The values, by field, that the ``item`` of a step reads as, also when it lacks some."""
@@ -1156,6 +1171,24 @@ class InvariantMachine(RuleBasedStateMachine):
             return self.kept(step, (entry, found, *found.made_on))
         return self.kept(step, (entry,))
 
+    def falls_behind(self, operation: Operation, step: Any, item: Mapping[str, Any]) -> bool:
+        """Whether a change stays in the instance of a step on top of an ``item`` that it was not made on (ADR 0066).
+
+        The update of an instance that holds no version checks none: another writer may have changed the field since.
+        """
+        holding = self.holdings[id(step)]
+        schema = schema_of(type(step.instance))
+        if step.kind != "update" or schema.version_field is None:
+            return False
+        if holding.base is None or self.entry_of(step).checked:
+            return False
+        was, now = self.read_as(step, holding.base), self.read_as(step, item)
+        return any(
+            was[name] != now[name]
+            for name in self.changes(operation, step, None)
+            if holding.read is None or schema.fields[name].attribute in holding.read
+        )
+
     async def check_cancelled(
         self, operation: Operation, snapshots: list[Any] | None, settled: str | None = None
     ) -> None:
@@ -1232,6 +1265,8 @@ class InvariantMachine(RuleBasedStateMachine):
             mine, theirs = as_dict(instance), as_dict(stored) | self.changes(operation, step, settled)
             assert mine == theirs, f"{step!r}: the instance {mine} differs from its item and its changes {theirs}"
             assert instance.is_loaded
+            behind = settled is None and after is not None and self.falls_behind(operation, step, after)
+            assert is_behind(instance) == behind, f"{step!r}: whether the instance may be saved"
             if self.versioned and snapshot["created_at"] is not None and step.kind != "create":
                 assert instance.created_at == snapshot["created_at"], f"{step!r} changed created_at"
 

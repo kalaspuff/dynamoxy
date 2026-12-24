@@ -832,6 +832,7 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
+        read: The attributes that this projection asked for, as nothing is known of the others (``None``: all).
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
@@ -859,6 +860,7 @@ class ModelState:
     flushed: Any = None
     forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
     fell: object = None  # as reads
+    read: frozenset[str] | None = None  # pickles leave it out
 
     @property
     def loaded(self) -> bool:
@@ -890,7 +892,7 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, given=self.given, behind=self.behind)
-        copied.forgotten = self._left_out()
+        copied.forgotten, copied.read = self._left_out(), self.read
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any]] | None:
@@ -905,6 +907,7 @@ class ModelState:
             given=copy.deepcopy(self.given, memo),  # the memo keeps the stored item the same object
             behind=self.behind,
             forgotten=copy.deepcopy(self._left_out(), memo),
+            read=self.read,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
@@ -2197,7 +2200,7 @@ class ModelSchema:
                     unset.append(spec.name)
             # What was read tells what changes; not a field that was not read, whose default says nothing.
             read_item = item if isinstance(item, dict) else dict(item)
-            state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item))
+            state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item), read=read)
             instance = load_partial(values, state, unset)
             if self._remade:
                 self.note_given(instance, self._remade)

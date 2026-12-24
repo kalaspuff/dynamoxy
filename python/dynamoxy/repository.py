@@ -1123,12 +1123,12 @@ class Repository[M]:
         kept = self._kept(instance, basis)
         behind = False
         if schema.version_field is not None:
-            behind = (
-                now is not None
-                and bool(kept)
-                and (state.reads is not basis.reads or (basis.stores is not None and not basis.checked))
-                and any(not _same_stored(now, item, schema.fields[name].attribute) for name in kept)
-            )
+            follows = state.reads is basis.reads and (basis.stores is None or basis.checked)
+            if now is not None and kept and not follows:
+                changed = {schema.fields[name].attribute for name in kept}
+                if state.partial and state.read is not None:
+                    changed &= state.read  # nothing is known of the others, which no answer can contradict
+                behind = any(not _same_stored(now, item, attribute) for attribute in changed)
         else:
             stores = [one.stores for one in (basis, *basis.settled)]
             mine = {name for stored in stores for name in stored or ()}
