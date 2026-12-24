@@ -133,8 +133,13 @@ A time given to `table.restore_to(at=...)` or `testing.purge_expired(at=...)` ne
 
 #### During the deploy of 0.10.0
 
-Processes of both versions may read and write the same items, and a rollback needs no steps. Only a field that you change to
-`from_key=True` is no longer stored, and 0.9.1 cannot read an item without it: make that change once no 0.9.1 process is left.
+Processes of both versions may read and write the same items, and a rollback needs no steps, with two exceptions:
+
+- A field that you change to `from_key=True` is no longer stored, and 0.9.1 cannot read an item without it: make that change once no
+  0.9.1 process is left.
+- Items under one of the two kinds of keys that are another now (`timedelta` under a lowered precision, some subclasses of `Decimal`; see above). Processes of one version do not find those of the other, so
+  that `create()` can make a second item beside the first. Stop the writes of such models from the start of the deploy until their items have
+  moved. To roll back after that, move them back under their old keys first.
 
 #### After the deploy of 0.10.0
 
@@ -221,7 +226,8 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 
   Some cases are left: an answered `update()` still replaces what was assigned to the instance and not saved (#505), `batch_put()` and a batch writer's `put()`
   do not look for replaced values, a `before_save` hook that waits before it reads a field may store the replaced one, and a cut call whose request arrives late can be undone, nearly always only in
-  a model without a `version()` (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
+  a model without a `version()`. Without one, a `patch()` that writes the whole item (as in a model with a validator) and is made a second time, or a transaction with
+  `tx.save()` or `tx.put()` repeated with its `token=` after DynamoDB forgot it, can also undo an update that another task made meanwhile (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
 - **An `update()` of a unique or derived value that is cancelled as it reads the item back no longer lets the instance undo what others wrote.** An instance of a model with a `version()`
   that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` raises `VersionConflictError` now until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
