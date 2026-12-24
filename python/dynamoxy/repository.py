@@ -741,6 +741,12 @@ class Repository[M]:
         # Items come straight from responses: the instance's stored copy is the item itself.
         return schema._decode(item, item, self)
 
+    def _load_own(self, item: dict[str, Any]) -> M:
+        """:meth:`_load` of an item that :meth:`_not_own` told to be this model's: it is not checked again."""
+        instance: M = self.schema._decode(item, item, self)
+        self._run_after_load(instance)
+        return instance
+
     def _run_after_load(self, instance: M, *, written: str | None = None) -> None:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
@@ -762,7 +768,7 @@ class Repository[M]:
 
     def _not_own(self, item: dict[str, Any]) -> bool:
         """Whether ``item`` is no item of this model: a guard item of a unique value, or another model's."""
-        return is_guard(self.schema, item) or self._other_entity(item) is not None
+        return is_guard(self.schema, item) or self.schema.other_entity(item) is not None
 
     def _found(self, item: dict[str, Any] | None) -> M | None:
         """An item read by key as an instance: ``None`` when there is none, or when it is not this model's.
@@ -774,7 +780,7 @@ class Repository[M]:
         """
         if item is None or self._not_own(item):
             return None
-        return self._load(item)
+        return self._load_own(item)
 
     def _not_found(self, key: dict[str, Any], item: dict[str, Any] | None, what: str) -> ItemNotFoundError:
         """The error of a read by ``key`` that found no item of this model (``item``: what it found instead).
@@ -873,6 +879,8 @@ class Repository[M]:
         return target
 
     def _target_key(self, target: Any) -> dict[str, Any]:
+        if type(target) is KeyValue:
+            return self.schema.key_from((target,), {})
         if self._own(target) is not None:
             state = self.schema.state(target)
             if state is not None and state.partial:
@@ -882,7 +890,7 @@ class Repository[M]:
             return self._check_key_unchanged(stored, key) if stored is not None else key
         if isinstance(target, tuple):
             return self.schema.key_from(target, {})
-        if type(target) is not KeyValue and isinstance(target, Mapping):
+        if isinstance(target, Mapping):
             target = dict(target)
             schema = self.schema
             if target.keys() == schema._key_attribute_set and all(
@@ -1016,7 +1024,7 @@ class Repository[M]:
         item = await self._get_raw(stored, consistent=consistent)
         if item is None or self._not_own(item):
             raise self._not_found(stored, item, "does not exist")
-        return self._load(item)
+        return self._load_own(item)
 
     @overload
     async def exists(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> bool: ...
@@ -1485,9 +1493,10 @@ class Repository[M]:
                 self.schema.refuse_untyped_key((first,), "batch_get")
         stored = [self._target_key(key) for key in keys]
         identity = self.schema._key_identity
+        identities = [identity(key) for key in stored]  # of each key given, in order
         unique: dict[Any, dict[str, Any]] = {}
-        for key in stored:
-            unique.setdefault(identity(key), key)
+        for known, key in zip(identities, stored, strict=True):
+            unique.setdefault(known, key)
         if not unique:
             return []
         output = await self.client.call(
@@ -1506,8 +1515,7 @@ class Repository[M]:
         result: list[M] = []
         # One instance for each key: a list of keys from a request may repeat one key of a large item many times.
         instances: dict[Any, M | None] = {}
-        for key in stored:
-            known = identity(key)
+        for known in identities:
             if known in instances:
                 instance = instances[known]
                 if instance is not None:
