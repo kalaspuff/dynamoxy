@@ -409,17 +409,14 @@
       }
     },
     "sizes": {
-      "batch_too_large_in_one_table_twice_in_another": {
-        "code": "ValidationException",
-        "error": "ValidationError",
-        "message": "Provided list of item keys contains duplicates"
-      },
+      "batch_too_large_and_twice_in_two_tables": [
+        {
+          "code": "ValidationException",
+          "error": "ValidationError",
+          "message": "Provided list of item keys contains duplicates"
+        }
+      ],
       "batch_too_large_then_twice": {
-        "code": "ValidationException",
-        "error": "ItemTooLargeError",
-        "message": "Item size has exceeded the maximum allowed size"
-      },
-      "batch_twice_in_one_table_too_large_in_another": {
         "code": "ValidationException",
         "error": "ItemTooLargeError",
         "message": "Item size has exceeded the maximum allowed size"
