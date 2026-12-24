@@ -367,7 +367,8 @@ cancelled call leaves depends on when it was cut:
   the same condition returns as saved, and the same `update()` (actions and
   condition) returns without applying its actions twice; any other write is made on that item:
   a `save()`/`put()` writes the item the earlier write left with the fields you changed since
-  you called it on top, on the version it stored, another update
+  you called it on top (after an `update()`, also those you had assigned before it and not saved; refused with `ConditionalCheckFailedError` until a `refresh()`
+  when the update changed a part of such a value: a member of the map, an element of the list, an `add()` to the number), on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
@@ -435,7 +436,8 @@ The next write of an instance with a `version()` is then refused with `VersionCo
 
 Without a version, updates of different attributes at once are safe: `asyncio.gather()` of two `update()` calls and then a `save()` undoes neither,
 in whatever order the answers come. When two updates change the same attribute at once, nothing tells which value is the later one,
-and the instance is [behind its item](#an-instance-behind-its-item): `save()` is refused until a `refresh()`. That is all it notices. A `save()` of one task
+and the instance is [behind its item](#an-instance-behind-its-item): `save()` is refused until a `refresh()`. So is a `save()` that finds a cut `update()`
+applied after another task's `refresh()` or update was answered. That is all it notices. A `save()` of one task
 that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can.
 
 A model whose items have several writers, or whose instances are written again after a timeout, should have a

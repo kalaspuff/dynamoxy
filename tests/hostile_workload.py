@@ -19,17 +19,19 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import random
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, sort_key, version
+from dynamoxy import Attr, Model, field, partition_key, sort_key, testing, version
 from dynamoxy.repository import _PENDING_WRITES
 from tests.hostile import HostileProxy, HostileTunnel
 
@@ -135,6 +137,61 @@ class HookedNamed(Sheet, table="hooked-named"):
         self.note = self.note.strip()
 
 
+class Board(Model, abstract=True):
+    """What several tasks write through the same instances (:class:`SharedRound`)."""
+
+    pk: Attr[str] = partition_key()
+    log: Attr[list[str]] = field(default_factory=list)  # what updates of every task appended
+    log0: Attr[list[str]] = field(default_factory=list)  # and those of one task each
+    log1: Attr[list[str]] = field(default_factory=list)
+    log2: Attr[list[str]] = field(default_factory=list)
+    mark0: Attr[int] = field(default=0)  # assigned by one task each, larger every time, and saved
+    mark1: Attr[int] = field(default=0)
+    mark2: Attr[int] = field(default=0)
+
+
+class LooseBoard(Board, table="loose-boards"):
+    """No version."""
+
+
+class LooseNamedBoard(Board, table="loose-named-boards"):
+    name: Attr[str] = field(unique=True)
+
+
+class LabelledBoard(Board, table="labelled-boards"):
+    """No version, and attributes that every update sets."""
+
+    label: Attr[str | None] = field(template="{mark0}/{mark1}/{mark2}")
+    updated_at: Attr[datetime | None] = dynamoxy.updated_at()
+
+
+class StrictBoard(Board, table="strict-boards"):
+    version: Attr[str] = version()
+
+
+class StrictNamedBoard(Board, table="strict-named-boards"):
+    name: Attr[str] = field(unique=True)
+    version: Attr[str] = version()
+
+
+class RuledBoard(Board, table="ruled-boards"):
+    """Its patches read the item, change it and save it (ADR 0057)."""
+
+    version: Attr[str] = version()
+
+    @dynamoxy.validator
+    def check(self) -> None:
+        assert self.mark0 >= 0
+
+
+BOARDS: tuple[type[Board], ...] = (
+    LooseBoard,
+    LooseNamedBoard,
+    LabelledBoard,
+    StrictBoard,
+    StrictNamedBoard,
+    RuledBoard,
+)
 SHEETS: tuple[type[Sheet], ...] = (Loose, LooseNamed, Unmarked, Strict, StrictNamed, Hooked, HookedNamed)
 VERSIONED = (Strict, StrictNamed, Hooked)
 NAMED = (LooseNamed, StrictNamed, HookedNamed)
@@ -1346,6 +1403,7 @@ class Cuts:
         rate: float,
         *,
         wrote: Callable[[Any], Awaitable[None]] | None = None,
+        models: Sequence[type[Model]] = SHEETS,
     ) -> None:
         self.random = random.Random(f"{seed}/cuts")
         self.rate = rate
@@ -1364,7 +1422,7 @@ class Cuts:
         self.unheard: set[str] = set()
         self.client = client
         client.use(self)
-        for model in SHEETS:
+        for model in models:
             for hook in ("after_update", "after_save"):
                 client.hook(hook, model)(self.hook)
 
@@ -1458,6 +1516,673 @@ async def run_journals(
     await actor.start()
     await actor.run(steps, None)
     return result
+
+
+# ---- tasks that share instances ------------------------------------------------------------
+
+
+@dataclasses.dataclass(eq=False)
+class Holder:
+    """An instance that tasks share, and what it must hold: what its answered writes and its reads told it."""
+
+    number: int  # of its item
+    instance: Any
+    name: str = ""
+    entries: set[str] = dataclasses.field(default_factory=set)
+    marks: dict[str, int] = dataclasses.field(default_factory=dict)
+    calls: list[Try] = dataclasses.field(default_factory=list)  # in flight
+    #: Without a version, a write of the whole item and another call at once are two writers, and an answer may
+    #: give the instance an older item (ADR 0046): what it was told counts again once it was read by itself.
+    mixed: bool = False
+    cut: set[str] = dataclasses.field(default_factory=set)  # updates of it whose outcome its task was not told
+    missed: set[str] = dataclasses.field(default_factory=set)  # in flight as it was read: they may arrive after it
+
+    def __str__(self) -> str:
+        return f"{self.number} ({self.name})"
+
+
+@dataclasses.dataclass(eq=False)
+class Write:
+    """What a task asks for, by one call or several (made again after a cut one)."""
+
+    name: str  # what it appends to the log
+    kind: str
+    task: int
+    holders: list[Holder]
+    items: list[int]
+    column: str = "log"
+    token: str | None = None
+    mark: int = 0  # what a save assigns to the task's own field
+    rename: bool = False
+    calls: int = 0
+    #: Another task's call read its instance again or settled what was cut: without a token, the next call is
+    #: another write, as nothing tells the task (ADR 0046).
+    excused: bool = False
+    applied: collections.Counter[int] = dataclasses.field(default_factory=collections.Counter)
+
+    def __str__(self) -> str:
+        on = ", ".join(map(str, self.holders or self.items))
+        return f"{self.kind} {self.name} of task {self.task} on {on}"
+
+
+@dataclasses.dataclass(eq=False)
+class Try:
+    """One call of a :class:`Write`: what its instances held as it was made, and whether it was applied."""
+
+    write: Write
+    entries: dict[int, set[str]]
+    marks: dict[int, dict[str, int]]
+    applied: bool = False
+    cut: dict[int, set[str]] = dataclasses.field(default_factory=dict)  # as it was made, by item
+    alone: bool = True  # with its instances: no other call of them overlapped
+
+
+#: The call that a request is made for: also in the tasks that dynamoxy starts for it.
+_TRY: contextvars.ContextVar[Try | None] = contextvars.ContextVar("try", default=None)
+
+
+class SharedCuts(Cuts):
+    """:class:`Cuts` for several tasks: requests wait before they are sent, and their answers after."""
+
+    WRITES = Cuts.WRITES | {"BatchWriteItem"}
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.lock = asyncio.Lock()  # one write at a time, each followed by a look at the table
+        self.arriving: set[asyncio.Future[Any]] = set()
+        self.canceled: dict[str, str] = {}  # by token, on the emulator
+
+    async def deliver(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        """Sends a write. DynamoDB keeps the token of a transaction that it canceled for that request; MiniStack not."""
+        token, items = request.params.get("client_request_token"), repr(request.params.get("transact_items"))
+        if self.client.backend == "memory" or token is None:
+            return await super().send(call, request, call_next)
+        if self.canceled.get(token, items) != items:
+            raise dynamoxy.IdempotentParameterMismatchError("the token of another request, which was canceled")
+        try:
+            return await super().send(call, request, call_next)
+        except dynamoxy.TransactionCanceledError:
+            self.canceled[token] = items
+            raise
+
+    async def pause(self) -> None:
+        for _ in range(self.random.choice([0, 0, 1, 2, 3, 5, 40])):
+            await asyncio.sleep(0)
+
+    async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation not in self.WRITES:
+            response = await call_next(request)
+            if self.client.backend != "memory":
+                async with self.lock:  # what it read may not have been looked at yet
+                    pass
+            return response
+
+        async def arrive() -> dynamoxy.Response:
+            async with self.lock:
+                return await self.deliver(call, request, call_next)
+
+        # A caller that is cancelled does not take its request back. Nor does one whose deadline passes, on the
+        # emulator, where nothing would tell whether the request arrives after the look at the table.
+        context = contextvars.copy_context() if self.client.backend == "memory" else contextvars.Context()
+        arriving = asyncio.create_task(arrive(), context=context)
+        self.arriving.add(arriving)
+        arriving.add_done_callback(self.arrived)
+        return await asyncio.shield(arriving)
+
+    def arrived(self, arriving: asyncio.Future[Any]) -> None:
+        self.arriving.discard(arriving)
+        if not arriving.cancelled():
+            arriving.exception()  # seen: its caller may be gone
+
+    async def land(self) -> None:
+        await super().land()
+        while self.arriving:
+            await asyncio.wait(self.arriving)
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        self.call = _TRY.get()
+        await self.pause()
+        self.call = _TRY.get()  # Cuts takes it before it awaits
+        response = await super().__call__(request, call_next)
+        await self.pause()
+        return response
+
+
+class SharedRound:
+    """Three tasks that write two items through instances they share, on calls that are cut (ADR 0046).
+
+    After every write that is applied, the table is compared with what it was before, and after every call the
+    instances with what they were told. What must hold, however the tasks take turns:
+
+    * a write that was answered was applied, and one that was refused was not; with a token once at most, without
+      one twice only when it was made again after another write of the item;
+    * no write of a versioned item takes anything back. Without a version (and for ``put()`` and batches, which
+      check none), a write of the whole item may replace what its instance was never told of, and nothing else;
+    * a versioned instance holds an item as it was stored, with the version it had;
+    * guard items match the unique values after every write;
+    * at the end every instance can be read again and saved.
+    """
+
+    TASKS = 3
+    UPDATES = (
+        "update()",
+        "update(token=)",
+        "update() by key",
+        "transaction of updates",
+        "transaction(token=)",
+        "rewrite()",
+    )
+    WHOLE = ("save()", "transaction().save()", "put()", "batch_put()", "batch_writer()")
+    UNCHECKED = ("put()", "batch_put()", "batch_writer()")  # they check no version
+    REFUSALS = (
+        dynamoxy.ConditionalCheckFailedError,
+        dynamoxy.ItemNotFoundError,
+        dynamoxy.TransactionCanceledError,
+        dynamoxy.ThrottlingError,
+        dynamoxy.IdempotentParameterMismatchError,
+        dynamoxy.TransportError,
+    )
+
+    def __init__(
+        self,
+        client: dynamoxy.Client,
+        look: Callable[[type[Any]], Awaitable[list[dict[str, Any]]]],
+        *,
+        seed: str,
+        rate: float,
+        model: type[Board] | None = None,
+    ) -> None:
+        self.random = random.Random(f"{seed}/shared")
+        self.client = client
+        self.look = look
+        self.model: Any = model or self.random.choice(BOARDS)
+        self.repository: Any = client.model(self.model)
+        self.versioned = self.repository.schema.version_field is not None
+        self.named = bool(self.repository.schema.unique_fields)
+        self.result = Round(Violations(), Tally())
+        self.cuts = SharedCuts(client, seed, rate, wrote=self.wrote, models=(self.model,))
+        self.rate = rate
+        self.serial = 0
+        self.prefix = uuid.uuid4().hex[:12]  # MiniStack keeps the items and tokens of an earlier run of the seed
+        self.trail: collections.deque[str] = collections.deque(maxlen=60)
+        self.stored: list[dict[str, Any] | None] = [None, None]
+        self.history: list[list[dict[str, Any] | None]] = [[None], [None]]
+        self.versions: dict[str, dict[str, Any]] = {}
+        self.last: list[Write | None] = [None, None]
+        self.holders: list[Holder] = []
+        self.repeated: set[str] = set()  # updates that nothing could tell were made before
+        self.working: set[Write] = set()  # what tasks are asking for, between its calls too
+        self.unsettled: list[Write] = []  # with a token, cut and given up
+
+    # ---- the table ----
+
+    def problem(self, text: str) -> None:
+        trail = "\n      ".join(self.trail)
+        self.result.violations.add(f"{self.model.__name__}: {text}\n      {trail}")
+
+    def key(self, number: int) -> str:
+        return f"{SECRET}-{self.prefix}-{number}"
+
+    @staticmethod
+    def entries(item: dict[str, Any] | None) -> list[str]:
+        return [entry for name in ("log", "log0", "log1", "log2") for entry in (item or {}).get(name, ())]
+
+    async def wrote(self, call: Try) -> None:
+        """A request of ``call`` was applied: what changed?"""
+        write, whole = call.write, call.write.kind in self.WHOLE
+        table = {item["pk"]: item for item in await self.look(self.model)}
+        for number in range(2):
+            before, now = self.stored[number], table.get(self.key(number))
+            if now == before:
+                continue
+            self.trail.append(f"  {write} (call {write.calls}) left item {number} as {self.shown(now)}")
+            call.applied = True
+            write.applied[number] += 1
+            self.stored[number] = now
+            self.history[number].append(now)
+            if now is not None and self.versioned:
+                self.versions[now["version"]] = now
+            if write.applied[number] > 1 and write.kind in self.UPDATES:
+                # Without a token, only the item tells an instance that its update was made before.
+                if write.token is None and (self.last[number] is not write or not write.holders or write.excused):
+                    self.repeated.add(write.name)
+                else:
+                    self.problem(f"{write} was applied {write.applied[number]} times")
+            last, self.last[number] = self.last[number], write
+            if number not in write.items:
+                self.problem(f"{write} changed item {number}")
+            if now is not None and before is None and write.kind not in ("create()", *self.WHOLE):
+                self.problem(f"{write} created item {number}")
+            if now is None:  # what its instances were told was of this item, and not of the next one with its key
+                for holder in self.holders:
+                    if holder.number == number:
+                        holder.entries, holder.marks = set(), {}
+                        for one in holder.calls:
+                            one.entries[number], one.marks[number] = set(), {}
+            if now is None or before is None:
+                if now is None and "delete" not in write.kind:
+                    self.problem(f"{write} deleted item {number}")
+            else:
+                self.compare(call, number, last, whole=whole)
+        if self.named:
+            guards = sorted(key for key in table if key.startswith("_unique#") and self.prefix in key)
+            wanted = sorted(
+                f"_unique#{self.model.__name__}#name#{one['name']}" for one in self.stored if one is not None
+            )
+            if guards != wanted:
+                self.problem(f"{write} left the guards {guards}, not {wanted}")
+
+    @staticmethod
+    def shown(item: dict[str, Any] | None) -> str:
+        if item is None:
+            return "none"
+        return " ".join(f"{name}={item[name]}" for name in sorted(item) if name not in ("pk", "label", "updated_at"))
+
+    def compare(self, call: Try, number: int, last: Write | None, *, whole: bool) -> None:
+        """Nothing that ``call`` may not take back is gone from the item that ``last`` left."""
+        before, now = self.history[number][-2:]
+        assert before is not None
+        assert now is not None
+        write, held = call.write, self.entries(now)
+        lost = set(self.entries(before)) - set(held)
+        back = {name for name in ("mark0", "mark1", "mark2") if now[name] < before[name]}
+        if whole and (not self.versioned or write.kind in self.UNCHECKED):
+            # An instance settles its own updates that were cut, rather than take back the last one.
+            own = (
+                {last.name} & call.cut.get(number, set())
+                if last is not None and call.alone and "batch" not in write.kind
+                else set()
+            )
+            lost &= call.entries.get(number, set()) | own & call.cut.get(number, set())
+            back = {name for name in back if now[name] < call.marks.get(number, {}).get(name, 0)}
+        if lost or back:
+            self.problem(f"{write} took back {sorted(lost)} {sorted(back)} of item {number}")
+        if len(set(held)) != len(held):
+            again = {entry for entry in held if held.count(entry) > 1} - self.repeated
+            if again:
+                self.problem(f"item {number} holds {again} twice after {write}")
+
+    # ---- the calls ----
+
+    def next(self, task: int, kind: str) -> Write:
+        self.serial += 1
+        holder = self.random.choice(self.holders)
+        holders = [holder]
+        if kind.startswith("transaction") or kind == "delete_many()":
+            other = [one for one in self.holders if one.number != holder.number]
+            if other and self.random.random() < 0.6:
+                holders.append(self.random.choice(other))
+        write = Write(f"e{self.serial}", kind, task, holders, [one.number for one in holders])
+        write.column = self.random.choice(["log", f"log{task}", f"log{task}"])
+        write.mark = self.serial
+        write.rename = self.named and self.random.random() < 0.3
+        if "token" in kind or (kind.startswith("update") and self.random.random() < 0.3):
+            write.token = uuid.uuid4().hex
+        if kind in ("rewrite()", "update() by key"):
+            write.holders = []
+        if kind == "rewrite()":
+            write.items = [0, 1]
+        return write
+
+    async def make(self, write: Write) -> Any:
+        model, repository, name = self.model, self.repository, write.name
+        items = [holder.instance for holder in write.holders]
+        actions = [getattr(model, write.column).append([name])]
+        if write.rename:
+            actions.append(model.name.set(f"{self.prefix} {name}"))
+        mark = f"mark{write.task}"
+        if write.kind in self.WHOLE:
+            for item in items:  # before anything is awaited: another task may read the instance again
+                setattr(item, mark, write.mark)
+                if write.rename and write.kind not in ("batch_put()", "batch_writer()") and len(items) == 1:
+                    item.name = f"{self.prefix} {name}"
+        match write.kind:
+            case "update()" | "update(token=)":
+                return await repository.update(items[0], *actions, token=write.token)
+            case "update() by key":
+                key = model.pk.eq(self.key(write.items[0]))
+                return await repository.update(key, *actions, token=write.token)
+            case "save()":
+                return await repository.save(items[0])
+            case "put()":
+                return await repository.put(items[0])
+            case "batch_put()":
+                return await repository.batch_put([items[0]])
+            case "batch_writer()":
+                async with self.client.batch_writer() as writer:
+                    await writer.put(items[0])
+                    await self.cuts.pause()
+                return None
+            case "patch()":
+                return await repository.patch(items[0], {mark: write.mark}, fields={mark})
+            case "delete()":
+                return await repository.delete(items[0])
+            case "delete_many()":
+                return await repository.delete_many(items)
+            case "refresh()":
+                return await repository.refresh(items[0])
+            case "create()":
+                return await repository.create(items[0])
+            case "rewrite()":
+
+                def transform(board: Any) -> Any:
+                    column = getattr(board, write.column)
+                    if name in column:
+                        return None
+                    column.append(name)
+                    return board
+
+                return await repository.rewrite(transform, segments=2, consistent=True)
+        transaction = self.client.transaction(token=write.token)
+        for item in items:
+            if write.kind == "transaction().save()":
+                transaction.save(item)
+            else:
+                transaction.update(item, *(actions if item is items[0] else actions[:1]))
+        return await transaction.commit()
+
+    async def call(self, write: Write) -> Any:
+        """Makes ``write``, perhaps cut from outside, and checks its answer."""
+        write.calls += 1
+        call = Try(write, {}, {})
+        starts = [len(self.history[number]) - 1 for number in range(2)]
+
+        async def run() -> Any:
+            _TRY.set(call)
+            for holder in write.holders:
+                self.enter(holder, call)
+            with dynamoxy.deadline(limit) if limit is not None else contextlib.nullcontext():
+                return await self.make(write)
+
+        chance = self.random.random()
+        limit = self.random.choice([0.0, 0.0003, 0.001]) if chance < self.rate / 4 else None
+        self.trail.append(f"{write} (call {write.calls}){'' if limit is None else f' within {limit} s'}")
+        running = asyncio.ensure_future(run())
+        if self.rate / 4 <= chance < self.rate:
+            for _ in range(self.random.randrange(60)):
+                await asyncio.sleep(0)
+            running.cancel()
+        await asyncio.wait([running])
+        for holder in write.holders:
+            if call in holder.calls:  # not cancelled before it began
+                holder.calls.remove(call)
+        outcome = self.outcome(call, running)
+        self.trail.append(f"{write} (call {write.calls}): {type(outcome).__name__} {outcome!r:.150}")
+        if not isinstance(outcome, Refused | Unknown):
+            self.answered(call, starts)
+        elif isinstance(outcome, Unknown) and write.kind in self.UPDATES:
+            for holder in write.holders:
+                if write.name not in holder.missed:
+                    holder.cut.add(write.name)
+        for holder in self.holders:
+            state = self.repository.schema.state(holder.instance)
+            if state.stored == self.stored[holder.number] and not state.behind:
+                self.learn(holder)
+            self.coherent(holder, write)
+        return outcome
+
+    def enter(self, holder: Holder, call: Try) -> None:
+        """``call`` starts, beside those of ``holder`` that other tasks are waiting for."""
+        loose = (*self.WHOLE, "refresh()", "delete()", "delete_many()")
+        for other in holder.calls:
+            other.alone = call.alone = False
+            if not self.versioned and (call.write.kind in loose or other.write.kind in loose):
+                holder.mixed = True
+        if all(other.write is not call.write for other in holder.calls):
+            holder.missed.discard(call.write.name)
+        holder.calls.append(call)
+        call.cut[holder.number] = set(holder.cut)
+        if holder.mixed:
+            holder.entries, holder.marks = set(), {}
+        told = holder.entries & set(self.held(holder)) if self.versioned else set(holder.entries)
+        call.entries[holder.number], call.marks[holder.number] = told, dict(holder.marks)
+        if self.versioned:  # it may hold an older item, which only its version tells
+            marks = call.marks[holder.number]
+            call.marks[holder.number] = {
+                name: min(mark, getattr(holder.instance, name)) for name, mark in marks.items()
+            }
+        for write in self.working:
+            if holder in write.holders and write is not call.write:
+                write.excused |= call.write.kind != "transaction(token=)"
+                call.write.excused |= write.kind != "transaction(token=)"
+
+    def outcome(self, call: Try, running: asyncio.Future[Any]) -> Any:
+        tally = self.result.tally
+        if running.cancelled():
+            tally.cancelled += 1
+            return Unknown(asyncio.CancelledError())
+        error = running.exception()
+        if error is None:
+            tally.done += 1
+            return running.result()
+        if SECRET in str(error):
+            self.problem(f"{call.write}: the error quotes an item: {error!r}")
+        partly = isinstance(error, dynamoxy.UnprocessedItemsError | dynamoxy.ItemsNotDeletedError)
+        if isinstance(error, dynamoxy.WriteOutcomeUnknownError) or partly:
+            tally.unknown += 1
+            return Unknown(error)
+        tally.refused += 1
+        if isinstance(error, dynamoxy.UniqueConstraintError) or not isinstance(error, self.REFUSALS):
+            trace = "".join(traceback.format_exception(error)[-4:])
+            self.problem(f"{call.write} raised {type(error).__name__}: {error}\n{trace}")
+        elif call.applied and not self.partial(call, error):
+            self.problem(f"{call.write} was applied, and refused with {error!r}")
+        assert isinstance(error, Exception)
+        return Refused(error)
+
+    def partial(self, call: Try, error: BaseException) -> bool:
+        """Whether ``error`` says so by itself: a rewrite() that ends early, an item that was deleted since."""
+        if call.write.kind == "rewrite()":
+            return True
+        gone = any(self.last_deleted(number, call.write) for number in call.write.items)
+        return isinstance(error, dynamoxy.ItemNotFoundError) and gone
+
+    def last_deleted(self, number: int, write: Write) -> bool:
+        """Whether item ``number`` was deleted after ``write`` was applied to it."""
+        history = self.history[number]
+        applied = [at for at, item in enumerate(history) if write.name in self.entries(item)]
+        return bool(applied) and None in history[applied[0] :]
+
+    def answered(self, call: Try, starts: list[int]) -> None:
+        write = call.write
+        if write.kind == "refresh()":
+            (holder,) = write.holders
+            state = self.repository.schema.state(holder.instance)
+            since = self.history[holder.number][starts[holder.number] :]
+            if call.alone and not state.behind and state.stored is not None and state.stored not in since:
+                self.problem(f"{write} left {self.shown(state.stored)}, which was not stored since it began")
+            if call.alone:
+                holder.mixed = False
+            holder.cut.clear()  # it holds what they left, and knows nothing of one that arrives from now on
+            holder.missed = {other.write.name for other in holder.calls}
+            holder.entries = set(self.entries(state.stored)) & set(self.held(holder))
+            holder.marks = {name: getattr(holder.instance, name) for name in ("mark0", "mark1", "mark2")}
+            return
+        if write.kind in ("delete()", "delete_many()"):
+            for holder in write.holders:
+                if (
+                    None not in self.history[holder.number][starts[holder.number] :]
+                    and not write.applied[holder.number]
+                ):
+                    self.problem(f"{write} was answered, and item {holder.number} is still there")
+                holder.entries, holder.marks = set(), {}
+            return
+        if write.kind in self.UPDATES:
+            for number in write.items:
+                # A rewrite() may read the table while an item of it is deleted and created again.
+                missed = write.kind == "rewrite()" and None in self.history[number][starts[number] :]
+                if not write.applied[number] and not missed:
+                    self.problem(f"{write} was answered, and did not change item {number}")
+        for holder in write.holders:
+            holder.cut.discard(write.name)  # its task was told
+            if holder.mixed:
+                continue
+            state = self.repository.schema.state(holder.instance)
+            # With a version, another item that was stored, also when an answer came after that of a later write.
+            whole = call.alone or self.versioned or state.stored in self.history[holder.number][starts[holder.number] :]
+            if whole and write.kind not in self.WHOLE and not state.behind:
+                self.learn(holder)
+            if write.kind in self.UPDATES:
+                if write.name in self.held(holder):
+                    holder.entries.add(write.name)
+                elif call.alone and not state.behind and self.kept(call, holder.number):
+                    self.problem(f"{write} was answered, and its instance does not hold it")
+            else:
+                mark = f"mark{write.task}"
+                stored = any(one is not None and one[mark] == write.mark for one in self.history[holder.number])
+                if not stored and write.kind not in ("batch_put()", "batch_writer()", "create()"):
+                    self.problem(f"{write} was answered, and {mark}={write.mark} was never stored")
+                if stored and getattr(holder.instance, mark) >= write.mark:
+                    holder.marks[mark] = write.mark
+
+    def learn(self, holder: Holder) -> None:
+        """An instance became the item by an answer: what others had taken from it by then is no loss."""
+        holder.entries &= set(self.held(holder))
+        holder.marks = {name: min(mark, getattr(holder.instance, name)) for name, mark in holder.marks.items()}
+
+    def kept(self, call: Try, number: int) -> bool:
+        """Whether no one took back what ``call`` wrote since it was applied: any read of the item holds it."""
+        held = [call.write.name in self.entries(item) for item in self.history[number]]
+        return any(held) and all(held[held.index(True) :])
+
+    def held(self, holder: Holder) -> list[str]:
+        board = holder.instance
+        return [*board.log, *board.log0, *board.log1, *board.log2]
+
+    def coherent(self, holder: Holder, write: Write) -> None:
+        """A versioned instance holds an item as it was stored, by its version; no task assigns the logs."""
+        state = self.repository.schema.state(holder.instance)
+        if state is None or state.stored is None or state.behind or not self.versioned:
+            return
+        stored = self.versions.get(state.stored["version"])
+        if stored is None or stored != state.stored:
+            self.problem(f"after {write} an instance has {self.shown(state.stored)}, not {self.shown(stored)}")
+        elif holder.instance.version != stored["version"] or self.held(holder) != self.entries(stored):
+            what = f"{self.held(holder)} with the version {holder.instance.version}"
+            self.problem(f"after {write} an instance holds {what}, not {self.shown(stored)}")
+
+    # ---- the tasks ----
+
+    async def task(self, task: int, steps: int) -> None:
+        kinds = ["update()"] * 4 + ["update(token=)"] * 5 + ["save()"] * 5 + ["patch()"] * 3 + ["refresh()"] * 3
+        kinds += ["transaction of updates", "transaction(token=)", "transaction().save()", "update() by key"] * 2
+        kinds += ["put()", "rewrite()", "delete()", "delete_many()"]
+        kinds += ["batch_put()", "batch_writer()"] * (not self.named)  # which write no guard items
+        for _ in range(steps):
+            if self.result.violations:
+                return
+            if self.unsettled and self.random.random() < 0.15:  # another task's request, by its token
+                write = self.random.choice(self.unsettled)
+                await self.call(write)
+                continue
+            write = self.next(task, self.random.choice(kinds))
+            if write.token is not None and self.random.random() < 0.2:  # the same request twice at once
+                await asyncio.gather(self.call(write), self.call(write))
+                continue
+            await self.until_told(write)
+
+    async def until_told(self, write: Write) -> None:
+        """Calls until an answer, or gives up, as applications do."""
+        self.working.add(write)
+        try:
+            await self.ask(write)
+        finally:
+            self.working.discard(write)
+
+    async def ask(self, write: Write) -> None:
+        for _ in range(self.random.choice([1, 2, 4])):
+            outcome = await self.call(write)
+            if not isinstance(outcome, Refused | Unknown):
+                if "delete" in write.kind:
+                    await self.create(write)
+                return
+            error = outcome.error
+            if isinstance(outcome, Refused) and not isinstance(
+                error, dynamoxy.ThrottlingError | dynamoxy.TransportError
+            ):
+                for holder in write.holders:
+                    if self.stored[holder.number] is not None:
+                        await self.call(Write(write.name, "refresh()", write.task, [holder], [holder.number]))
+                if write.token is None:
+                    return
+        if write.token is not None:
+            self.unsettled = [*self.unsettled[-3:], write]
+        if any(self.stored[number] is None for number in write.items):
+            await self.create(write)
+
+    async def create(self, write: Write) -> None:
+        """Items that were deleted, again: by new instances, while others still hold the ones that were deleted."""
+        for number in write.items:
+            if self.stored[number] is None:
+                self.serial += 1
+                await self.add(number, write.task)
+
+    async def add(self, number: int, task: int) -> None:
+        values = {"name": f"{self.prefix} new {self.serial} {number}"} if self.named else {}
+        holder = Holder(number, self.model(pk=self.key(number), **values), f"h{self.serial}")
+        name = f"c{self.serial}"
+        outcome = await self.call(Write(name, "create()", task, [holder], [number]))
+        if not isinstance(outcome, Refused):
+            others = [one for one in self.holders if one.number == number][-2:]
+            self.holders = [one for one in self.holders if one.number != number] + [*others, holder]
+
+    async def run(self, steps: int) -> Round:
+        self.main = asyncio.current_task()
+        rate, self.rate, self.cuts.rate = self.rate, 0.0, 0.0
+        for number in range(2):
+            self.serial += 1
+            await self.add(number, 0)
+            if self.random.random() < 0.5:  # another instance of the item
+                board = await self.repository.get_or_raise(self.model.pk.eq(self.key(number)), consistent=True)
+                self.holders.append(Holder(number, board, f"g{self.serial}"))
+        self.rate = self.cuts.rate = rate
+        await asyncio.gather(*(self.task(number, steps) for number in range(self.TASKS)))
+        self.rate = self.cuts.rate = 0.0
+        await self.cuts.land()
+        if not self.result.violations:
+            await self.end()
+        return self.result
+
+    async def end(self) -> None:
+        for write in self.unsettled:
+            await self.call(write)
+        for number in range(2):
+            if self.stored[number] is None:
+                self.serial += 1
+                await self.add(number, 0)
+        for holder in self.holders:
+            for kind in ("refresh()", "save()"):
+                self.serial += 1
+                write = Write(f"e{self.serial}", kind, 0, [holder], [holder.number], mark=self.serial)
+                outcome = await self.call(write)
+                if isinstance(outcome, Refused | Unknown):
+                    self.problem(f"at the end, {write} raised {outcome.error!r}")
+        if self.named:
+            report = await self.repository.verify_unique()
+            if not report.ok:
+                self.problem(f"guards do not match their items: {report}")
+        left = {task for task in asyncio.all_tasks() if not task.get_name().startswith("dynamoxy-event")}
+        if left := left - {asyncio.current_task(), self.main}:
+            self.problem(f"tasks are left: {left}")
+
+
+async def run_shared(
+    client: dynamoxy.Client,
+    direct: dynamoxy.Client,
+    *,
+    seed: str,
+    steps: int,
+    rate: float = 0.25,
+    model: type[Board] | None = None,
+) -> Round:
+    """A :class:`SharedRound` of ``steps`` steps for each task; ``direct`` reads the same store."""
+
+    async def look(model: type[Any]) -> list[dict[str, Any]]:
+        if client.backend == "memory":
+            return testing.items(client, model)
+        return await direct.model(model).table.scan(consistent=True).all()
+
+    return await SharedRound(client, look, seed=seed, rate=rate, model=model).run(steps)
 
 
 # ---- a round --------------------------------------------------------------------------------
