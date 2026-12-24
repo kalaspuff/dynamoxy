@@ -1589,6 +1589,20 @@ class SharedCuts(Cuts):
         super().__init__(*args, **kwargs)
         self.lock = asyncio.Lock()  # one write at a time, each followed by a look at the table
         self.arriving: set[asyncio.Future[Any]] = set()
+        self.canceled: dict[str, str] = {}  # by token, on the emulator
+
+    async def deliver(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        """Sends a write. DynamoDB keeps the token of a transaction that it canceled for that request; MiniStack not."""
+        token, items = request.params.get("client_request_token"), repr(request.params.get("transact_items"))
+        if self.client.backend == "memory" or token is None:
+            return await super().send(call, request, call_next)
+        if self.canceled.get(token, items) != items:
+            raise dynamoxy.IdempotentParameterMismatchError("the token of another request, which was canceled")
+        try:
+            return await super().send(call, request, call_next)
+        except dynamoxy.TransactionCanceledError:
+            self.canceled[token] = items
+            raise
 
     async def pause(self) -> None:
         for _ in range(self.random.choice([0, 0, 1, 2, 3, 5, 40])):
@@ -1596,13 +1610,20 @@ class SharedCuts(Cuts):
 
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         if request.operation not in self.WRITES:
-            return await call_next(request)
+            response = await call_next(request)
+            if self.client.backend != "memory":
+                async with self.lock:  # what it read may not have been looked at yet
+                    pass
+            return response
 
         async def arrive() -> dynamoxy.Response:
             async with self.lock:
-                return await super(SharedCuts, self).send(call, request, call_next)
+                return await self.deliver(call, request, call_next)
 
-        arriving = asyncio.ensure_future(arrive())  # a caller that is cancelled does not take its request back
+        # A caller that is cancelled does not take its request back. Nor does one whose deadline passes, on the
+        # emulator, where nothing would tell whether the request arrives after the look at the table.
+        context = contextvars.copy_context() if self.client.backend == "memory" else contextvars.Context()
+        arriving = asyncio.create_task(arrive(), context=context)
         self.arriving.add(arriving)
         arriving.add_done_callback(self.arrived)
         return await asyncio.shield(arriving)
@@ -1737,7 +1758,7 @@ class SharedRound:
             else:
                 self.compare(call, number, last, whole=whole)
         if self.named:
-            guards = sorted(key for key in table if key.startswith("_unique#"))
+            guards = sorted(key for key in table if key.startswith("_unique#") and self.prefix in key)
             wanted = sorted(
                 f"_unique#{self.model.__name__}#name#{one['name']}" for one in self.stored if one is not None
             )
@@ -1962,6 +1983,7 @@ class SharedRound:
                 self.problem(f"{write} left {self.shown(state.stored)}, which was not stored since it began")
             if call.alone:
                 holder.mixed = False
+            holder.cut.clear()  # it holds what they left, and knows nothing of one that arrives from now on
             holder.entries = set(self.entries(state.stored)) & set(self.held(holder))
             holder.marks = {name: getattr(holder.instance, name) for name in ("mark0", "mark1", "mark2")}
             return
@@ -1984,7 +2006,9 @@ class SharedRound:
             if holder.mixed:
                 continue
             state = self.repository.schema.state(holder.instance)
-            if call.alone and write.kind not in self.WHOLE and not state.behind:
+            # With a version, another item that was stored, also when an answer came after that of a later write.
+            whole = call.alone or self.versioned or state.stored in self.history[holder.number][starts[holder.number] :]
+            if whole and write.kind not in self.WHOLE and not state.behind:
                 self.learn(holder)
             if write.kind in self.UPDATES:
                 if write.name in self.held(holder):
@@ -2019,7 +2043,7 @@ class SharedRound:
         if state is None or state.stored is None or state.behind or not self.versioned:
             return
         stored = self.versions.get(state.stored["version"])
-        if stored != state.stored:
+        if stored is None or stored != state.stored:
             self.problem(f"after {write} an instance has {self.shown(state.stored)}, not {self.shown(stored)}")
         elif holder.instance.version != stored["version"] or self.held(holder) != self.entries(stored):
             what = f"{self.held(holder)} with the version {holder.instance.version}"

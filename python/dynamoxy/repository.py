@@ -1089,18 +1089,19 @@ class Repository[M]:
                     return
         self._assign(instance, self._load_written(item, operation, applied=applied), item)
 
-    def _assign_answer(self, instance: M, write: _WritePlan, item: dict[str, Any]) -> None:
+    def _assign_answer(self, instance: M, write: _WritePlan, item: dict[str, Any], *, applied: bool = True) -> None:
         """Sets ``instance`` to the ``item`` that an update of it returned (ADR 0046).
 
         Answers of tasks that share an instance come in any order. A version refuses what is made from the older of
         two items. Without one, an answer that comes after that of another write is taken as it is when it holds
         what changed in the instance since this update was planned: then it is the newer item. Otherwise the
         instance takes over what this update set, and keeps the rest. When both changed one attribute, nothing tells
-        which value is the later one: the instance is behind its item until it is read again.
+        which value is the later one: the instance is behind its item until it is read again. ``applied``: whether
+        this call wrote it, as in :meth:`_assign_written`.
         """
         state = self.schema.state(instance)
         if state is None or self.schema.version_field is not None or not write.actions:
-            self._assign_written(instance, item, "update", applied=bool(write.actions))
+            self._assign_written(instance, item, "update", applied=applied and bool(write.actions))
             return
         now, base, sets, before = state.last, write.base, state.sets or {}, write.sets_before or {}
         mark = object()
@@ -1122,7 +1123,7 @@ class Repository[M]:
             if changed:
                 kept = {name: value for name, value in now.items() if name not in mine}
                 item = kept | {name: value for name, value in item.items() if name in mine}
-        self._assign_written(instance, item, "update")
+        self._assign_written(instance, item, "update", applied=applied)
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -2362,12 +2363,12 @@ class Repository[M]:
         The earlier writes stay pending, and so do the settling writes cut after they were sent;
         those were called, as far as settling them later goes, with the instance as it was. Not
         when the settling write was applied and made the instance what it left (it no longer
-        stands on the ``settled`` item): what failed came after.
+        stands on the ``settled`` item): what failed came after. Nor when another task's answer did.
 
         Returns:
             Another pending write that was found stored, as :meth:`_landed` says.
         """
-        if state.stored is not None and state.stored is not settled:
+        if state.last is not None and state.last is not settled:
             return None
         behind = state.behind  # it held the settled item: the settling write was applied, and its item not loaded
         before.restore(instance, state)
@@ -2589,7 +2590,7 @@ class Repository[M]:
         before = _Before(self.schema, instance, state)
         if same:
             if refused is not None:
-                self._assign_answer(instance, refused, item)
+                self._assign_answer(instance, refused, item, applied=False)
             else:
                 self._assign_written(instance, item, "update", applied=False)
             await self._end_settled(instance, state, others, earlier, puts)

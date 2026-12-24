@@ -849,13 +849,16 @@ async def test_an_update_repeated_with_its_token_does_not_bring_older_values(cli
     tallies = client.model(NamedTally)
     tally = await tallies.create(NamedTally(tally_id="t1", name="Ada"))
     token = uuid.uuid4().hex
-    has_read, answer = asyncio.Event(), asyncio.Event()
+    has_read, answer, reads = asyncio.Event(), asyncio.Event(), 0
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal reads
         response = await call_next(request)
         if request.operation == "GetItem" and asyncio.current_task() is repeating:
-            has_read.set()
-            await answer.wait()
+            reads += 1
+            if reads == 2:  # the one that it answers with
+                has_read.set()
+                await answer.wait()
         return response
 
     await tallies.update(tally, NamedTally.name.set("Grace"), token=token)
