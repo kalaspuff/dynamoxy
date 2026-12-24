@@ -11,8 +11,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ## [0.10.0] - Unreleased
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
-and never change who a client is, batch writers write what they were given, and writes that two tasks make with one instance no longer
-undo each other. New are `delete_many()` for models with `unique` fields and models over tables whose items hold values in their keys only.
+and never change who a client is, batch writers write what they were given, and a `save()` after a call that was cut, or beside another
+task's call, loses far fewer changes. New are `delete_many()` for models with `unique` fields and models over tables whose items hold values in their keys only.
 It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 
 ### Upgrading to 0.10.0
@@ -205,7 +205,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   it had stored the name. The same held for a cut `patch()`, `update(token=)` or transaction. Where the update changed a part of what you had assigned (a
   member of the map, an `add()` to the number), `save()` now raises `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make.
   0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
-- **Tasks that share an instance lose no answered write, and no assignment without an error.** These were lost, or made twice, in 0.9.1:
+- **Tasks that share an instance lose fewer writes.** These cases of 0.9.1, in which a write was lost or made twice without an error, are fixed or refused now:
   - Two `update()` calls at once: one that was cancelled after it was applied was applied again when it was made again, and when the answers came in the other order, the next
     `save()` stored the older item (#484).
   - A `save()` or `update()` followed by the late answer of another task's `refresh()` or `update()`: the instance held the older values, under the new version in a model with a `version()`, and
@@ -218,6 +218,10 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
     `update()` or `refresh()` replaced the assigned values: it answered without having stored them.
 
   Where a write cannot be put right, it is refused now: with `VersionConflictError`, or with `ConditionalCheckFailedError` in a model without a `version()`. `refresh()` the instance, make the change again and save.
+
+  Some cases are left: an answered `update()` still replaces what was assigned to the instance and not saved (#505), `batch_put()` and a batch writer's `put()`
+  do not look for replaced values, a `before_save` hook that waits before it reads a field may store the replaced one, and a cut call whose request arrives late can be undone, nearly always only in
+  a model without a `version()` (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
 - **An `update()` of a unique or derived value that is cancelled as it reads the item back no longer lets the instance undo what others wrote.** An instance of a model with a `version()`
   that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` raises `VersionConflictError` now until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
