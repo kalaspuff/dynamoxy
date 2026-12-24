@@ -171,6 +171,13 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
+- **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
+  rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction.
+- A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say.
+- **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
+  `ItemDecodeError`; items stored so can be read now. Two members that DynamoDB stores alike (`0.1` and `Decimal("0.1")`) raise `TypeError` when the model is first used,
+  since one read back as the other, and a field `Kind | None` refuses a member whose value is `None`, which read back as no member.
+- A `memoryview` that was released raises `ValidationError` as other values that cannot be stored do, instead of `ValueError`.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
   failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.
