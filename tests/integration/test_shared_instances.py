@@ -2085,3 +2085,68 @@ async def test_a_field_that_hooks_store_in_another_form_is_not_lost_as_a_save_wa
     await outcome()
     stored = await notes.get_or_raise(model.note_id.eq("b"))
     assert (stored.secret, stored.log) == (secret, ["x"])
+
+
+class CutThenSlow:
+    """Cuts the first write once it was applied, and holds the answer of the next read until ``go`` is set."""
+
+    def __init__(self) -> None:
+        self.cut, self.reading, self.go = False, asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        reads = request.operation in {"GetItem", "BatchGetItem"}
+        if not self.cut and not reads:
+            self.cut = True
+            raise asyncio.CancelledError
+        if self.cut and reads and not self.reading.is_set():
+            self.reading.set()
+            await self.go.wait()
+        return response
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_repeated_patch_does_not_take_back_an_update_answered_as_it_read(client: dynamoxy.Client) -> None:
+    """It finds its first attempt in what it read, which is older than what the instance holds (#507)."""
+    tallies = client.model(RuledTally)
+    tally = await tallies.create(RuledTally(tally_id="t1"))
+    middleware = CutThenSlow()
+    client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.patch(tally, {"views": 7}, fields=["views"])
+    repeat = asyncio.ensure_future(tallies.patch(tally, {"views": 7}, fields=["views"]))
+    await asyncio.wait_for(middleware.reading.wait(), 10)
+    await tallies.update(tally, RuledTally.clicks.add(1))
+    middleware.go.set()
+    await repeat
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(RuledTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (7, 1)
+
+
+async def test_a_repeated_commit_of_a_save_does_not_take_back_an_update_answered_as_it_read() -> None:
+    """DynamoDB forgot the token, so the repeat reads the item to find the first commit (#507)."""
+    async with testing.memory_client(tables=(Tally,)) as client:
+        tallies = client.model(Tally)
+        tally = await tallies.create(Tally(tally_id="t1"))
+        middleware = CutThenSlow()
+        client.use(middleware)
+
+        async def commit() -> None:
+            async with client.transaction(token="again") as tx:
+                tx.save(tally, condition=Tally.views == 0)
+
+        testing.set_time(client, 1_000_000)
+        tally.views = 5
+        with pytest.raises(asyncio.CancelledError):
+            await commit()
+        testing.advance_time(client, 11 * 60)
+        repeat = asyncio.ensure_future(commit())
+        await asyncio.wait_for(middleware.reading.wait(), 10)
+        await tallies.update(tally, Tally.clicks.add(1))
+        middleware.go.set()
+        await repeat
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="was not sent"):
+            await tallies.save(tally)  # nothing tells which of the two items is the newer one
+        stored = await tallies.refresh(tally)
+        assert (stored.views, stored.clicks) == (5, 1)
