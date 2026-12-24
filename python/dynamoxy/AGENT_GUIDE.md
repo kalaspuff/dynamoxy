@@ -666,7 +666,8 @@ any other read refuses it with `InvalidCursorError` before the request.
 Model attributes are typed paths: `User.visits > 3`, `User.name.begins_with("A")`,
 `User.tags.contains("admin")`, `User.age.between(18, 65)`, `User.status.is_in([...])`,
 `User.email.exists()`, `User.age.not_exists()`, `User.tags.size() > 2`,
-`User.address["city"] == "Lund"`. Combine with `&`, `|` and `~` (or `dynamoxy.and_`, `or_`,
+`User.address["city"] == "Lund"`, `Stock.reserved < Stock.on_hand`. DynamoDB has no arithmetic in conditions: for `reserved + 3 <= on_hand`,
+store `available` too and change it with both. Combine with `&`, `|` and `~` (or `dynamoxy.and_`, `or_`,
 `not_`). Values are validated and encoded as the field stores them, also the element of
 `contains()` (`Bird.seen.contains(moment)` on a `list[datetime]`). Like in DynamoDB, a comparison with a missing attribute is false (except `!=`): items
 whose `tags` set is empty store no `tags` attribute, so select them with `User.tags.not_exists()`
@@ -961,7 +962,7 @@ except dynamoxy.TransactionCanceledError as error:
 `ConditionalCheckFailedError` with `.item`, `None` for a missing item). `.item` is the stored
 item as a dict (attribute names, plain numbers, `_wid` included), not an instance: decode it with
 `client.model(Account).from_item(error.item)`. Match reasons to your
-`tx.*()` calls by `reason.step`, their position, and take only those with `code == "ConditionalCheckFailed"` as refused
+`tx.*()` calls by `reason.step`, their position from 0, and take only those with `code == "ConditionalCheckFailed"` as refused
 (a conflict's have steps too): `reason.index` counts the guard items of unique
 values too.
 
@@ -1831,7 +1832,7 @@ def client(seeded: dynamoxy.MemoryStore) -> dynamoxy.Client:  # a store of its o
     return testing.memory_client(store=testing.snapshot(seeded))
 
 
-async def test_signup(client: dynamoxy.Client) -> None:
+async def test_signup(client: dynamoxy.Client) -> None:  # pytest-asyncio, asyncio_mode = "auto"
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await client.model(User).create(User(user_id="u2", email="a@example.com", name="Bob"))
 ```
