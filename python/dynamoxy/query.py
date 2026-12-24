@@ -1202,12 +1202,13 @@ class _Reader[T]:
             return {"items": [], "count": 0, "scanned_count": 0, "last_evaluated_key": None, "consumed_capacity": None}
         return await self._client.call(self._method, self._operation, table=self._table, model=self._model, **params)
 
-    async def _page_of(self, output: dict[str, Any], keep: int | None = None) -> Page[T]:
+    async def _page_of(self, output: dict[str, Any], keep: int | None = None, *, cursor: bool = True) -> Page[T]:
         """The page of a request's output: hydrated, checked, cut after ``keep`` items, decoded.
 
         Only the items the page returns are decoded (and run ``after_load`` hooks). A page cut
         short gets the key of its last item as its cursor, so that continuing from it skips
-        nothing; its counts and capacity stay those of the request.
+        nothing; its counts and capacity stay those of the request. Without ``cursor`` it gets none,
+        for a caller that does not hand the page on: making one takes a tenth of a small read.
         """
         entries, items = await self._checked(output)
         last = output["last_evaluated_key"]
@@ -1231,7 +1232,7 @@ class _Reader[T]:
         capacity = output["consumed_capacity"]
         return Page(
             items=decoded,
-            cursor=self._encode_cursor(last),
+            cursor=self._encode_cursor(last) if cursor else None,
             count=output["count"],
             scanned_count=output["scanned_count"],
             consumed_capacity=ConsumedCapacity.from_core(capacity) if capacity else None,
@@ -1304,11 +1305,15 @@ class _Reader[T]:
         request = self._page_size if limit is None else min(self._page_size or limit, limit)
         return await self._fetch(self._first_start(), request)
 
-    async def pages(self) -> AsyncGenerator[Page[T]]:
+    def pages(self) -> AsyncGenerator[Page[T]]:
         """Every page, in order (stops early when ``limit`` items were returned).
 
         The last page is cut at the limit; its cursor continues right after its last item.
         """
+        return self._pages()
+
+    async def _pages(self, *, cursors: bool = True) -> AsyncGenerator[Page[T]]:
+        """:meth:`pages`, also without the cursors, for readers that return the items only."""
         if self._segments is not None:
             raise TypeError("pages() reads one segment: use .segment(index, total) instead of .segments(n)")
         remaining = self._limit
@@ -1330,7 +1335,7 @@ class _Reader[T]:
                         ahead = None
                 if output is None:  # no read-ahead, or it stopped: the request is made here
                     output = await self._request(start, request)
-                page = await self._page_of(output, remaining)
+                page = await self._page_of(output, remaining, cursor=cursors)
                 if remaining is not None and len(page.items) >= remaining:
                     yield page  # cut at the limit (see _page_of)
                     return
@@ -1352,7 +1357,7 @@ class _Reader[T]:
                 async for item in parallel:
                     yield item
             return
-        async with contextlib.aclosing(self.pages()) as pages:
+        async with contextlib.aclosing(self._pages(cursors=False)) as pages:
             async for page in pages:
                 for item in page.items:
                     yield item
@@ -1482,7 +1487,7 @@ class _Reader[T]:
             # handler another segment is running is not cancelled.
             items = await reader.all()
             return items[0] if items else None
-        async with contextlib.aclosing(reader.pages()) as pages:
+        async with contextlib.aclosing(reader._pages(cursors=False)) as pages:
             async for page in pages:
                 if page.items:
                     return page.items[0]
@@ -1509,7 +1514,7 @@ class _Reader[T]:
         if self._segments is not None:
             return [item async for item in self]
         items: list[T] = []
-        async for page in self.pages():
+        async for page in self._pages(cursors=False):
             items.extend(page.items)
         return items
 

@@ -12,7 +12,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, GlobalIndex, Model, partition_key, sort_key
-from dynamoxy.query import encode_cursor
+from dynamoxy.query import Query, encode_cursor
 from tests.conftest import ClientFactory
 
 SECRET = "s" * 32
@@ -330,3 +330,37 @@ async def test_sealed_cursors_are_bound_to_number_and_binary_partitions(
     assert [item.seq for item in rest] == [2]
     with pytest.raises(dynamoxy.InvalidCursorError):
         boxes.query(model.box.eq(other)).after(page.cursor)
+
+
+@pytest.mark.parametrize("secret", [None, SECRET])
+async def test_only_pages_that_are_returned_get_a_cursor(
+    client_factory: ClientFactory, monkeypatch: pytest.MonkeyPatch, secret: str | None
+) -> None:
+    client = client_factory(cursor_secret=secret)
+    messages = await _messages(client)
+    made: list[object] = []
+    encode = Query._encode_cursor
+
+    def counted(query: Query[Any], key: dict[str, Any] | None) -> str | None:
+        made.append(key)
+        return encode(query, key)
+
+    monkeypatch.setattr(Query, "_encode_cursor", counted)
+    query = messages.query(Message.mailbox.eq("ada@example.com")).page_size(2)
+    # Readers of the items only: a cursor takes a tenth of a small read, and more when it is sealed.
+    assert [message.seq for message in await query.all()] == [0, 1, 2, 3, 4]
+    assert [message.seq async for message in query] == [0, 1, 2, 3, 4]
+    assert [message.seq for message in await query.limit(3).all()] == [0, 1, 2]
+    first = await query.first()
+    assert first is not None
+    assert first.seq == 0
+    assert made == []
+    # Pages go on from their cursors, also from one cut at a limit.
+    pages = [page async for page in query.limit(3).pages()]
+    assert [[message.seq for message in page.items] for page in pages] == [[0, 1], [2]]
+    for page, rest in zip(pages, ([2, 3, 4], [3, 4]), strict=True):
+        assert page.cursor is not None
+        assert [message.seq for message in await query.after(page.cursor).all()] == rest
+    page = await query.page()
+    assert page.cursor is not None
+    assert len(made) == 3
