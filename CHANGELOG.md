@@ -186,8 +186,6 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   another task's answer came, an `update()` given again with its `token=` could bring back older values, a cancelled update could undo what a `refresh()` had just read, a write planned while another call settled an earlier one could make the next `save()` of a new instance store its defaults over the item,
   an update cut while a transaction read its items back could be applied twice, a transaction repeated with its `token=` and cancelled as it looked for the first attempt could be undone by the next `save()`, an update, save, put or batch write answered late could make an instance that was known to be behind its item savable again, and `delete_many()` could report an item as deleted that
   another task was writing. In a model without a `version()`, a `save()` that cannot tell which values are newer now raises `ConditionalCheckFailedError` until a `refresh()`.
-- **A `save()` after a `put()` that was cut stores what another task assigned while the put was made a second time.** When another writer had changed a unique value of the item, `put()` plans its
-  write again. A field that another task assigned to the instance meanwhile was taken for a part of that put: once it was cut after it was applied, the next `save()` was answered, and the instance held the older value.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.
