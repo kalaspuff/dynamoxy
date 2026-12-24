@@ -33,6 +33,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `.retryable`; it was a `TransportError`. `CredentialsError.retryable` is now true when the source was slow or down.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
+- **A client keeps the identity that it connected with** ([guide](docs/guides/deployment.md#credentials-in-production)). It no longer takes up
+  keys, a role or a container's URI that are set in `os.environ` later, as 0.9.1 did within 15 minutes, so two clients of a process cannot
+  become each other. An application that renews its keys by changing `os.environ` creates a new client instead.
 
 ### Fixed
 

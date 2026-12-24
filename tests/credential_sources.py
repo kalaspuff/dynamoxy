@@ -98,6 +98,7 @@ class FakeDynamoDB(Server):
     def __init__(self) -> None:
         super().__init__()
         self.keys: list[str] = []
+        self.signed: dict[str, list[str]] = {}  # the keys that asked for each table
         self.refused: list[str] = []
         self.revoked: set[str] = set()
         self.refuse_all = False
@@ -115,6 +116,7 @@ class FakeDynamoDB(Server):
             message = "The security token included in the request is expired"
             return 400, json.dumps({"__type": f"com.amazon.coral.service#{self.refusal}", "message": message}).encode()
         self.keys.append(key)
+        self.signed.setdefault(str(json.loads(body or b"{}").get("TableName")), []).append(key)
         return 200, b"{}"
 
     @property
@@ -135,6 +137,8 @@ class FakeAws(Server):
         self.mode = "ok"
         self.token: str | None = None
         self.rotate: Callable[[], str] | None = None
+        self.prefix = ""  # of the number in its keys: whose they are
+        self.roles: list[str] = []  # that STS was asked for
         self.loads = 0
         self.most_at_once = 0
         self._at_once = 0
@@ -151,7 +155,7 @@ class FakeAws(Server):
             expiry = time.time() + self.lifetime
             if self.rotate is not None:
                 self.token = self.rotate()
-            return f"AKID{next(self._numbers)}X{int(expiry * 1000)}", expiry
+            return f"AKID{self.prefix}{next(self._numbers)}X{int(expiry * 1000)}", expiry
 
     def answer(self, request: BaseHTTPRequestHandler, body: bytes) -> tuple[int, bytes] | None:
         with self._lock:
@@ -196,6 +200,7 @@ class FakeAws(Server):
 
     def _sts(self, form: dict[str, list[str]]) -> tuple[int, bytes]:
         action = form["Action"][0]
+        self.roles.append(form["RoleArn"][0])
         if self.mode == "denied" or not self._accepts(form.get("WebIdentityToken", [None])[0]):
             return 403, (
                 "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>"
@@ -301,10 +306,10 @@ class Environment:
                 "import datetime, json, os, time\n"
                 f"expiry = time.time() + {self.aws.lifetime}\n"
                 "at = datetime.datetime.fromtimestamp(expiry, datetime.UTC).isoformat()\n"
-                "key = f'AKID{os.getpid()}X{int(expiry * 1000)}'\n"
+                "key = f'AKIDPREFIX{os.getpid()}X{int(expiry * 1000)}'\n"
                 f"print(json.dumps(dict(Version=1, AccessKeyId=key, SecretAccessKey={SECRET!r}, SessionToken='t',"
                 " Expiration=at)))\n"
-            )
+            ).replace("PREFIX", self.aws.prefix)
         )
         self.config(f'[profile app]\ncredential_process = "{sys.executable}" -I "{path}" --password {SECRET}\n')
         self.setenv("AWS_PROFILE", "app")

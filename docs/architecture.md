@@ -112,7 +112,7 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend. Credentials of the
    chain come from `aws/credentials.rs`, in place of the SDK's cache: a call starts their renewal well before they
    expire and does not wait for it, one detached task loads them for all calls, and there is no timer
-   ([ADR 0063](adr/0063-credentials-are-renewed-ahead-by-no-call.md)). `aws/credential_source.rs` runs the SDK's chain
+   ([ADR 0063](adr/0063-credentials-are-renewed-ahead-by-no-call.md)). `aws/identity.rs` keeps a renewal from changing who the client is, and `aws/credential_source.rs` runs the SDK's chain
    and says what its failures mean.
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the

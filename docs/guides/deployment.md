@@ -155,12 +155,20 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   picked up without a restart. A second refusal raises `AccessDeniedError`; while DynamoDB
   refuses everything, the source is asked again after 10 seconds, then less often, down to once a minute. Static `credentials=` cannot be
   loaded again: create a new client.
+- **A client stays who it is.** It keeps the environment that it connected in (its first call, or `connect()`), and its renewals take
+  only what is renewed in place: keys and tokens in files, and the answers of the source. Changing `AWS_PROFILE`,
+  `AWS_ROLE_ARN` or `AWS_ACCESS_KEY_ID` in `os.environ` changes new clients only, so a process can have clients of several
+  accounts; `profile=` says it more clearly. When a profile names another role, or credentials would now come from another
+  source or account, the client goes on with those in hand, and after their expiry raises a `CredentialsError` that says so. Restart, or create a
+  new client, to change who the application is.
 - **A slow first load** counts against the first call's `timeout`. Load the credentials before you serve
   traffic, with a cheap read at startup, when their source takes long.
 - **Proxies**: with `HTTPS_PROXY` or `HTTP_PROXY`, requests to the container and instance metadata addresses and to
   `localhost` never go to the proxy; requests to STS and SSO do, unless `NO_PROXY` names them.
 - **`credential_process`** has 30 seconds. Give the command a timeout of its own: one that hangs blocks no call
   longer than its `timeout`, but it is not killed.
+  It runs in the environment that the client connected in. On Windows, and when a variable that holds a secret changed, that cannot be
+  arranged: after a change of the `AWS_*` variables that select credentials, or of `HOME` or `USERPROFILE`, the client cannot renew.
 
 `CredentialsError` messages say what failed and what to do, and leave out what the source answered or printed.
 

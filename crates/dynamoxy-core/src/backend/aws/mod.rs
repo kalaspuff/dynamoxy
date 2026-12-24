@@ -11,6 +11,7 @@ mod convert;
 mod credential_source;
 mod credentials;
 mod errors;
+mod identity;
 mod sending;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,7 @@ use self::convert::{build_error, protocol_error};
 use self::credential_source::{Chain, ProviderHttp};
 use self::credentials::Cache;
 use self::errors::{Extra, Origin, cancellation_reasons, condition_item, map_error};
+use self::identity::{Environment, Keeper};
 use super::Backend;
 use crate::config::{ClientConfig, endpoint_problem};
 use crate::error::{Error, Result};
@@ -96,7 +98,9 @@ impl AwsBackend {
         // DynamoDB client gets its own below, and so does the credential chain.
         let provider_http =
             ProviderHttp::new(http_client(config, ProxyConfig::from_env), http_client(config, ProxyConfig::disabled));
+        let environment = Environment::now();
         let mut loader = aws_config::defaults(behavior_version())
+            .env(environment.env())
             .retry_config(RetryConfig::standard())
             .http_client(provider_http.clone());
         if let Some(region) = &config.region {
@@ -123,7 +127,13 @@ impl AwsBackend {
         }
         let shared = loader.load().await;
         let credentials = config.access_key_id.as_ref().zip(config.secret_access_key.as_ref()).is_none().then(|| {
-            Cache::new(Chain { region: shared.region().cloned(), profile: config.profile.clone(), http: provider_http })
+            Cache::new(Chain {
+                environment,
+                identity: Keeper::default(),
+                region: shared.region().cloned(),
+                profile: config.profile.clone(),
+                http: provider_http,
+            })
         });
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
             .http_client(sender)
