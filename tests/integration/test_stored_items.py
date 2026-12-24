@@ -110,7 +110,7 @@ async def load(client: dynamoxy.Client, name: str) -> Any:
 
 
 def test_there_are_files() -> None:
-    assert "0.8.1" in {path.stem for path in FILES}
+    assert {"0.8.1", "0.9.1"} <= {path.stem for path in FILES}
 
 
 @pytest.mark.parametrize("name", SAMPLES)
@@ -158,3 +158,29 @@ async def test_cursors_continue_their_reads(shop: dynamoxy.Client, stored: dict[
     await everything.scan().limit(4).after(cursors["scan"]).page()
     orders = shop.model(Order).query(Order.status.eq(Color.RED), index=Order.by_status)
     assert (await orders.after(cursors["index"]).page()).items == []
+
+
+async def test_segment_and_sealed_cursors_continue_their_reads(stored: dict[str, Any]) -> None:
+    cursors = stored["cursors"]
+    if "sealed query" not in cursors:
+        pytest.skip("this release had none")
+    # On the in-memory backend only: they hold its table names and its order of a scan.
+    plain_client = dynamoxy.testing.memory_client(tables=stored_items.MODELS)
+    for table, items in stored["tables"].items():
+        await plain_client.table(table).batch_write(puts=[_core.from_wire(item) for item in items])
+    sealing = dynamoxy.testing.memory_client(store=plain_client.store, cursor_secret=stored_items.CURSOR_SECRET)
+    everything = sealing.model(Everything)
+    page = await everything.query(Everything.name.eq("n")).limit(4).after(cursors["sealed query"]).page()
+    assert [item.number for item in page.items] == [5, 6, 7, 8]
+    orders = sealing.table("shop").query(dynamoxy.F("gsi1pk") == "STATUS#red", index="gsi1")
+    assert (await orders.after(cursors["sealed index"]).page()).items == []
+    every = {item.number for item in await everything.scan().all()}
+    rest = [item.number for item in await everything.scan().after(cursors["sealed scan"]).all()]
+    assert len(rest) == len(every) - 4
+    for client, name in ((plain_client, "segment"), (sealing, "sealed segment")):
+        segment, _, cursor = cursors[name].partition(" ")
+        scan = client.model(Everything).scan()
+        whole = [item.number for item in await scan.segment(int(segment), 2).all()]
+        assert [item.number for item in await scan.segment(int(segment), 2).after(cursor).all()] == whole[1:]
+        with pytest.raises(dynamoxy.InvalidCursorError):
+            await scan.segment(1 - int(segment), 2).after(cursor).page()
