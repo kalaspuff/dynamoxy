@@ -2634,7 +2634,10 @@ class Repository[M]:
                 }
                 if older and write.call is not None:
                     with contextlib.suppress(DynamoxyError):  # unless it stores that very value, as of changes()
-                        older &= schema.unsaved(instance, self._evaluate(state.last or {}, write.call[0]))
+                        if write.patch is not None:  # one that saves the whole item has no actions
+                            older = {name for name in older if _differs(kept[name], write.patch[0].get(name))}
+                        else:
+                            older &= schema.unsaved(instance, self._evaluate(state.last or {}, write.call[0]))
                 doubtful |= older
         doubtful &= schema.unsaved(instance, item)
         if doubtful:

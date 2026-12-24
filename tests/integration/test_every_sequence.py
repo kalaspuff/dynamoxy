@@ -51,6 +51,14 @@ class VersionedSheet(Model, table="versioned-sheets"):
     version: Attr[str] = dynamoxy.version()
 
 
+class RuledSheet(Sheet, table="ruled-sheets"):
+    """Its patches read, change and save the whole item (ADR 0057)."""
+
+    @dynamoxy.validator
+    def check(self) -> None:
+        assert self.clicks >= 0
+
+
 class NamedSheet(Model, table="named-sheets"):
     """Its puts are transactions, with the guard of its unique value."""
 
@@ -351,7 +359,7 @@ async def check(model: Any, start: str, sequences: Iterable[tuple[str, ...]]) ->
 
 
 STARTS = pytest.mark.parametrize("start", ["loaded", "created", "never loaded"])
-EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet])
+EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet, RuledSheet])
 
 
 @pytest.mark.timeout(600 if LENGTH > 2 else 120)

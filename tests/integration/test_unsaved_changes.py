@@ -700,3 +700,22 @@ async def test_an_update_whose_item_does_not_load_ends_the_change_that_it_replac
     await users.table.update(key, F("logins").set(2))
     await users.update(user, Profile.logins.add(1))
     assert (user.name, user.city, user.logins) == ("Grace", "Oslo", 3)
+
+
+async def test_a_save_after_a_cut_patch_that_saves_the_whole_item(client: dynamoxy.Client) -> None:
+    """Two updates were cut, and the later one sets what was assigned before it."""
+    await client.create_tables(RuledProfile)
+    users = client.model(RuledProfile)
+    user, cut = await created(users), Cut(client)
+    user.city = "Oslo"
+    await cut.after(users.update(user, RuledProfile.name.set("Grace")))
+    await cut.before(users.patch(user, {"city": "Rome"}, fields=["city"]))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="may have changed city"):
+        await users.save(user)
+    await users.refresh(user)
+    user.city = "Rome"
+    await cut.after(users.update(user, RuledProfile.name.set("Mary")))
+    await cut.before(users.patch(user, {"city": "Rome"}, fields=["city"]))
+    await users.save(user)  # the one that was cut stores that very value
+    now = await stored(users)
+    assert (now.name, now.city) == ("Mary", "Rome")
