@@ -204,7 +204,7 @@ def test_threads_that_use_a_new_model_at_once_share_one_schema(eager_threads: No
         assert found == [schema_of(model)] * 6
 
 
-async def test_values_that_another_thread_changes_while_they_are_written_are_stored_whole() -> None:
+async def test_values_that_another_thread_changes_while_they_are_written_are_stored_whole(eager_threads: None) -> None:
     # Without a GIL (PYTHON_GIL=0 on a free-threaded build) this raised a PanicException.
     client = testing.memory_client()
     table = client.table("thread-safety-values")
