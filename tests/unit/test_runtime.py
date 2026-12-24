@@ -205,7 +205,7 @@ async def test_a_call_cancelled_while_its_result_is_converted_drops_it(monkeypat
 
     async with testing.memory_client() as client:
         read = await large_page(client)
-        testing.inject_fault(client, operation="Query", latency=0.01)
+        testing.inject_fault(client, operation="Query", latency=0.05)
 
         async def query() -> Any:
             return await read()
@@ -252,12 +252,12 @@ def test_results_arriving_while_others_convert_add_no_second_chain_of_drains() -
             read = await large_page(client)
             core = await client._core()
             # Long enough that the call cannot finish when it is made (a Ready awaitable converts
-            # without the port): the timer of a slow machine may count 1 ms as elapsed at once.
-            testing.inject_fault(client, operation="Query", latency=0.01)
+            # without the port): a slow machine may count a few ms as elapsed at once.
+            testing.inject_fault(client, operation="Query", latency=0.05)
             page = read()
             # Small results that arrive (and wake the loop) while the page is converted.
             gets = []
-            for delay in range(12, 80, 2):
+            for delay in range(52, 120, 2):
                 testing.inject_fault(client, operation="GetItem", latency=delay / 1000)
                 gets.append(core.get_item(client.table("large").physical_name, key={"pk": "p", "n": 1}))
             return await asyncio.gather(page, *gets)
@@ -320,8 +320,8 @@ def test_what_a_signal_handler_raises_while_calls_are_answered_ends_the_loop(sch
         async with testing.memory_client() as client:
             table = await items_table(client)
             read = await large_page(client)
-            testing.inject_fault(client, operation="GetItem", latency=0.01, times=5)
-            testing.inject_fault(client, operation="Query", latency=0.01)
+            testing.inject_fault(client, operation="GetItem", latency=0.05, times=5)
+            testing.inject_fault(client, operation="Query", latency=0.05)
             calls = [asyncio.ensure_future(table.get({"pk": "a"})) for _ in range(5)]
             calls.append(asyncio.ensure_future(read()))
             await asyncio.sleep(0)
@@ -341,9 +341,104 @@ def test_what_a_signal_handler_raises_while_calls_are_answered_ends_the_loop(sch
     assert len(answers[5][0]["items"]) == 20_000
 
 
+@pytest.mark.parametrize("asked", ["cancelled", "remove_done_callback"])
+@pytest.mark.parametrize("raised", [SystemExit(7), KeyboardInterrupt()], ids=repr)
+def test_what_a_signal_handler_raises_in_a_future_of_a_call_ends_the_loop(asked: str, raised: BaseException) -> None:
+    """A handler may run in a future whose methods are Python: that was taken for "cancelled", and the call was lost."""
+    asks: list[str] = []
+
+    class Interrupted(asyncio.Future[Any]):
+        def interrupt(self, method: str) -> None:
+            if loop.interrupts and method == asked:
+                loop.interrupts = False
+                asks.append(method)
+                raise raised
+
+        @override
+        def cancelled(self) -> bool:
+            self.interrupt("cancelled")
+            return super().cancelled()
+
+        @override
+        def remove_done_callback(self, function: Any, /) -> int:
+            self.interrupt("remove_done_callback")
+            return super().remove_done_callback(function)
+
+    class InterruptedLoop(asyncio.SelectorEventLoop):
+        interrupts = own = False
+
+        @override
+        def create_future(self) -> asyncio.Future[Any]:
+            return Interrupted(loop=self) if self.own else super().create_future()
+
+    async def main() -> list[Any]:
+        async with testing.memory_client() as client:
+            table = await items_table(client)
+            testing.inject_fault(client, operation="GetItem", latency=0.05, times=3)
+            loop.own = True
+            calls = [asyncio.ensure_future(table.get({"pk": "a"})) for _ in range(3)]
+            await asyncio.sleep(0)
+            loop.own, loop.interrupts = False, True
+            return await asyncio.gather(*calls)
+
+    loop = InterruptedLoop()
+    try:
+        task = loop.create_task(main())
+        with pytest.raises(type(raised)):
+            loop.run_until_complete(asyncio.wait({task}, timeout=20))
+        assert asks == [asked]
+        loop.run_until_complete(asyncio.wait({task}, timeout=20))
+        assert task.done(), "a call was never answered"
+        assert [answer["n"] for answer in task.result()] == [1] * 3
+    finally:
+        loop.close()
+
+
+def test_a_cancelled_call_is_dropped_also_when_a_signal_handler_raises_then() -> None:
+    class Interrupted(asyncio.Future[Any]):
+        @override
+        def cancelled(self) -> bool:
+            if loop.interrupts:
+                loop.interrupts = False
+                raise SystemExit(7)
+            return super().cancelled()
+
+    class InterruptedLoop(asyncio.SelectorEventLoop):
+        interrupts = own = False
+
+        @override
+        def create_future(self) -> asyncio.Future[Any]:
+            return Interrupted(loop=self) if self.own else super().create_future()
+
+    async def main(client: dynamoxy.Client) -> None:
+        core = await client._core()
+        table = await items_table(client)
+        testing.inject_fault(client, operation="GetItem", latency=60.0)
+        loop.own = True
+        call = core.get_item(table.physical_name, key={"pk": "a"})
+        loop.own = False
+        await wait_until(lambda: client.metrics().in_flight == 1)
+        assert isinstance(call, Interrupted)
+        call.cancel()
+        loop.interrupts = True
+        await asyncio.sleep(10)
+
+    loop = InterruptedLoop()
+    client = testing.memory_client()
+    try:
+        with pytest.raises(SystemExit):
+            loop.run_until_complete(main(client))
+        loop.run_until_complete(wait_until(lambda: client.metrics().in_flight == 0))
+        loop.run_until_complete(client.close())
+    finally:
+        loop.close()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signal.setitimer()")
+@pytest.mark.timeout(60, method="thread")  # the test takes the timer that the limit uses otherwise
 def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting() -> None:
     """Its handler ran on entry to the loop's ``call_soon()``, which lost the wake-up of the call's task."""
+    handled = False
 
     class Timed(asyncio.Future[Any]):
         @override
@@ -361,30 +456,43 @@ def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting
             return Timed(loop=self) if self.arms else super().create_future()
 
     def leave(*_: object) -> None:
+        nonlocal handled
+        handled = True
         raise SystemExit(7)
 
     async def main() -> Any:
         async with testing.memory_client() as client:
             table = await items_table(client)
             await table.put({"pk": "big", "numbers": list(range(30_000))})
-            testing.inject_fault(client, operation="GetItem", latency=0.005)
+            testing.inject_fault(client, operation="GetItem", latency=0.05)
             loop.arms = True
             return await table.get({"pk": "big"})
 
-    loop = TimedLoop()
     before = signal.signal(signal.SIGALRM, leave)
     try:
-        task = loop.create_task(main())
-        with pytest.raises(SystemExit):
-            loop.run_until_complete(task)
-        loop.run_until_complete(asyncio.wait({task}, timeout=5))  # a lost wake-up leaves a task that no cancel ends
-        assert task.done()
-        answer = task.result()
+        for _ in range(50):  # a loaded machine may run the timer only once the answer is there
+            loop = TimedLoop()
+            try:
+                task = loop.create_task(main())
+                ended = False
+                try:
+                    loop.run_until_complete(task)
+                except SystemExit:
+                    ended = True
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                assert ended == handled, "what the handler raised was swallowed"
+                loop.run_until_complete(asyncio.wait({task}, timeout=5))  # no cancel ends a task that lost its wake-up
+                assert task.done()
+                answer = task.result()
+            finally:
+                loop.close()
+            assert len(answer["numbers"]) == 30_000
+            if handled:
+                break
+        assert handled
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
-        loop.close()
-    assert len(answer["numbers"]) == 30_000
 
 
 def test_loops_without_add_reader_are_woken_threadsafe() -> None:
