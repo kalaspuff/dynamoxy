@@ -30,7 +30,7 @@ apps) # 6 min: the six applications (type checkers, tests), then fuzzed with inj
   mkdir -p /tmp/fz/cs; cp $H/apps/*.py /tmp/fz/; [ -f $H/apps/cs/credential_sources.py ] && cp $H/apps/cs/credential_sources.py /tmp/fz/cs/; cd /tmp/fz
   printf '%s\n' "2-erase erase" "3-adopt adopt" "4-ecs payments" "5-workers workers" "6-stock stock" | xargs -P2 -L1 bash -c '[ -f fuzz_$1.py ] && echo "$0: $(timeout 100 /tmp/apps/$0/.venv/bin/python fuzz_$1.py $RANDOM 40 2>&1 | tail -3 | cut -c1-600)"'
   /tmp/apps/4-ecs/.venv/bin/python alerts_payments.py | cut -c1-200 ;;
-long) # 25 min: six state machines with 10,000 examples each, the differential test, 36,000 seeds of shared instances
+long) # 25 min (the differential test fails about once in 60,000 examples, see the issue "four rare differences"): six state machines with 10,000 examples each, the differential test, 36,000 seeds of shared instances
   clone /tmp/long; cd /tmp/long; export PYTHONPATH=/tmp/long/python; f=tests/integration/test_shared_instances.py
   sed -e 's/for seed in range(500):/for seed in range(10000, 18000):/' -e 's/for seed in range(block \* 250, (block + 1) \* 250):/for seed in range(20000 + block * 5000, 25000 + block * 5000):/' $f > tests/integration/test_shared_long.py
   python -m pytest -q --timeout=0 -n 3 --dist worksteal -p no:logging -p no:cacheprovider tests/integration/test_shared_long.py -k "undoes_none_or_is_refused or versioned_instance_is_undone" 2>&1 | tail -1
