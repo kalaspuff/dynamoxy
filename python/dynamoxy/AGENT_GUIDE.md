@@ -1138,7 +1138,8 @@ projects less than the models declare (`KEYS_ONLY`/`INCLUDE` where they expect `
 changes that table (create a new table or index and migrate). An index that projects more is
 fine. Local indexes can only be created with the table. DynamoDB allows one change of a table's
 TTL an hour (`ValidationError` otherwise, in tests too), `delete_table()` waits for an index
-being created first, and `restore_to()` without `at` restores the table as it was about five
+being created first, `enable_point_in_time_recovery()` and `create_backup()` wait up to five minutes
+until DynamoDB has backups of a new table, and `restore_to()` without `at` restores the table as it was about five
 minutes ago (the latest restorable time). In production, prefer
 infrastructure as code for tables and call `ensure_tables()` only in development and tests.
 

@@ -24,8 +24,8 @@ fn invalid(message: impl Into<String>) -> Error {
 ///
 /// So are the keys past 16 MB of returned items, and those past 1 MB of a partition in each
 /// [`BATCH_GET_GROUP`] of its keys. That limit counts whole items whatever the projection, the item
-/// that crosses it is returned, and each key left is charged as a missing item (measured in
-/// eu-north-1 on 2026-12-23, round 8, bg-*). DynamoDB leaves any of the keys, of whatever partition
+/// that reaches it is returned, and each key left is charged as a missing item (measured in
+/// eu-north-1 on 2026-12-23, round 8, bg-*; items of exactly 1 MiB reach it, 2026-12-24, batch_get). DynamoDB leaves any of the keys, of whatever partition
 /// key values share a storage partition; this backend leaves the last ones of each partition key
 /// value, so that tests get the same answer every time.
 pub fn batch_get_item(
@@ -91,7 +91,7 @@ pub fn batch_get_item(
                 read
             });
             if returned >= BATCH_GET_RESPONSE_LIMIT
-                || of_group.as_ref().is_some_and(|read| **read > BATCH_GET_PARTITION_LIMIT)
+                || of_group.as_ref().is_some_and(|read| **read >= BATCH_GET_PARTITION_LIMIT)
             {
                 meter.read(table_name, None, read_units(0, request.consistent_read));
                 output

@@ -134,6 +134,10 @@ needs `populate_by_name=True`: without it the model raises `TypeError` when it i
 | `TTL()` | the Time to Live attribute (epoch seconds), set like any field: `Annotated[datetime \| None, TTL()] = None` for items that may never expire, `Annotated[datetime, TTL()]` when every item must |
 | `UseCodec(codec)` | custom storage (`Annotated[X \| None, UseCodec(...)]` stays optional) |
 
+Write the markers at the outside of the annotation: `Annotated[str | None, dynamoxy.Unique()]`. One inside `| None`, a list or a `type`
+alias, two that contradict each other, and a `dynamoxy.field()` as the default would have no effect, and raise `TypeError`. So do `Unique()`,
+`CreatedAt()`, `UpdatedAt()`, `Version()`, `TTL()` and keys in a model that is nested in an item.
+
 Templated keys and derived fields are not the constructor's to set: declare them optional with a
 `None` default, and writes render them
 (`pk: Annotated[str | None, dynamoxy.PartitionKey(template="TENANT#{tenant_id}")] = None`,

@@ -384,6 +384,40 @@
       }
     },
     "sizes": {
+      "batch_too_large_then_twice": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size has exceeded the maximum allowed size"
+      },
+      "batch_twice_in_big_too_large_in_lsi": [
+        {
+          "code": "ValidationException",
+          "error": "ItemTooLargeError",
+          "message": "Item size has exceeded the maximum allowed size"
+        },
+        {
+          "code": "ValidationException",
+          "error": "ValidationError",
+          "message": "Provided list of item keys contains duplicates"
+        }
+      ],
+      "batch_twice_in_lsi_too_large_in_big": [
+        {
+          "code": "ValidationException",
+          "error": "ItemTooLargeError",
+          "message": "Item size has exceeded the maximum allowed size"
+        },
+        {
+          "code": "ValidationException",
+          "error": "ValidationError",
+          "message": "Provided list of item keys contains duplicates"
+        }
+      ],
+      "batch_twice_then_too_large": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Provided list of item keys contains duplicates"
+      },
       "local_index_put_204800": {
         "ok": true
       },
@@ -489,7 +523,17 @@
         "error": "ValidationError",
         "message": "Transaction request exceeds the 4MB transaction size limit"
       },
+      "payload_updates_delete_from_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
       "payload_updates_longer_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_placeholder": {
         "code": "ValidationException",
         "error": "ValidationError",
         "message": "Transaction request exceeds the 4MB transaction size limit"
@@ -509,6 +553,16 @@
         "error": "ValidationError",
         "message": "Transaction request exceeds the 4MB transaction size limit"
       },
+      "payload_updates_second_value": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_spaces": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
       "transact_get_10": {
         "ok": 10
       },
@@ -517,6 +571,16 @@
       },
       "update_charge_over_400kb": {
         "ok": true
+      },
+      "update_value_over_400kb_condition_fails": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size to update has exceeded the maximum allowed size"
+      },
+      "update_value_over_400kb_unused": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size to update has exceeded the maximum allowed size"
       }
     },
     "table_settings": {
@@ -622,6 +686,25 @@
         "ok": true
       },
       "reason_index_key_then_the_first": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "reason_index_key_update": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_index_key_update_then_another": {
+        "ok": true
+      },
+      "reason_index_key_update_then_the_first": {
         "code": "IdempotentParameterMismatchException",
         "error": "IdempotentParameterMismatchError",
         "message": "Specified idempotent token was used with different request parameters within the idempotency window"

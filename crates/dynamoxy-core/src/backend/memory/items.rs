@@ -445,9 +445,11 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         // a key attribute is refused bare (dynoxide-rs, src/actions/helpers.rs).
         crate::expr::validate_update(update, &[]).map_err(enveloped)?;
         validate_update_for(table, update)?;
-        // DynamoDB holds an update to 400 KB by what its request carries before it reads the item
-        // (captured by dynoxide-rs, src/actions/update_item.rs).
-        if update.request_charge() > MAX_ITEM_SIZE {
+        // DynamoDB refuses an update whose request writes more than 400 KB before it reads the item (captured
+        // by dynoxide-rs, src/actions/update_item.rs). Only the values count here: what it counted on top of them in
+        // October refused updates that it takes since (sizes.update_charge_over_400kb in docs/parity: a value of
+        // 409,580 bytes, whose item stays under 400 KB). The item's own size is checked once it is made.
+        if update.written_values_size() > MAX_ITEM_SIZE {
             return Err(Error::validation_exception(crate::error::UPDATE_SIZE_MESSAGE));
         }
     }

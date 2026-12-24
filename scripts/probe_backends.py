@@ -542,6 +542,24 @@ async def sizes(probe: Probe) -> None:
             f"payload_updates_plus_{label}",
             probe.call("transact_write_items", "TransactWriteItems", transact_items=[*updates(11), extra]),
         )
+    # Open after the run of 2026-12-24, which found that an expression counts as its text and its values: what the
+    # name behind a placeholder adds, spaces, and the values of a DELETE.
+    for label, expression, names, values in (
+        ("placeholder", "SET #f = :v", {"#f": "filler"}, {}),
+        ("spaces", "SET  filler  =  :v", None, {}),
+        ("second_value", "SET filler = :v, note = :w", None, {":w": "w"}),
+        ("delete_from_set", "SET filler = :v DELETE tags :s", None, {":s": {"abc"}}),
+    ):
+        operations = updates(11)
+        for operation in operations:
+            operation["update_expression"] = expression
+            operation["expression_attribute_values"] = {":v": filler, **values}
+            if names:
+                operation["expression_attribute_names"] = names
+        await probe.fact(
+            f"payload_updates_{label}",
+            probe.call("transact_write_items", "TransactWriteItems", transact_items=operations),
+        )
     await probe.fact(
         "payload_updates_10", probe.call("transact_write_items", "TransactWriteItems", transact_items=updates(10))
     )
@@ -565,6 +583,26 @@ async def sizes(probe: Probe) -> None:
             expression_attribute_values={":v": "c" * 409_580},
         ),
     )
+    # Open after the same run: whether a value over 400 KB that the item would not store is refused, and before the
+    # condition is.
+    for label, expression, condition in (
+        ("unused", "SET padded = if_not_exists(padded, :v)", None),
+        ("condition_fails", "SET added = :v", "attribute_not_exists(pk)"),
+    ):
+        if label == "unused":
+            await probe.call("put_item", "PutItem", table_name=big, item={"pk": "small", "sk": "00", "padded": "x"})
+        await probe.fact(
+            f"update_value_over_400kb_{label}",
+            probe.call(
+                "update_item",
+                "UpdateItem",
+                table_name=big,
+                key={"pk": "small", "sk": "00"},
+                update_expression=expression,
+                condition_expression=condition,
+                expression_attribute_values={":v": "c" * 409_700},
+            ),
+        )
     # Which mistake a batch with a key given twice and an item over 400 KB is refused for (#492).
     twice = [("delete", {"pk": "twice", "sk": "0"})] * 2
     large = [("put", sized(410_000, "large"))]
@@ -910,7 +948,13 @@ async def tokens(probe: Probe) -> None:
         "update_expression": "SET c = a + :one",
         "expression_attribute_values": {":one": 1},
     }
-    for label, items in (("index_key", put({"pk": "n", "gk": 1})), ("operand", [operand])):
+    # Open after the run of 2026-12-24: the same for an update that gives an index key the wrong type.
+    index_key = {**operand, "update_expression": "SET gk = :one"}
+    for label, items in (
+        ("index_key", put({"pk": "n", "gk": 1})),
+        ("operand", [operand]),
+        ("index_key_update", [index_key]),
+    ):
         token = uuid.uuid4().hex
         for step, sent in (("", items), ("_then_another", put({"pk": label})), ("_then_the_first", items)):
             await probe.fact(
@@ -922,7 +966,7 @@ async def tokens(probe: Probe) -> None:
 
 
 async def tokens_by_the_clock(probe: Probe) -> None:
-    """Open after round 8: whether another request that is refused for its token starts the ten minutes anew."""
+    """Whether another request that is refused for its token starts the ten minutes anew (no, 2026-12-24)."""
     table = await probe.table("clock", partition_key=("pk", "S"))
     name = table.physical_name
 
@@ -946,7 +990,7 @@ async def tokens_by_the_clock(probe: Probe) -> None:
 
 
 async def throttled_token(probe: Probe) -> None:
-    """Open after round 8: whether a transaction cancelled for throttling keeps its token."""
+    """Whether a transaction cancelled for throttling keeps its token (no, 2026-12-24)."""
     if probe.target != "aws":
         return  # nothing else throttles a table
     table = probe.client.table("throttled")
@@ -988,7 +1032,7 @@ async def throttled_token(probe: Probe) -> None:
 
 
 async def batch_get(probe: Probe) -> None:
-    """Open after round 8: what the keys cost that are left for 16 MB, and whether 1 MiB is over the 1 MB."""
+    """What the keys cost that are left (open), and whether 1 MiB reaches the 1 MB of a partition (it does)."""
     table = await probe.table("batch", partition_key=("pk", "S"), sort_key=("sk", "S"))
     name = table.physical_name
     gate = asyncio.Semaphore(4)
@@ -1028,6 +1072,7 @@ async def restore(probe: Probe) -> None:
     """Open after round 8: which writes a restore to a time after the latest restorable one holds."""
     table = await probe.table("recovery", partition_key=("pk", "S"))
     await table.put({"pk": "before", "at": 0})
+    # Waits until DynamoDB has backups of a new table, which it had not in the run of 2026-12-24.
     await table.enable_point_in_time_recovery()
     written = []
     for number in range(12):

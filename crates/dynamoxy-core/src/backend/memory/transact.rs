@@ -187,7 +187,7 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     let mut seen = BTreeSet::new();
     let mut parsed = Vec::with_capacity(input.transact_items.len());
     let (mut key_reasons, mut invalid_key) = (Vec::with_capacity(input.transact_items.len()), false);
-    let mut total_size = 0usize;
+    let (mut total_size, mut invalid_index_key) = (0usize, false);
     for operation in &input.transact_items {
         let target = operation.target();
         if matches!(operation, TransactWriteItem::ConditionCheck { .. }) && target.condition_expression.is_none() {
@@ -229,17 +229,23 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
                 }
             }
         }
-        // DynamoDB's payload size, from the request alone (measured, docs/parity): a put's item;
-        // an update's key, its request charge and 8 bytes; a delete's and a check's key; and each
-        // one's condition. Table names and placeholder names count nothing.
-        total_size += expressions.condition.as_ref().map_or(0, crate::expr::condition_charge);
+        // DynamoDB's payload size, from the request alone (measured in eu-north-1 on 2026-12-24,
+        // docs/parity): a put's item, another action's key, and of each expression its text as
+        // sent and every value as often as it is named. What a name behind a `#placeholder` adds is not known:
+        // it counts nothing here.
+        total_size += target.condition_expression.as_ref().map_or(0, String::len);
+        total_size += expressions.condition.as_ref().map_or(0, crate::expr::condition_values_size);
         total_size += match operation {
             TransactWriteItem::Put { item, .. } => item_size(item),
-            TransactWriteItem::Update { key, .. } => {
-                item_size(key) + expressions.update.as_ref().map_or(0, UpdateExpression::request_charge) + 8
+            TransactWriteItem::Update { key, update_expression, .. } => {
+                let values = expressions.update.as_ref().map_or(0, UpdateExpression::values_size);
+                item_size(key) + update_expression.len() + values
             }
             TransactWriteItem::ConditionCheck { key, .. } | TransactWriteItem::Delete { key, .. } => item_size(key),
         };
+        if let TransactWriteItem::Put { item, .. } = operation {
+            invalid_index_key |= table.indexes.iter().any(|index| index.check_item(item, false).is_err());
+        }
         invalid_key |= key.is_err();
         key_reasons.push(key_reason(key.as_ref().err()));
         if let Ok(key) = key
@@ -259,6 +265,11 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     if invalid_key {
         return Err(ServiceError::transaction_canceled(key_reasons).into());
     }
+    // An index key that a put gives the wrong type is refused before the token is looked at too, which stays unused,
+    // though the reasons of the other actions are given (measured in eu-north-1 on 2026-12-24,
+    // tokens.reason_index_key*; an operand of the wrong type uses the token, reason_operand*). An update of an index
+    // key was not asked: it uses the token here.
+    let token = token.filter(|_| !invalid_index_key);
     if let Some(token) = &token
         && let Some(sizes) = state.tokens.replayed(token, request_fingerprint, current)?
     {
