@@ -8,6 +8,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Performance
+
+- A transaction takes less time in Python, about 15% less when it saves five loaded instances and 4% to 6% less for two operations, and leaves nothing for the garbage collector to find.
+
 ## [0.10.0] - 2026-12-24
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
