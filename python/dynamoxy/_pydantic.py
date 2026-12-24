@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import re
 import types
 import typing
 import warnings
@@ -68,6 +69,7 @@ from dynamoxy.errors import FieldError
 from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy, state_of
 from dynamoxy.schema import (
     LIBRARY_BASES,
+    Constraints,
     FieldValue,
     ModelOptions,
     ModelSchema,
@@ -584,6 +586,45 @@ class _FieldValidator:
                     for problem in error.errors(include_url=False)
                 )
             ) from None
+
+    def limits(self) -> Constraints:
+        """The constraints that pydantic checks of every value of the field, where they are all that it does.
+
+        None when a validator or a setting may change the value after them, or assignments are not validated.
+        """
+        none = Constraints()
+        try:
+            node, fields, _ = _model_node(self.model)
+            schema = fields["fields"][self.name]["schema"]
+        except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+            return none
+        config = {**self.model.model_config, **(node.get("config") or {})}
+        changes = ("str_to_lower", "str_to_upper", "str_strip_whitespace")
+        if not config.get("validate_assignment") or any(map(config.get, changes)):
+            return none
+        while schema["type"] in ("default", "nullable"):
+            schema = schema["schema"]
+        given = {key: value for key, value in schema.items() if key in _LIMITS and value is not None}
+        if schema["type"] not in ("str", "int", "float", "decimal") or schema.keys() - given.keys() - _NO_CHANGE:
+            return none
+        pattern = given.pop("pattern", None)
+        # Pydantic searches for the pattern, with the syntax of Rust's regex: nested classes differ from Python's.
+        if isinstance(pattern, str) and config.get("regex_engine", "rust-regex") == "rust-regex":
+            whole = _WHOLE_PATTERN.fullmatch(pattern)
+            if whole is not None and _REPEATED_TWICE.search(pattern) is None:
+                given["pattern"] = whole[1]
+        return Constraints(**given)
+
+
+_LIMITS = frozenset({"min_length", "max_length", "pattern", "ge", "gt", "le", "lt"})
+#: Keys of a core schema that change no value.
+_NO_CHANGE = frozenset({"type", "strict", "metadata", "ref", "serialization", "max_digits", "decimal_places"})
+#: ``^...$`` of what Rust's syntax and Python's read alike: no alternatives, no class within a class, few escapes.
+_WHOLE_PATTERN = re.compile(
+    r"\^((?:\\[dDwW.\-+]|\[\^?(?:[^\]\[\\&~^-]|-(?!-)|\\[dDwW.\-])+\]|[^\\\[\]|()^$]|\((?:\?:)?|\))*)\$"
+)
+#: ``a?+``: any number of ``a`` in Rust's syntax, at most one in Python's.
+_REPEATED_TWICE = re.compile(r"[*+?}]\+")
 
 
 def _unchanged(value: Any) -> Any:

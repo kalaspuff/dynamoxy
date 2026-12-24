@@ -99,7 +99,7 @@ subclasses take `datetime_format` too.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
-| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument: an instance has it from its first write, and each write renders it again. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
+| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument: an instance has it from its first write, and each write renders it again. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them. As an index key or with `unique=True`, a template that can give two items one text raises `TypeError` (see [`KeyTemplate`](#keytemplate)) |
 | `from_key` | `False` | Read the field from the table's stored key, whose template has it ([guide](../guides/single-table-design.md#values-that-only-the-keys-hold)). `True`: writes do not store it, and conditions, filters, projections and updates of it raise `ValidationError`. `"if_missing"`: read from the key where an item lacks the attribute, and stored by writes of the whole item. Keys that could be taken apart in two ways raise `TypeError` when the class is defined |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
@@ -126,7 +126,7 @@ strings, numbers or bytes.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value (`lambda: uuid4().hex`) |
-| `template` | `None` | Build the key from other fields (`"CUSTOMER#{customer_id}"`, or a `KeyTemplate`; values hold none of its separators) |
+| `template` | `None` | Build the key from other fields (`"CUSTOMER#{customer_id}"`, or a [`KeyTemplate`](#keytemplate); values hold none of its separators, and no two items can get one key) |
 | `init` | `True` | For type checkers only |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored |
@@ -142,7 +142,7 @@ strings, numbers or bytes.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value |
-| `template` | `None` | Build the key from other fields (`"ORDER#{order_id}"`, or a `KeyTemplate`; values hold none of its separators) |
+| `template` | `None` | Build the key from other fields (`"ORDER#{order_id}"`, or a [`KeyTemplate`](#keytemplate); values hold none of its separators, and no two items can get one key) |
 | `init` | `True` | For type checkers only |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored |
@@ -151,6 +151,18 @@ strings, numbers or bytes.
 | `pattern` | `None` | Regular expression the value must match entirely |
 | `validators` | `()` | Callables `value -> value` raising `ValueError` |
 | `description` | `None` | Documentation of the field |
+
+## `KeyTemplate(...)`
+
+The `template=` of a field as an object, for the options below ([guide](../guides/single-table-design.md#separators-in-values)).
+A template of a table key, an index key or a `unique` value that can give two items one text raises `TypeError` when the
+model is first used ([ADR 0067](../adr/0067-a-key-says-its-values.md)).
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `template` | required | The text with its placeholders (`"ORDER#{order_id}"`, `"DAY#{at:%Y-%m-%d}"`) |
+| `allow_separators` | `()` | Fields whose text values may hold the template's separators |
+| `allow_ambiguous` | `False` | Accept a template that can give two items one key, for stored keys that have this form: the application keeps them apart |
 
 ## `created_at(...)`
 

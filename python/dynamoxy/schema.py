@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
+from dynamoxy._ambiguity import collision
 from dynamoxy._declarations import check_effects
 from dynamoxy._keyparsing import KeyFormError, KeyParser, reader, refusal
 from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
@@ -123,7 +124,13 @@ class KeyTemplate:
     values are refused with :class:`dynamoxy.ValidationError` wherever the field's values are
     checked (native models' constructors, writes, updates and keys), before any request. A layout whose values must
     hold a separator names their fields in ``allow_separators``
-    (``KeyTemplate("FILE#{path}", allow_separators=["path"])``) and takes on telling the values apart.
+    (``KeyTemplate("FILE#{path}", allow_separators=["path"])``).
+
+    A template of a key that can give two sets of values one key is refused with ``TypeError`` when the model is
+    first used: ``"T{tenant_id}U{user_id}"`` renders ``T1U1U1`` for tenant ``1`` with user ``1U1`` and for tenant
+    ``1U1`` with user ``1``. Put a separator between the values. Where stored keys have this form already,
+    ``KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous=True)`` keeps it, and the application tells the values
+    apart.
 
     A template is rendered. The fields declared with ``field(from_key=True)`` are also read back from the stored
     key, for items that hold the values in their keys only.
@@ -132,12 +139,13 @@ class KeyTemplate:
         template: The template, with placeholders naming fields (``{user_id}``) and an optional
             format spec (``{created_at:%Y-%m}``).
         allow_separators: Fields whose values may contain the template's separators.
+        allow_ambiguous: Accept the template as a key although two sets of values can have the same one.
 
     Raises:
         ValueError: The template is not valid, or ``allow_separators`` names a field it does not read.
     """
 
-    def __init__(self, template: str, *, allow_separators: Iterable[str] = ()) -> None:
+    def __init__(self, template: str, *, allow_separators: Iterable[str] = (), allow_ambiguous: bool = False) -> None:
         if not isinstance(template, str) or not template:
             raise ValueError("a key template is a non-empty string such as 'USER#{user_id}'")
         try:
@@ -162,6 +170,9 @@ class KeyTemplate:
                 f"key template {template!r}: allow_separators names {', '.join(unknown)}, which it does not read"
             )
         self.allow_separators: frozenset[str] = allowed
+        if not isinstance(allow_ambiguous, bool):
+            raise ValueError(f"key template {template!r}: allow_ambiguous is True or False, got {allow_ambiguous!r}")
+        self.allow_ambiguous: bool = allow_ambiguous
         self.separators: str = "".join(
             dict.fromkeys(char for literal, _, _ in parts for char in literal if not char.isalnum())
         )
@@ -305,9 +316,10 @@ class KeyTemplate:
         return problems
 
     def __repr__(self) -> str:
-        if self.allow_separators:
-            return f"KeyTemplate({self.template!r}, allow_separators={sorted(self.allow_separators)!r})"
-        return f"KeyTemplate({self.template!r})"
+        options = f", allow_separators={sorted(self.allow_separators)!r}" if self.allow_separators else ""
+        if self.allow_ambiguous:
+            options += ", allow_ambiguous=True"
+        return f"KeyTemplate({self.template!r}{options})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,6 +713,16 @@ class FieldSpec:
         A ``ttl()`` field holds the application's value, like any field.
         """
         return self.auto in _SET_ON_WRITES
+
+    def text_limits(self) -> Constraints:
+        """The constraints that hold for every value written, as the field itself declares them.
+
+        None with validators, which may change a value after it was checked.
+        """
+        if self.validators:
+            return Constraints()
+        declared: Callable[[], Constraints] | None = getattr(self.outside_validator, "limits", None)
+        return self.constraints if declared is None else declared()
 
     @property
     def settable_in_init(self) -> bool:
@@ -1317,8 +1339,49 @@ class ModelSchema:
         self.indexes: dict[str, IndexSpec] = {}
         for declaration in index_declarations:
             self._add_index(declaration)
+        if self.is_table:
+            self._refuse_ambiguous_keys()
         self.codecs: dict[str, Codec[Any]] = {spec.name: spec.codec for spec in fields}
         self._plan(fields)
+
+    def _refuse_ambiguous_keys(self) -> None:
+        """Refuses the templates of keys that two sets of values can render alike (ADR 0067).
+
+        Of the table's key, of an index, and of unique values, which are the keys of their guards. Others are only
+        stored: no item is found, kept out or replaced by their text.
+
+        Raises:
+            TypeError: The message has two such sets of values, and says what to do.
+        """
+        kinds = {spec.name: "key" for spec in self.key_fields()}
+        for index in self.indexes.values():
+            for spec in (index.partition_key, index.sort_key):
+                if spec is not None:
+                    kinds.setdefault(spec.name, f"key in the index {index.name!r}")
+        for spec in self.unique_fields:
+            kinds.setdefault(spec.name, "unique value")
+        for name, kind in kinds.items():
+            template = self.fields[name].template
+            if template is None or template.allow_ambiguous:
+                continue
+            found = collision(template, self.fields)
+            if found is None:
+                continue
+            example = ""
+            if found.text is not None:
+                one, other = (
+                    ", ".join(f"{field}={text!r}" for field, text in values.items()) for values in found.values
+                )
+                example = f": {found.text!r} is that of {one} and of {other}"
+            where = f"between {' and '.join(found.between)}" if found.between else "between any two values"
+            keep = copy.copy(template)
+            keep.allow_ambiguous = True
+            raise TypeError(
+                f"{self.model.__name__}.{name}: the template {template.template!r} can give two items the same "
+                f"{kind}{example}. Put a separator that neither value can hold (a character that is no letter or "
+                f"digit, such as '#') {where}. If stored items have keys of this form, which a separator would change, "
+                f"keep it with template={keep!r}, and make sure in your code that no two items get one key"
+            )
 
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""

@@ -57,6 +57,14 @@ class File(Model, table="files-301", entity="File"):
     color: Attr[Color] = field(default=Color.RED)
 
 
+class Seat(Model, table="seats-520"):
+    """A layout whose keys tell two sets of values apart by nothing, kept by name (ADR 0067)."""
+
+    pk: Attr[str] = partition_key(template=KeyTemplate("T{tenant}U{user}", allow_ambiguous=True))
+    tenant: Attr[str]
+    user: Attr[str]
+
+
 class Shop(Model, table="baskets-301", entity="Shop"):
     pk: Attr[str] = partition_key(template="SHOP#{shop_id}")
     sk: Attr[str] = sort_key(template="PROFILE")
@@ -245,3 +253,13 @@ def test_fits_takes_linear_time_on_values_that_do_not_fit() -> None:
     assert not template.fits("CODE#" + "#" * 200_000)  # the regular expression took minutes for 800
     assert KeyTemplate("A{a}A").fits("AA")
     assert not KeyTemplate("AB{a}BA").fits("ABA")
+
+
+async def test_a_template_kept_by_name_reads_and_writes_the_keys_it_has(client: dynamoxy.Client) -> None:
+    await client.create_tables(Seat)
+    seats = client.model(Seat)
+    await seats.put(Seat(tenant="1", user="2U3"))
+    assert await seats.exists(Seat.pk.eq("T1U2U3"))
+    # What the application takes on with allow_ambiguous=True, and what other templates are refused for.
+    other = await seats.get_or_raise(Seat.tenant.eq("1U2"), Seat.user.eq("3"))
+    assert (other.tenant, other.user) == ("1", "2U3")
