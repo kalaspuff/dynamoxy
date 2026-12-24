@@ -18,7 +18,7 @@
 #![no_main]
 
 use dynamoxy_core::expr::{
-    self, ExpressionInput, Names, Projector, Values, apply_update, condition_charge, condition_paths, evaluate,
+    self, ExpressionInput, Names, Projector, Values, apply_update, condition_paths, condition_values_size, evaluate,
     is_idempotent, key_condition, project, sort_key_matches, validate_update,
 };
 use dynamoxy_core::value::{Item, ValueType, item_size};
@@ -93,7 +93,7 @@ fn check(input: Input) {
         evaluate(condition, &item);
         evaluate(condition, &Item::new());
         condition_paths(condition);
-        condition_charge(condition);
+        condition_values_size(condition);
     }
     if let Some(condition) = &parsed.key_condition {
         match key_condition(condition, ("pk", ValueType::S), Some(("sk", ValueType::N))) {
