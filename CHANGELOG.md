@@ -10,6 +10,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Performance
 
+- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
 - `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` of 100 items.
 
 ## [0.10.0] - 2026-12-24
