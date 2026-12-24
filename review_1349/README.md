@@ -37,3 +37,7 @@ python findings/b_update_after_cut_save.py
 ```
 
 Known false alarms of `sequences.py`: a token used again after its call was answered, `crash KeyError` after a delete of an instance that was never loaded, and a cut `set()` followed by another writer's write (nothing can settle it, and it was never answered).
+
+## Changed conditions that no test noticed (`checks/mutants.py`, 50 of them, tests on the memory backend)
+
+By number: 0, 1, 3, 14, 15, 17, 26, 27, 29, 31, 34 to 39, 41, 42. `checks/survivors.py` runs this harness on them: 14 (a versioned put that was overtaken does not leave the instance behind) takes the findings of tasks with a `version()` from 6 to 44, and 15 (values that another answer gave count as changes) those without one from 52 to 99. The others changed nothing there either.

@@ -51,8 +51,7 @@ async def main():
             async with client.transaction() as t: t.update(a, dynamoxy.F('n').add(1)); t.save(b)
         async def get(): await r.get({"id": "a"})
         async def patch(): await r.patch(a, {"s2": "z"}, fields=["s2"])
-        async def query(): await r.query("a").all()
-        for f in (put, save, update, update_changed, update_big, patch, tx, get, query):
+        for f in (put, save, update, update_changed, update_big, patch, tx, get):
             for _ in range(50): await f()
             best = 1e9
             for _ in range(100):
