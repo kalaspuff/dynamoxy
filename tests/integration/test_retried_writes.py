@@ -1174,7 +1174,7 @@ async def test_a_patch_settles_a_cut_write_that_lands_at_any_time(
     assert stored.note == ("1" if applied else "0") if late.on_their_way else stored.note == "2"
     late.script = []
     await repository.save(memo)
-    assert (await repository.get_or_raise(model.memo_id.eq("m1"), consistent=True)).note == "2"
+    assert (await repository.get_or_raise({"memo_id": "m1"}, consistent=True)).note == "2"
 
 
 async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_them(client: dynamoxy.Client) -> None:

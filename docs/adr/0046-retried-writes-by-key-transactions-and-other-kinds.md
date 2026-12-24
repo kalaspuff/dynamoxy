@@ -1,7 +1,8 @@
 # 0046: Retried writes by key and transactions settle by an idempotency token; writes of one instance settle each other's
 
 Status: Accepted (amends [0044](0044-call-deadlines.md); amended by [0056](0056-what-a-used-token-says.md): DynamoDB keeps the
-token of a canceled transaction)
+token of a canceled transaction; what an instance holds once a write of it is settled, and when tasks share it, is now one rule:
+[0066](0066-an-instance-is-an-item-and-the-changes-on-top.md))
 
 ## Context
 
@@ -96,9 +97,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   settled and whose item is still stored.
 * Writes of an instance settle each other's, whatever their kind (the latest pending write that
   left the item as it is now):
-  * a `create()`, `put()` or `save()` that finds a pending `update()` applied makes the instance
-    what the update's answer would have made it (the item it left) with the fields changed since
-    the update was called on top, and writes that on the version the update stored (a `create()`
+  * a `create()`, `put()` or `save()` that finds a pending `update()` applied is made on the item that it left, with the
+    instance's changes on top (ADR 0066), and on the version the update stored (a `create()`
     only over the update's item). A `put()` (and a `save()` of a model without a version) of an
     instance with pending updates requires that the item holds none of their write ids, so that
     it settles them rather than replace what an update did with values that never saw it;
@@ -108,14 +108,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   `save()` of the values the instance held then, with the same condition) returns, and leaves the
   other pending writes pending, since they may still land. (The first version wrote a conditional
   `save()` again, whose condition its own first attempt had made false.)
-  Generally, settling a pending write makes the instance what that write's answer would have
-  made it, with the fields changed since it was called on top; for a `put()`/`save()` of the
-  values the instance still holds, that is the instance's values, as ADR 0044 had it. A settling
-  write that is cut in turn counts as called with the instance as it was before the call, which
-  it is restored to. Until the new write answers the instance stays as it was, and a cut leaves
-  both pending. The request of a cut write may still be on its way, and be applied on the item an
-  earlier pending write left just before the settling write: that one then fails its condition,
-  and the instance is put back as it was and settles the write that landed instead. A
+  Until the new write answers the instance stays as it was, and a cut leaves both pending. The request of a cut write may
+  still be on its way, and be applied on the item an earlier pending write left just before the settling write: that one then
+  fails its condition, and settles the write that landed instead. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
 * An `update(token=)` or `delete(token=)` of an instance settles its pending writes as the
@@ -149,50 +144,13 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
   write on top, and a hook that counts or appends stored its change twice).
-* Tasks may share an instance. The answer of a write ends the pending writes that it was planned with, and
-  not one that was cut meanwhile: that one stays pending, or its call made again would apply it twice. (The first
-  version forgot it.) An answer that comes late may give the instance an older item. For a model with a version, values and version therefore stay together: a
-  put or save that is answered after another task's read or update leaves the instance as that made it, and behind its item. A write is made
-  on top of an earlier cut one only while the instance holds what it held when that one was made, or that one's own
-  item; otherwise it is a version conflict. The same call made again still settles. A `refresh()` reads again
-  (up to 10 times) when another task wrote the instance meanwhile, and what is assigned after it is compared with what it read. Of two updates
-  that were both cut and applied, only the later one can be recognized by the item: a token is for that.
-* The answers of updates of a shared instance without a version (#484). One that comes after another write of the instance was answered is
-  compared with what the instance was planned from and holds now. It is taken as it is when it holds what changed since: it is the newer item.
-  Otherwise the instance takes over only the attributes that this update set. (The first version took every answer whole, so that the answer that
-  came last could be of the older item, and a `save()` undid an answered update.) When both changed one attribute to
-  different values, their order is unknown, and the instance is behind its item. `updated_at()`, the write id and rendered
-  attributes do not count, as every update sets them. The late answer of a `save()` is not compared: without a version, a save and another write at once are
-  two writers, of which the last one wins in the table as well.
-* What an update stores is only what it sets, so when a `put()` or `save()` finds a cut update applied, two kinds of values are put on top of the
-  item it left: those assigned since the update was called, and those assigned before it that differ from the item the instance was
-  read as. (The first version compared with the values at the call only: what was assigned before a cut update was dropped, and `save()`
-  answered as if it had stored it.) An update can also change a part of a value that was assigned or changed in place before it (a member of a map, an
-  element, an `add()` to a number): the instance shows one change, the item holds the other, and nothing tells what both make. The `save()` is
-  refused then, with nothing changed, until a `refresh()`. Merging them was not tried: it would need a rule for every action. With a version it is
-  also refused, as a conflict, when the instance was never loaded and holds assigned values: they were not made from the item that the update found. What a read or another task's answer gave the instance since is no change of the application's, and
-  is not put on top: it would take back what the update did. Without a version, nothing tells then whether the instance's values or the
-  item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
-  instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of
-  tasks that share instances, `run_shared` in `tests/hostile_workload.py`, found them.)
+* Tasks may share an instance, and answers may come in another order than the writes. What the instance holds then, which changes stay on
+  top of an item, and when it is behind it, is what ADR 0066 says. Of two updates that were both cut and applied, only the later one can be
+  recognized by the item: a token is for that.
 * A put of an instance (`create()`, `put()`, `save()`, alone or in a transaction) stores what the instance holds once its item is
   prepared, which is after its `before_save` hooks and the steps before it. When another task's answer or read replaced meanwhile what
   the application had assigned before the call, the put is refused before anything is sent, and the instance is behind its item: the put was answered before,
-  and stored nothing of the assignment. A value that a hook or a task assigned since is stored. An update still replaces what is assigned and not
-  being saved ([#505](https://github.com/kalaspuff/dynamoxy/issues/505)).
-* A cut write carries what the cut updates before it had set (`_WritePlan.settled`): the item shows only the last write, and a `save()`
-  that settles that one must not take the values that the instance still holds from before the others for changes. Whether an update that another
-  task made at the same time came before the last one, nothing tells, unless it was pending already when that one was planned: a `save()` that would
-  store an older value of what it set is refused. `tests/integration/test_every_sequence.py` compares all sequences of calls on one instance with a plain model of the item.
-* "The fields changed since it was called" compare with a deep copy of the instance's fields
-  taken when the write is kept pending, not on every call. A write alone keeps references to the
-  values it was called with (cheap) and copies, as its call ends, the value it was called with
-  for a field assigned while it was in flight (another task that shares the instance, a
-  `before_*` hook), so that the assignment counts as a change since, and the current value for
-  the others; a list, set or dict changed in place while the write was in flight counts as part
-  of the write. A write of a transaction copies them when it is planned, since the application
-  may change the instance before the commit. Copying on every write cost 140-220 µs per write of
-  a model with large lists and maps (9-25% of the write on the in-memory backend).
+  and stored nothing of the assignment. A value that a hook or a task assigned since is stored.
 
 ## Consequences
 

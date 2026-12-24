@@ -33,7 +33,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    form: `users.patch(key, body.model_dump(exclude_unset=True), fields=[User.name, ...])`, never
    `setattr()`/`getattr()` over request names (`upsert=`/`token=` raise `TypeError` for models with `before_save` hooks or
    rules of the whole item, whose patches are a `save()` of the item as read). Only what changed on a loaded instance:
-   `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update).
+   `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update). An `update()` leaves what was assigned to other
+   fields unsaved in the instance (`save()` stores it), and refuses to `add()` to a value that was assigned and not saved.
 5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,
    never `scan()` on request paths. Give keys as values of fields
    (`users.get(User.user_id.eq("u1"))`, which type checkers check), or of the fields key templates

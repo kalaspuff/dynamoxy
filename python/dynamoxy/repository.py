@@ -1020,7 +1020,8 @@ class Repository[M]:
 
         A loaded instance reloads the item it was loaded from, also when a key field changed. After
         a consistent read (the default), the writes of the instance that were cut after they were
-        sent are no longer pending: the instance holds what they did. It also ends the refusal of
+        sent are no longer pending: the instance holds what they did. (The next put still looks for an update whose
+        request arrives after the read.) What was changed in the instance and not saved is gone. It also ends the refusal of
         ``save()``, ``put()`` and batch puts after a write that was applied and could not be read
         back. ``consistent=False`` does neither: such a read may predate those writes. When another
         task writes the instance meanwhile, the item is read again.
@@ -3516,10 +3517,13 @@ class Repository[M]:
     ) -> M:
         """Changes attributes in place and returns the new state.
 
-        ``target`` is an instance (refreshed in place, which replaces what was assigned to it and not
-        saved: save it first, or assign afterwards; its version is checked for versioned models) or a
-        key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several
+        ``target`` is an instance (its version is checked for versioned models) or a key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several
         fields, a stored key, or a dict of key field values (``{"customer_id": "c1", "order_id": "o1"}``).
+
+        An instance becomes the item as stored, in place. What was assigned to its other fields and not saved stays
+        on top, for the next ``save()``. Of a field that was assigned as well, an action that replaces the value wins,
+        and one that depends on the stored value (``add()``, ``append()``, a nested path) is refused before the update
+        is sent: ``save()`` first, or ``refresh()``, which drops unsaved changes (ADR 0066).
 
         With ``upsert=True`` a missing item is created. It is completed like a constructed
         instance: untouched fields get their defaults (or the instance's values) with
@@ -3549,7 +3553,9 @@ class Repository[M]:
             ItemNotFoundError: The item does not exist (unless ``upsert``).
             VersionConflictError: The instance's version is stale.
             ConditionalCheckFailedError: ``condition`` did not hold; or, with ``upsert``, the item of a
-                loaded instance is gone, and the actions do not set all its unique values.
+                loaded instance is gone, and the actions do not set all its unique values. Or an action changes a
+                part of a value that was changed in the instance and not saved (a ``VersionConflictError`` for
+                versioned models).
             UniqueConstraintError: A new unique value is taken.
             ValueError: An action targets a key, immutable or derived attribute (or a field a
                 key template uses), a unique attribute is set with something other than a plain

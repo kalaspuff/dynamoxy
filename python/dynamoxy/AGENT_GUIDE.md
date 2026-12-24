@@ -710,8 +710,10 @@ Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, 
 nothing for `None` and empty sets). `remove()` of a field with a default stores no attribute, and
 the item reads back the default; fields without one refuse it. Numbers are checked against the field
 (`User.visits.increment(0.5)` raises `ValidationError`). Updates refresh the instance in place
-with the stored result, which replaces what was assigned and not saved (`user.name = "x"` before
-`users.update(user, ...)` is gone without an error: save first, or assign afterwards; another task's `save(user)` that still waits in a `before_save` hook or transaction is refused as a conflict: `refresh()`), and re-render templated attributes whose fields change, `updated_at` and
+with the stored result. What was assigned to other fields and not saved stays on top (`user.name = "x"` before
+`users.update(user, User.visits.add(1))`: the item gets the visit, and the next `users.save(user)` the name). Of a field that was assigned
+too, `set()`, `remove()` and `patch()` win, and `add()`, `append()` or a nested path raise `ConditionalCheckFailedError`
+(`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. Updates re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
 fields a key template uses. Keys can be stored keys or field values
 (`devices.update({"device_id": uuid}, ...)`).
@@ -1619,7 +1621,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
   instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
-  condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
+  condition too) returns without applying it twice, another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
   An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next `create()`, `put()`,

@@ -359,19 +359,18 @@ cancelled call leaves depends on when it was cut:
   is consistent either way: an item and its unique guards are written in one transaction, so a
   guard never stays without its item, nor an item without its guards. The instance still holds
   its old version, but its write stays pending on it, and the instance's next write settles it
-  ([ADR 0044](../adr/0044-call-deadlines.md), [ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)):
+  ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md), [ADR 0066](../adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)):
   when that write's condition fails on the item the pending write left (its write id included;
   another writer's write that kept the id is still a conflict), the pending write was applied,
-  and the instance becomes what its answer would have made it (`request.outcome_settled`). Then
+  and its answer has come now (`request.outcome_settled`). Then
   a `create()` of the same values returns as created, a `save()`/`put()` of the same values with
   the same condition returns as saved, and the same `update()` (actions and
-  condition) returns without applying its actions twice; any other write is made on that item:
-  a `save()`/`put()` writes the item the earlier write left with the fields you changed since
-  you called it on top (after an `update()`, also those you had assigned before it and not saved; refused with `ConditionalCheckFailedError` until a `refresh()`
-  when the update changed a part of such a value: a member of the map, an element of the list, an `add()` to the number), on the version it stored, another update
-  applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
-  delete returns as deleted. Until that write answers, the instance stays as it was before the
-  call: if it is cut again, the instance keeps its old version, and its next write settles
+  condition) returns without applying its actions twice. Any other write is made on the item that the earlier one left:
+  a `save()`/`put()` writes that item with [your other changes](writing-data.md#unsaved-changes-and-updates) on top, on the version it stored, another update
+  applies on top, and a `delete()` deletes it. A `save()`/`put()` whose values were not made from the item that a cut update left
+  (the instance was never read, or its item was deleted since) is refused with `ConditionalCheckFailedError` until a `refresh()`,
+  if it would undo a part of that update. A `delete()` that finds the item gone after a cut
+  delete returns as deleted. A call that is refused or cut again leaves the instance as it was, and its next write settles
   again. An instance keeps its last 20 pending writes. When that many were cut in a row, and the oldest is an
   `update()` or a `patch()`, the next `create()`, `put()`, `save()`, `update()` or `patch()` is refused before it is
   sent, with `ConditionalCheckFailedError` (`VersionConflictError` for a model with a `version()`): forgetting that
@@ -432,12 +431,12 @@ it will, so three things can happen without an error. A `version()` prevents the
 
 **Two tasks that write one instance at once** are two writers. Each write that was cut stays pending, but only the one
 that was stored last can be recognized: when both of two `update()` calls were cut and applied, the earlier one counts twice
-when it is made again. Give each a `token=`, write by key, or put both into one `update()`. An `update()`
-or `refresh()` of one task replaces what another assigned to the instance and did not save yet, and may be answered after that other task's `save()`.
-The next write of an instance with a `version()` is then refused with `VersionConflictError`.
+when it is made again. Give each a `token=`, write by key, or put both into one `update()`. The answer of one task's write gives the instance
+its item, and what another task assigned stays on top, as after a write of its own. A `refresh()` of one task drops what another assigned and did not save yet.
 A `save()`, `put()` or `create()` that was called already, alone or in a transaction, and still waits for a `before_save` hook or for
 the steps before it, is refused then, as it would store nothing of what was replaced: `ConditionalCheckFailedError`, or
-`VersionConflictError` with a `version()`, before anything is sent. The instance refuses to be saved until a `refresh()`: make the change
+`VersionConflictError` with a `version()`, before anything is sent. So it is when another task's `update()` set the same field meanwhile.
+The instance refuses to be saved until a `refresh()`: make the change
 again after it. Batch puts do not check this.
 
 Without a version, updates of different attributes at once are safe: `asyncio.gather()` of two `update()` calls and then a `save()` undoes neither,

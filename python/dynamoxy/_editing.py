@@ -107,7 +107,7 @@ class Unchanged(Condition):
         return same, tuple(part for part in parts if part is not same)
 
     def follow(self, item: dict[str, Any]) -> None:
-        """A hook wrote or read the item through the instance, which holds ``item`` now: the save is a change of that."""
+        """A hook wrote or read the item through the instance, which holds ``item`` now: the save changes that."""
         self.before = self.item = self.edit.item = item
         self.unread = True
 

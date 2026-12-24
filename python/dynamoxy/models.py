@@ -1136,6 +1136,8 @@ class _Persistence:
     ) -> Self:
         """Applies update actions atomically and refreshes the instance (``repository.update``).
 
+        What was assigned to other fields and not saved stays in the instance, for the next ``save()``.
+
         ``token`` is an idempotency key of the application's: the update with the same token again
         is not applied twice (``repository.update``).
 
@@ -1146,7 +1148,8 @@ class _Persistence:
         Raises:
             ItemNotFoundError: The item no longer exists (unless ``upsert``).
             VersionConflictError: The item changed since it was loaded (versioned models).
-            ConditionalCheckFailedError: ``condition`` did not hold.
+            ConditionalCheckFailedError: ``condition`` did not hold, or an action changes a part of a value that was
+                changed in the instance and not saved (a ``VersionConflictError`` for versioned models).
             ValueError: An action targets a key, immutable or derived attribute, or the key of
                 the instance changed since it was loaded (see ``update``).
             RuntimeError: The instance is not bound to a repository, and no client is set.
@@ -1316,7 +1319,8 @@ class _Persistence:
     async def refresh(self, *, consistent: bool = True) -> Self:
         """Reloads the instance in place from DynamoDB (``repository.refresh``).
 
-        It reloads the item it was loaded from, also when a key field changed since.
+        It reloads the item it was loaded from, also when a key field changed since. What was changed in the
+        instance and not saved is gone.
 
         Raises:
             ItemNotFoundError: The item no longer exists.

@@ -13,8 +13,8 @@
 | `delete_many(items_or_keys)` | removes each, as `delete()` | reports the items it could not delete (`ItemsNotDeletedError`) | many items of a model with unique fields |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
-and refresh the instance from DynamoDB's response. An answered `update()` or `patch()` of an instance replaces what you assigned to it and did not save,
-without an error: `save()` first, or assign afterwards.
+and refresh the instance from DynamoDB's response. After a write, an instance shows the stored item, with the
+changes on top that the write did not store ([Unsaved changes and updates](#unsaved-changes-and-updates)).
 
 A write of an instance that was loaded (read or written by dynamoxy) keeps what it was loaded
 with:
@@ -230,6 +230,31 @@ a condition that says the rule (`Event.end.set(end), condition=Event.start <= en
 `update()` of an instance checks its version (for versioned models) and refreshes it; `update()` of
 a key (`User.user_id.eq("u1")`) only needs the key, so it suits hot counters. Keys can also be given
 as field values: `devices.update({"device_id": device_uuid}, ...)`.
+
+### Unsaved changes and updates
+
+After a write, an instance shows the item as stored, with the changes of yours on top that the write did not store.
+A `save()` or `put()` stores all of the instance. An `update()` or `patch()` stores what its actions name, and what you
+assigned to other fields stays in the instance, for the next `save()`:
+
+```python
+user.name = "Ada Lovelace"
+await users.update(user, User.visits.add(1))    # stores the visit, not the name
+assert dynamoxy.changes(user)                   # the name is still a change
+await users.save(user)                          # stores it
+```
+
+This holds for `update(token=...)` and for the updates of a transaction too. When you assigned a field that the update changes as well:
+
+- **An action that replaces the value wins**: `set(value)`, `remove()` and every field of a `patch()`. The update came after the
+  assignment.
+- **An action that depends on the stored value is refused** before anything is sent: `add()`, `increment()`, `append()`, a member of a
+  map or document. The item would hold one of the two changes, and the instance the other. The error is a `ConditionalCheckFailedError`
+  (`VersionConflictError` with a `version()`) and names the field: `save()` the instance first, or `refresh()` it to drop your change. Nothing is refused when
+  the instance already holds what the update makes of the stored value.
+
+A `refresh()` drops your changes: the instance is the stored item then. An instance that you made yourself and never wrote or read, such as
+`User(user_id="u1", ...)`, has no item to compare with. It is an address for `update()`, whose answer replaces all of it.
 
 ## Partial updates from a dict
 
