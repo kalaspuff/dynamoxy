@@ -1108,16 +1108,80 @@ async def test_an_update_found_stored_does_not_take_back_what_another_task_was_a
 
 
 @pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("between", [None, 9])
+async def test_a_save_after_two_cut_updates_stores_neither_ones_older_value(
+    client: dynamoxy.Client, between: int | None
+) -> None:
+    """The second settles the first, and is what the save() finds: it still knows what the first one set."""
+    tallies = client.model(Tally)
+    await tallies.create(Tally(tally_id="t1"))
+    tally = Tally(tally_id="t1", clicks=5)
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.clicks.set(3))
+    if between is not None:
+        tally.clicks = between
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.views.add(1))
+    remove()
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 3 if between is None else between)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("last", [by_update, by_token, by_transaction])
+async def test_a_save_after_two_updates_at_once_that_were_cut_replaces_neither(
+    client: dynamoxy.Client, last: Write
+) -> None:
+    """The item shows the last of them only, which knows nothing of the other: the save() would undo that one."""
+    tallies = client.model(Tally)
+    await tallies.create(Tally(tally_id="t1"))
+    tally = Tally(tally_id="t1", clicks=7)
+    planned, go = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if asyncio.current_task() is waiting:
+            planned.set()
+            await go.wait()
+        response = await call_next(request)
+        if request.operation in {"UpdateItem", "TransactWriteItems"}:
+            raise asyncio.CancelledError
+        return response
+
+    remove = client.use(middleware)
+    waiting = asyncio.ensure_future(last(client, tallies, tally))
+    await asyncio.wait_for(planned.wait(), 10)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.clicks.set(3))
+    go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    remove()
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="changed a part of clicks"):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert (tally.views, tally.clicks) == (1, 3)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("clicks", [0, 7])
 async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_applications(
-    client: dynamoxy.Client,
+    client: dynamoxy.Client, clicks: int
 ) -> None:
     """A call that settles an earlier write gives the instance its item, and takes it back when it is refused itself.
 
-    A write of another task planned in between took those values for the instance's own.
+    A write of another task planned in between took those values for the instance's own. When that write changed a
+    part of a value that the instance was made with, nothing tells whether it was assigned before or since.
     """
     tallies = client.model(Tally)
     await tallies.create(Tally(tally_id="t1", clicks=5))
-    tally = Tally(tally_id="t1")  # never loaded: its clicks are the default
+    tally = Tally(tally_id="t1", clicks=clicks)  # never loaded: its clicks are the default, or its own
     cut, settled, planned, go = True, asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
@@ -1135,7 +1199,7 @@ async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_ap
 
     async def write() -> None:
         async with client.transaction() as tx:
-            tx.update(tally, Tally.views.add(4))
+            tx.update(tally, Tally.clicks.add(4) if clicks else Tally.views.add(4))
 
     refused: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
     remove = client.use(middleware)
@@ -1154,9 +1218,13 @@ async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_ap
     with pytest.raises(asyncio.CancelledError):
         await writing
     remove()
-    await tallies.save(tally)
+    if clicks:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="changed a part of clicks"):
+            await tallies.save(tally)
+    else:
+        await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
-    assert (stored.views, stored.clicks) == (5, 6)
+    assert (stored.views, stored.clicks) == ((1, 10) if clicks else (5, 6))
 
 
 async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_saw_the_item(

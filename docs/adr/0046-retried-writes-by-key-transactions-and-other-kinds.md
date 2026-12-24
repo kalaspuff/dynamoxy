@@ -174,6 +174,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
   instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of
   tasks that share instances, `run_shared` in `tests/hostile_workload.py`, found them.)
+* A cut write carries what the cut updates before it had set (`_WritePlan.settled`): the item shows only the last write, and a `save()`
+  that settles that one must not take the values that the instance still holds from before the others for changes. Whether an update that another
+  task made at the same time came before the last one, nothing tells, unless it was pending already when that one was planned: a `save()` that would
+  store an older value of what it set is refused. `tests/integration/test_every_sequence.py` compares all sequences of calls on one instance with a plain model of the item.
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
   values it was called with (cheap) and copies, as its call ends, the value it was called with

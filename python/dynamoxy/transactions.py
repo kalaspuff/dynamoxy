@@ -475,7 +475,7 @@ class Transaction:
                 since = [
                     write
                     for write in owner_state.pending or ()
-                    if not any(write is one for one in (*plan.known, *kept)) and not write.is_same(plan)
+                    if not any(write is one for one in (*(plan.known or ()), *kept)) and not write.is_same(plan)
                 ]
                 # Its write is applied: what else it was planned with is settled or not stored. What is kept stays
                 # in the list while the item is read back: another task may make its cut write again meanwhile.
@@ -537,7 +537,8 @@ class Transaction:
             # guards): it is only finalized.
             plans.append(planned)
             state = planned.repository.schema.state(planned.owner) if planned.owner is not None else None
-            planned.known = list(state.pending or ()) if state is not None else []
+            if planned.known is None:  # else as it was planned, before what it read
+                planned.known = list(state.pending or ()) if state is not None else []
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
