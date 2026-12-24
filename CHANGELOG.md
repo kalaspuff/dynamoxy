@@ -18,7 +18,7 @@ It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 ### Upgrading to 0.10.0
 
 These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
-No migration is needed: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
+No migration is needed, but for the keys that the next list names last: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
 were read by each other, and both can work on one table while you deploy, or roll back.
 
 #### What changes in 0.10.0 without an error
@@ -41,6 +41,13 @@ were read by each other, and both can work on one table while you deploy, or rol
   - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
     the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
     the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
+- **Two kinds of values in a key template render another key**, so `get()` does not find an item that 0.9.1 stored under the old one:
+  - A `timedelta`, in a process that lowered `decimal.getcontext().prec`: at 6 digits, `partition_key(template="EVERY#{every}")` gave
+    `EVERY#3.45600E+7` for 400 days and 5 seconds, and gives `EVERY#34560005` now, as any other process always did.
+  - A `Decimal` of a subclass whose own `__str__` writes another number, such as a rounded one.
+
+  If you have such keys, find their items with a query or a scan, `create()` each under its new key and delete the old one, once no 0.9.1
+  process writes them any more. A process that has neither needs nothing here.
 
 #### Before the deploy of 0.10.0
 
