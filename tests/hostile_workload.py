@@ -2013,7 +2013,7 @@ class SharedRound:
             if write.kind in self.UPDATES:
                 if write.name in self.held(holder):
                     holder.entries.add(write.name)
-                elif call.alone and not state.behind and self.kept(call, holder.number, starts):
+                elif call.alone and not state.behind and self.kept(call, holder.number):
                     self.problem(f"{write} was answered, and its instance does not hold it")
             else:
                 mark = f"mark{write.task}"
@@ -2028,10 +2028,10 @@ class SharedRound:
         holder.entries &= set(self.held(holder))
         holder.marks = {name: min(mark, getattr(holder.instance, name)) for name, mark in holder.marks.items()}
 
-    def kept(self, call: Try, number: int, starts: list[int]) -> bool:
-        """Whether no one took back what ``call`` wrote since: any read of the item holds it."""
-        since = [call.write.name in self.entries(item) for item in self.history[number][starts[number] :]]
-        return any(since) and all(since[since.index(True) :])
+    def kept(self, call: Try, number: int) -> bool:
+        """Whether no one took back what ``call`` wrote since it was applied: any read of the item holds it."""
+        held = [call.write.name in self.entries(item) for item in self.history[number]]
+        return any(held) and all(held[held.index(True) :])
 
     def held(self, holder: Holder) -> list[str]:
         board = holder.instance
