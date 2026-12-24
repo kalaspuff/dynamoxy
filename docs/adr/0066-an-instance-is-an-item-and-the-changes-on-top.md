@@ -101,8 +101,8 @@ and tries those of three with another writer's change between them,
   update stores the allowed ones, and a field masked for display. A later `save()` of the instance stores them. The upgrade notes name both.
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
   maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, an `update()`
-  takes 10 to 15% longer than before (54 instead of 47 µs, with a `version()` and times 68 instead of 62), up to 20% beside an unsaved change, and a
-  `patch()` 10 to 13%. `put()`, `save()` and reads take as long as before, and a transaction 1 to 9% less.
+  takes 9 to 20% longer than before (58 instead of 49 µs, with a `version()` and times 70 instead of 64), up to 22% beside an unsaved change, and a
+  `patch()` 10 to 19%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before, and a transaction up to 7% less.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
