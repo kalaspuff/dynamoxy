@@ -1716,12 +1716,13 @@ class Repository[M]:
         values = dict(instance.__dict__) if schema._dict_backed else schema.values(instance)
         return (None, values, None, None) if state is None else (state.reads, values, state.last, state.made)
 
-    def _refuse_replaced(self, instance: M, operation: str, held: _Held) -> None:
+    def _refuse_replaced(self, instance: M, operation: str, held: _Held, edited: Unchanged | None = None) -> None:
         """Refuses to write ``instance`` when another task's answer replaced what was assigned to it before the call.
 
         ``held`` is what it held at the call, which waited since: for a ``before_save`` hook, or for the steps of the
         transaction before this one. The write would be answered though it stores nothing of these values (#505).
-        What a hook or a task assigned since, in place of them, is the application's own.
+        What a hook or a task assigned since, in place of them, is the application's own. ``edited``: it is the save of
+        a patch() or rewrite(), whose instance is its own: only a hook replaced the values, and nothing is behind.
 
         Raises:
             ConditionalCheckFailedError: An assigned value is gone (with a version a ``VersionConflictError``). The
@@ -1739,13 +1740,16 @@ class Repository[M]:
         names = sorted(name for name in lost if _differs(called[name], now[name]))
         if not names:
             return
-        self._fall_behind(instance)
+        if edited is None:
+            self._fall_behind(instance)
+        else:
+            edited.refused = True
         raise self._not_sent(
             instance,
             operation,
-            f"while it waited, another task's update() or refresh() of this instance replaced what was assigned to "
-            f"{', '.join(names)}, so that it would not be stored: refresh() the instance, change it again and "
-            "repeat this",
+            "while it waited, an update() or refresh() of this instance (of another task, or of a before_save hook) "
+            f"replaced what was assigned to {', '.join(names)}, so that it would not be stored: refresh() the "
+            "instance, change it again and repeat this",
         )
 
     def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
@@ -1986,7 +1990,7 @@ class Repository[M]:
             if not hooked and hooks.has("before_save", type(instance)):
                 held = self._held(instance)
                 await hooks.run("before_save", instance, self._context(mode))
-                self._refuse_replaced(instance, f"{mode}()", held)
+                self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
             # Before any other await: with the values it stores.
             planned_on, fell = (state.reads, state.fell) if state is not None else (None, None)

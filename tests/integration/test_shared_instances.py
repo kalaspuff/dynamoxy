@@ -1915,3 +1915,42 @@ async def test_a_cut_settling_leaves_no_version_of_a_batch_put_that_was_deleted_
     with pytest.raises(asyncio.CancelledError):
         await saving
     assert (tally.clicks, tally.version) == (0, before)
+
+
+@pytest.mark.parametrize("call", ["patch", "rewrite"])
+@pytest.mark.parametrize("hooked", ["refresh", "update"])
+@pytest.mark.parametrize("model", [Waiting, VersionedWaiting])
+async def test_a_patch_or_rewrite_whose_change_its_hook_replaced_is_not_counted_as_written(
+    client: dynamoxy.Client, model: Any, hooked: str, call: str
+) -> None:
+    """A ``before_save`` hook reads the instance again, and what the call changed is gone: nothing was sent."""
+    await client.create_tables(model)
+    notes = dynamoxy.Repository(client, model)
+    note = await notes.create(model(note_id="b"))
+
+    async def hook(instance: Any, _context: Any) -> None:
+        if hooked == "refresh":
+            await notes.refresh(instance)
+        else:
+            await notes.update(instance, model.log.append(["x"]))
+
+    client.hook("before_save", model)(hook)
+    if call == "patch":
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="replaced what was assigned to mark"):
+            await notes.patch(note, {"mark": 8}, fields=["mark"])
+        state = notes.schema.state(note)
+        assert state is not None
+        assert not state.behind
+        assert note.mark == 0
+    else:
+        errors: list[Exception] = []
+        result = await notes.rewrite(assign_eight, on_error=lambda error, _: errors.append(error))
+        assert (result.written, result.failed) == (0, 1)
+        assert "replaced what was assigned to mark" in str(errors[0])
+    stored = await notes.get_or_raise(model.note_id.eq("b"))
+    assert (stored.mark, stored.log) == (0, ["x"] if hooked == "update" else [])  # the hook ran once
+
+
+def assign_eight(note: Any) -> Any:
+    note.mark = 8
+    return note
