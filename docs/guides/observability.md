@@ -135,7 +135,8 @@ Metrics:
 `TransactGetItems`, PartiQL `SELECT`s); writes, PartiQL ones included, record none. Capacity of PartiQL statements counts
 as reads for `SELECT` and as writes otherwise, also when DynamoDB reports only a total. A
 call that is cancelled (`asyncio.timeout()` around it, a client that went away) carries `asyncio.CancelledError` by its name as `error.type`: on its span, without the status
-`ERROR`, in its metrics and in `collect()` records, which count one attempt, as nobody waited to learn more; it emits no `operation.failed`. A
+`ERROR`, in its metrics and in `collect()` records, which count one attempt, as nobody waited to learn more; it emits no `operation.failed`.
+Requests that dynamoxy cancels itself, as a read with `prefetch()` or `segments()` has all it needs, are not reported. A
 managed batch that leaves items unprocessed (`UnprocessedItemsError`) is a
 failed operation: its span has status `ERROR`, its metrics carry `error.type`, and it emits
 `operation.failed`.

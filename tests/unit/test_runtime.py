@@ -526,7 +526,10 @@ def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting
                 f"the caller waits for good after a signal in {where}"
             )
             late.append(where if ended else f"{where}, which swallowed it")
-            assert len(late) < 10, f"every handler ran only after the answer was given: {late}"
+            assert len(late) < 10, (
+                "no handler ran before the answer woke its caller. If each interrupted call_soon(), the bridge "
+                f"is at fault, and not a loaded machine: {late}"
+            )
         else:
             pytest.fail(f"no signal arrived while an answer was built (too late: {late})")
     finally:
