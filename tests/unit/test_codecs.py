@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import decimal
 import enum
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, override
 
 import pydantic
 import pytest
@@ -15,8 +16,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import dynamoxy
-from dynamoxy import codecs
-from dynamoxy._utils import number_text
+from dynamoxy import _core, codecs
+from dynamoxy._utils import number_text, stored_identity
 from dynamoxy.codecs import DateTimeCodec, DecimalCodec, IntCodec, resolve_codec
 
 
@@ -631,3 +632,149 @@ def test_a_duck_typed_codec_of_an_earlier_version_encodes_paths_into_optional_ma
 
     assert Labelled.labels["x"].shown() == "labels.<key>"
     assert Labelled.notes["x"].shown() == "notes.<key>"  # type: ignore[index]
+
+
+# ---- every value reads back as it was held ----------------------------------------------------
+
+
+class Rate(enum.Enum):
+    """Members whose values read back in another form: a float as a Decimal, a tuple as a list."""
+
+    TENTH = 0.1
+    THIRD = 1 / 3
+    HUGE = 1.2345678901234567e30
+    PAIR = (1, 0.1)
+    WHOLE = 2
+    YES = True
+    TEXT = "text"
+    BYTES = b"bytes"
+    MAP = {"a": (1,)}  # noqa: RUF012 - a member
+
+
+class Money(Decimal):
+    """A number that writes itself rounded and with a currency."""
+
+    @override
+    def __str__(self) -> str:
+        return f"{float(self):.1f} EUR"
+
+    @override
+    def __format__(self, specifier: str, context: Any = None, /) -> str:
+        return str(self)
+
+
+class Switch(enum.Enum):
+    OFF = None
+    ON = "on"
+
+
+NUMBERS = st.builds(
+    lambda sign, digits, exponent: Decimal(f"{sign}{digits}E{exponent}"),
+    st.sampled_from(["", "-"]),
+    st.integers(min_value=1, max_value=10**38 - 1),
+    st.integers(min_value=-130, max_value=87),
+)
+FLOATS = st.floats(allow_nan=False, allow_infinity=False, min_value=-1e125, max_value=1e125).filter(
+    lambda number: number == 0 or abs(number) > 1e-129
+)
+ZONES = st.integers(min_value=-1439, max_value=1439).map(lambda minutes: timezone(timedelta(minutes=minutes)))
+MOMENTS = st.datetimes(min_value=datetime(2, 1, 1), max_value=datetime(9998, 1, 1), timezones=ZONES)
+EPOCH = Annotated[datetime, codecs.UseCodec(DateTimeCodec("epoch"))]
+EPOCH_MS = Annotated[datetime, codecs.UseCodec(DateTimeCodec("epoch_ms"))]
+SCALARS: dict[Any, st.SearchStrategy[Any]] = {
+    str: st.text(st.characters(exclude_categories=["Cs"])),
+    int: st.integers(min_value=-(10**38) + 1, max_value=10**38 - 1),
+    float: FLOATS,
+    Decimal: NUMBERS | NUMBERS.map(Money),
+    bool: st.booleans(),
+    bytes: st.binary(),
+    datetime: MOMENTS,
+    Annotated[datetime, codecs.UseCodec(DateTimeCodec("iso_z"))]: MOMENTS,
+    EPOCH: MOMENTS,
+    EPOCH_MS: MOMENTS,
+    date: st.dates(),
+    timedelta: st.timedeltas(),
+    uuid.UUID: st.uuids(),
+    Rate: st.sampled_from(Rate),
+    Color: st.sampled_from(Color),
+    Level: st.sampled_from(Level),
+    Literal["a", 1, True, b"x"]: st.sampled_from(["a", 1, True, b"x"]),
+}
+CONTEXTS = [
+    decimal.Context(prec=3),
+    decimal.Context(prec=3, rounding=decimal.ROUND_UP, capitals=0),
+    decimal.Context(prec=3, Emin=-5, Emax=5, clamp=1, traps=[decimal.Inexact, decimal.Rounded, decimal.Subnormal]),
+]
+
+
+@given(st.data())
+def test_every_value_reads_back_as_it_was_held(data: st.DataObject) -> None:
+    """Through the native module, and whatever the application's decimal context is."""
+    annotation, values = data.draw(st.sampled_from(list(SCALARS.items())))
+    shape = data.draw(st.sampled_from(["value", "optional", "list", "tuple", "set", "dict", "nested"]))
+    if shape == "optional":
+        annotation, values = annotation | None, values
+    elif shape == "list":
+        annotation, values = list[annotation], st.lists(values, max_size=4)
+    elif shape == "tuple":
+        annotation, values = tuple[annotation, ...], st.lists(values, max_size=4).map(tuple)
+    elif shape == "set" and resolve_codec(annotation).key_type() in ("S", "N", "B"):
+        annotation, values = set[annotation], st.sets(values, min_size=1, max_size=4)
+    elif shape == "dict":
+        annotation, values = dict[str, annotation], st.dictionaries(SCALARS[str], values, max_size=4)
+    elif shape == "nested":
+        annotation = dict[str, list[annotation | None]]
+        values = st.dictionaries(SCALARS[str], st.lists(st.none() | values, max_size=3), max_size=3)
+    value = data.draw(values)
+    codec = resolve_codec(annotation)
+    with decimal.localcontext(data.draw(st.sampled_from(CONTEXTS))):
+        held = codec.validate(value)
+        stored = _core.value_to_wire(codec.encode(held))
+        read = codec.decode(_core.value_from_wire(stored))
+        again = _core.value_to_wire(codec.encode(read))
+    assert read == held
+    assert type(read) is type(held)
+    assert stored_identity(_core.value_from_wire(again)) == stored_identity(_core.value_from_wire(stored))
+
+
+@pytest.mark.parametrize("context", CONTEXTS)
+def test_the_applications_decimal_context_changes_no_stored_or_read_duration(context: decimal.Context) -> None:
+    held = timedelta(days=400, seconds=5, microseconds=7)
+    seconds = codecs.DateTimeCodec("epoch")
+    with decimal.localcontext(context):
+        assert _core.value_to_wire(resolve_codec(timedelta).encode(held)) == {"N": "34560005.000007"}
+        assert resolve_codec(timedelta).decode(Decimal("34560005.000007")) == held
+        assert seconds.decode(Decimal("1767225600.5")) == datetime(2026, 1, 1, 0, 0, 0, 500_000, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("annotation", [Decimal, Any, int | Decimal])
+def test_a_decimal_subclass_is_stored_as_its_number(annotation: Any) -> None:
+    held = resolve_codec(annotation).validate(Money("1.005"))
+    assert type(held) is Decimal
+    assert held == Decimal("1.005")
+    assert _core.value_to_wire(held) == {"N": "1.005"}
+    assert _core.value_to_wire([Money("1.005"), {"a": Money("2.55")}]) == {
+        "L": [{"N": "1.005"}, {"M": {"a": {"N": "2.55"}}}]
+    }
+    assert number_text(Money("1.005")) == "1.005"
+
+
+def test_an_enum_whose_members_are_stored_alike_is_refused() -> None:
+    twins = enum.Enum("twins", {"FIRST": (1, 2), "SECOND": [1, 2]})
+    with pytest.raises(TypeError, match="members FIRST and SECOND alike"):
+        resolve_codec(twins)
+
+
+def test_an_optional_enum_refuses_the_member_that_would_read_back_as_none() -> None:
+    codec = resolve_codec(Switch | None)
+    assert codec.validate(None) is None
+    assert codec.validate(Switch.ON) is Switch.ON
+    with pytest.raises(ValueError, match=r"Switch\.OFF has the value None"):
+        codec.validate(Switch.OFF)
+
+
+def test_a_released_memoryview_is_a_validation_error() -> None:
+    view = memoryview(b"x")
+    view.release()
+    with pytest.raises(dynamoxy.ValidationError, match="the memoryview cannot be read"):
+        _core.value_to_wire(view)

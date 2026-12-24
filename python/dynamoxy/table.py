@@ -1137,7 +1137,10 @@ class Table:
             BackupError: Point-in-time recovery is not enabled, ``at`` is before the
                 earliest restorable time or in the future (``InvalidRestoreTimeException``), or the
                 target exists.
+            ValueError: ``at`` has no time zone: the wrong hours could be restored without an error.
         """
+        if at is not None and at.utcoffset() is None:
+            raise ValueError("restore_to() needs a datetime with a time zone for at=, such as datetime.now(UTC)")
         target_name = self.client.table_name(target)
         output = await self.client.call(
             "restore_table_to_point_in_time",

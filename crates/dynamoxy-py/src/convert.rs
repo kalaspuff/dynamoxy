@@ -201,9 +201,10 @@ fn to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResu
         return Ok(AttributeValue::B(bytes.to_vec()));
     }
     if value.is_instance_of::<PyMemoryView>() {
-        return Ok(AttributeValue::B(
-            value.call_method0(intern!(py, "tobytes"))?.cast::<PyBytes>()?.as_bytes().to_vec(),
-        ));
+        let bytes = value.call_method0(intern!(py, "tobytes")).map_err(|error| {
+            ValidationError::new_err(format!("{path}: the memoryview cannot be read: {}", error.value(py)))
+        })?;
+        return Ok(AttributeValue::B(bytes.cast::<PyBytes>()?.as_bytes().to_vec()));
     }
     if value.is_instance(decimal_type(py)?)? {
         return decimal(value, path);
@@ -236,8 +237,9 @@ fn to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResu
 /// (`NaN`, `sNaN`, `Infinity`, never in the text of a finite one), which saves calling
 /// `is_finite()`.
 fn decimal(value: &Bound<'_, PyAny>, path: &ValuePath<'_>) -> PyResult<AttributeValue> {
-    let text = value.str()?;
-    let text = text.to_cow()?;
+    // A subclass may write itself otherwise (rounded, with a currency): Decimal's own text is the number.
+    let text = decimal_type(value.py())?.call_method1(intern!(value.py(), "__str__"), (value,))?;
+    let text = text.cast::<PyString>()?.to_cow()?;
     if text.bytes().any(|byte| byte == b'N' || byte == b'I') {
         // A NaN may carry digits (NaN123), as many as whoever made it likes.
         let text = text.trim_end_matches(|char: char| char.is_ascii_digit());

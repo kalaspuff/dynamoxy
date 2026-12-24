@@ -51,10 +51,10 @@ import uuid
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
-from dynamoxy._utils import number_out_of_range, shown_name
+from dynamoxy._utils import number_out_of_range, shown_name, stored_identity
 from dynamoxy.errors import ValidationError, validation_error
 
 if TYPE_CHECKING:
@@ -176,6 +176,19 @@ def _type_error(expected: str, value: Any) -> ValueError:
 # may also hold ``float``s and other ``int`` and ``str`` subclasses.
 
 
+#: What dynamoxy calculates with. The application's own context may round to a few digits, or trap that it did.
+_EXACT = Context(prec=200)
+
+
+def _microseconds(value: float | Decimal, unit: int) -> int:
+    """A stored number of units of ``unit`` microseconds, rounded to whole ones."""
+    number = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
+    problem = number_out_of_range(number) if number.is_finite() else "not a finite number"
+    if problem is not None:
+        raise ValueError(problem)
+    return round(_EXACT.multiply(number, Decimal(unit)))
+
+
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
@@ -225,13 +238,15 @@ def _decode_bool(value: Any) -> bool:
 
 
 def _plain(value: Any) -> Any:
-    """``value`` as the exact ``str`` or ``int`` it is (a member of a ``(str, Enum)``, ...)."""
+    """``value`` as the exact ``str``, ``int`` or ``Decimal`` it is (a member of a ``(str, Enum)``, ...)."""
     if isinstance(value, bool):
         return value
     if isinstance(value, str) and value.__class__ is not str:
         return str.__str__(value)
     if isinstance(value, int) and value.__class__ is not int:
         return int.__int__(value)
+    if isinstance(value, Decimal) and value.__class__ is not Decimal:
+        return Decimal(value)
     return value
 
 
@@ -317,7 +332,7 @@ class DecimalCodec(Codec[Decimal]):
         if isinstance(value, bool):
             raise _type_error("Decimal", value)
         if isinstance(value, Decimal):
-            result = value
+            result = value if type(value) is Decimal else Decimal(value)  # a subclass's own text is not the number
         elif isinstance(value, int):
             result = Decimal(value)
         elif isinstance(value, float):
@@ -402,6 +417,7 @@ _DATETIME_FORMATS: tuple[DateTimeFormat, ...] = typing.get_args(DateTimeFormat._
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SECOND = timedelta(seconds=1)
+_MICROSECOND = timedelta(microseconds=1)
 _MILLISECOND = timedelta(milliseconds=1)
 
 
@@ -494,9 +510,8 @@ class DateTimeCodec(Codec[datetime]):
         if self.format in ("iso", "iso_z") or not _is_number(value):
             raise _type_error("ISO 8601 text" if self.format in ("iso", "iso_z") else "a number or text", value)
         # Python keeps microseconds: finer fractions that other writers store are rounded.
-        scale = 1_000 if self.format == "epoch_ms" else 1_000_000
-        number = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
-        return _EPOCH + timedelta(microseconds=round(number * scale))
+        unit = 1_000 if self.format == "epoch_ms" else 1_000_000
+        return _EPOCH + timedelta(microseconds=_microseconds(value, unit))
 
     @override
     def describe(self) -> str:
@@ -546,15 +561,16 @@ class TimedeltaCodec(Codec[timedelta]):
 
     @override
     def encode(self, value: timedelta) -> Decimal:
-        return Decimal(value.days * 86_400 + value.seconds) + Decimal(value.microseconds) / 1_000_000
+        if not value.microseconds:
+            return Decimal(value.days * 86_400 + value.seconds)
+        return Decimal(f"{value // _MICROSECOND}E-6")  # exact: a constructor knows no context
 
     @override
     def decode(self, value: Any) -> timedelta:
         if not _is_number(value):
             raise _type_error("a number", value)
         # Exact (a float loses microseconds of long durations); finer fractions are rounded.
-        seconds = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
-        return timedelta(microseconds=round(seconds * 1_000_000))
+        return timedelta(microseconds=_microseconds(value, 1_000_000))
 
     @override
     def describe(self) -> str:
@@ -594,11 +610,33 @@ class UUIDCodec(Codec[uuid.UUID]):
         return "UUID"
 
 
+def _enum_identity(value: Any) -> Any:
+    """What tells the stored values of members apart: ``True`` is no ``1``."""
+    return (isinstance(value, bool), stored_identity(value))
+
+
 class EnumCodec[E: enum.Enum](Codec[E]):
-    """An ``Enum`` member as its value (``S`` for text values, ``N`` for numbers)."""
+    """An ``Enum`` member as its value (``S`` for text values, ``N`` for numbers).
+
+    Raises:
+        TypeError: DynamoDB stores the values of two members alike (``0.1`` and ``Decimal("0.1")``).
+    """
 
     def __init__(self, enum_type: type[E]) -> None:
         self.enum_type = enum_type
+        # A value may read back in another form: a float as a Decimal, a tuple as a list.
+        self._stored: dict[Any, E] = {}
+        for member in enum_type:
+            try:
+                stored = _enum_identity(member.value)
+                other = self._stored.setdefault(stored, member)
+            except (TypeError, ValueError):  # a value that cannot be stored
+                continue
+            if other is not member:
+                raise TypeError(
+                    f"cannot store {enum_type.__name__}: DynamoDB stores the values of its members {other.name} and "
+                    f"{member.name} alike, and a read could not tell which it was"
+                )
         values = [member.value for member in enum_type]
         if values and all(isinstance(value, str) for value in values):
             self._dynamo_type: str | None = "S"
@@ -642,6 +680,11 @@ class EnumCodec[E: enum.Enum](Codec[E]):
             value = _decode_int(value)
         elif self._dynamo_type == "S":
             value = _decode_str(value)
+        else:
+            try:
+                return self._stored[_enum_identity(value)]
+            except (KeyError, TypeError, ValueError):
+                pass  # the class may know the value itself: a combination of flags, _missing_()
         member = self.enum_type(value)
         # `True == 1`: a stored boolean only reads as a member whose value is a boolean.
         if isinstance(value, bool) != isinstance(member.value, bool):
@@ -1000,6 +1043,8 @@ class OptionalCodec[T](Codec[T | None]):
 
     def __init__(self, inner: Codec[T]) -> None:
         self.inner = inner
+        members = inner.enum_type if isinstance(inner, EnumCodec) else ()
+        self._none_member = next((member for member in members if member.value is None), None)
 
     @property
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
@@ -1008,7 +1053,12 @@ class OptionalCodec[T](Codec[T | None]):
 
     @override
     def validate(self, value: Any) -> T | None:
-        return None if value is None else self.inner.validate(value)
+        if value is None:
+            return None
+        result = self.inner.validate(value)
+        if self._none_member is not None and result is self._none_member:
+            raise ValueError(f"{result} has the value None, which would read back as None and not as the member")
+        return result
 
     @override
     def encode(self, value: T | None) -> Any:
