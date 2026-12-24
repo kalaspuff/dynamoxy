@@ -21,7 +21,7 @@ instance as it was then: twice the CPU of `batch_put()` (53 µs an item against 
 * **The instance** gets its times, version and stored copy when the write is answered, if it still has that key. What was
   assigned since stays, and counts as an unsaved change. An instance whose key changed is left as it is.
 * **Reuse.** The answer of a flush makes an instance a stored one, whose key cannot change. So that the loop works across flushes, a
-  `put()` of an instance that a batch writer wrote last, and whose key changed since, starts a new item: `created_at()`, `updated_at()` and `version()` start
+  `put()` of an instance that only batch writers wrote, and whose key changed since, starts a new item: `created_at()`, `updated_at()` and `version()` start
   empty again. One that was read, or written in another way, is refused as everywhere (`ValueError`).
 * **Pending writes** ([ADR 0046](0046-retried-writes-by-key-transactions-and-other-kinds.md)): none, as before. The writes of a cut flush stay in the queue, those that
   `UnprocessedItemsError` reports leave it, and neither touches the instance.

@@ -457,7 +457,7 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   can be put for many items (`event.seq = n; await batch.put(event)`), and its `after_save` hooks are given each item as
   written. What you assign after `put()` is not written: after the flush it is an unsaved change of the
   instance, which `save()` or `update(event, *dynamoxy.changes(event))` stores. `before_delete` hooks run in `delete()`.
-  An instance that was read, or written other than by a batch writer, keeps its key: for another item, put a `copy()`.
+  An instance that was ever read, or written other than by a batch writer, keeps its key: for another item, put a `copy()`.
 - A queued put is left out when the same instance was written since, by a `save()`, `put()`, `update()` or `delete()` that was
   answered: it is older. Writes of the item through another instance or by key do not hold it back: the flush replaces what they did.
 - A full queue holds the encoded items besides your instances: `flush_size` times 400 KB at most (40 MB by default),

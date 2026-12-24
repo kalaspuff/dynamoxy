@@ -34,7 +34,7 @@ import copy
 import itertools
 from typing import TYPE_CHECKING, Any, Self, overload
 
-from dynamoxy._utils import request_identity, stored_identity
+from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
@@ -138,16 +138,21 @@ class _Write:
         before = state.wrote if state is not None else None
         values = dict(self.values)
         earlier = before.values if isinstance(before, _Flushed) else {}
+        # An instance that was read, or written in another way, keeps its key.
+        stored = state.stored if state is not None else None
+        reusable = stored is None or (isinstance(before, _Flushed) and before.reusable and stored is before.item)
         for name, held in self.held.items():
             value = schema.adapter.get(instance, name)
-            if value is not held and value != held and value is not earlier.get(name):
+            if value is not held and value != held and value is not earlier.get(name, MISSING):
                 del values[name]
         if self.kind == "put":
             repository._apply(instance, values, self.item, planned_on=self.reads)
         else:
             repository._apply(instance, values, None)
         if state is not None and (before is self.wrote or isinstance(before, _Flushed)):
-            state.wrote = _Flushed(writer, state.stored if self.kind == "put" else self.item, values)
+            item = state.stored if self.kind == "put" else self.item
+            # With what earlier flushes gave it: only the first one of an item sets created_at.
+            state.wrote = _Flushed(writer, item, {**earlier, **values}, reusable=reusable)
         elif state is not None:
             state.wrote = before  # a later write of its own, which also replaces what is queued still
 
@@ -165,12 +170,13 @@ class _Write:
 class _Flushed:
     """What a flush made of an instance (``ModelState.wrote``)."""
 
-    __slots__ = ("item", "values", "writer")
+    __slots__ = ("item", "reusable", "values", "writer")
 
-    def __init__(self, writer: BatchWriter, item: Any, values: dict[str, Any]) -> None:
+    def __init__(self, writer: BatchWriter, item: Any, values: dict[str, Any], *, reusable: bool) -> None:
         self.writer = writer
         self.item = item  # the state's stored item then, or the key of a deleted one
         self.values = values
+        self.reusable = reusable  # whether only batch writers wrote it, so that it may be put for another item
 
 
 def _flushed_by(state: ModelState, writer: BatchWriter) -> _Flushed | None:
@@ -187,7 +193,9 @@ def _start_over(repository: Repository[Any], instance: Any) -> None:
     schema = repository.schema
     state = schema.state(instance)
     flushed = state.wrote if state is not None else None
-    if state is None or not isinstance(flushed, _Flushed) or state.stored is not flushed.item or state.behind:
+    if state is None or not isinstance(flushed, _Flushed) or not flushed.reusable:
+        return
+    if state.stored is not flushed.item or state.behind:
         return
     try:
         if schema.addresses(flushed.item, schema.key_of(instance)) is not None:
@@ -196,7 +204,7 @@ def _start_over(repository: Repository[Any], instance: Any) -> None:
         pass
     state.stored = None
     for name in schema._automatic:
-        if schema.adapter.get(instance, name) is flushed.values.get(name):
+        if schema.adapter.get(instance, name) is flushed.values.get(name, MISSING):
             schema.adapter.set(instance, name, None)
 
 

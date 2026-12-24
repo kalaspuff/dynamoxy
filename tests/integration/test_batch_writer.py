@@ -294,6 +294,7 @@ class PydanticReading(dynamoxy.PydanticModel, table="batch-writer-pydantic"):
     seq: Annotated[int, dynamoxy.SortKey()]
     value: int = 0
     tags: list[str] = Field(default_factory=list)
+    expires_at: Annotated[datetime | None, dynamoxy.TTL()] = None
     created_at: Annotated[datetime | None, dynamoxy.CreatedAt()] = None
     version: Annotated[str | None, dynamoxy.Version()] = None
 
@@ -326,7 +327,7 @@ async def test_one_instance_is_put_for_several_items(
     assert [(item["seq"], item["value"]) for item in items] == [(seq, seq * 10 + hooked) for seq in range(30)]
     assert [len(item["tags"]) for item in items] == list(range(1, 31))
     assert len({item["version"] for item in items}) == 30
-    assert len({item["created_at"] for item in items}) > 1, "each item has its own"
+    assert all(item["created_at"] == item.get("updated_at", item["created_at"]) for item in items), "its own times"
     if hooked:
         assert sorted(saved) == [(seq, seq * 10 + 1, True) for seq in range(30)], "each hook has the item written"
     reused.value = 5
@@ -348,6 +349,60 @@ async def test_an_instance_that_was_read_is_not_put_under_another_key(client: dy
     reading.seq = 2
     with pytest.raises(ValueError, match="cannot change keys"):  # read since the flush
         await batch.put(reading)
+
+
+@pytest.mark.parametrize("how", ["read", "created", "read between the put and the flush"])
+async def test_a_flush_does_not_let_an_instance_that_was_read_change_its_key(client: dynamoxy.Client, how: str) -> None:
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    reading = await readings.create(Reading(sensor="s", seq=1))
+    if how == "read":
+        reading = await readings.get_or_raise(Reading.sensor.eq("s"), Reading.seq.eq(1), consistent=True)
+    elif how != "created":
+        reading = Reading(sensor="s", seq=1)
+    batch = client.batch_writer()
+    for _ in range(2):
+        await batch.put(reading)
+        if how == "read between the put and the flush":
+            await readings.refresh(reading)
+        await batch.flush()
+        await readings.refresh(reading)
+        await batch.put(reading)
+        await batch.flush()
+    reading.seq = 2
+    with pytest.raises(ValueError, match="cannot change keys"):
+        await batch.put(reading)
+    assert [item["seq"] for item in await raw(client, Reading)] == [1]
+
+
+async def test_an_item_does_not_get_the_times_of_one_that_was_flushed_twice(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    reading = Reading(sensor="s", seq=1)
+    batch = client.batch_writer()
+    for _ in range(2):
+        await batch.put(reading)
+        await batch.flush()
+    first = reading.created_at
+    assert first is not None
+    await asyncio.sleep(0.02)  # longer than a tick of Windows' clock
+    reading.seq = 2
+    await batch.put(reading)
+    await batch.flush()
+    one, two = await raw(client, Reading)
+    assert Reading.from_item(one).created_at == first
+    assert two["created_at"] == two["updated_at"] != one["created_at"]
+
+
+async def test_none_assigned_after_a_put_stays_an_unsaved_change(client: dynamoxy.Client) -> None:
+    await client.create_tables(PydanticReading)
+    when = datetime(2030, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
+    reading = PydanticReading(sensor="s", seq=1, expires_at=when)
+    batch = client.batch_writer()
+    await batch.put(reading)
+    reading.expires_at = None
+    await batch.flush()
+    assert reading.expires_at is None
+    assert len(dynamoxy.changes(reading)) == 1
 
 
 async def test_what_changed_since_a_put_is_an_unsaved_change(client: dynamoxy.Client) -> None:
