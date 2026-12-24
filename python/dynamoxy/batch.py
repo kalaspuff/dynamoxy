@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
+from dynamoxy.repository import _Basis
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -58,14 +59,13 @@ class _Write:
     """A queued put or delete, as it will be sent."""
 
     __slots__ = (
-        "fell",
+        "basis",
         "held",
         "identity",
         "instance",
         "item",
         "kind",
         "number",
-        "reads",
         "repository",
         "table",
         "values",
@@ -83,8 +83,7 @@ class _Write:
         # instance held in those of these fields that the application may assign.
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
-        self.reads: Any = None  # ModelState.reads when it was queued
-        self.fell: object = None  # ModelState.fell then
+        self.basis: Any = None  # the _Basis of a put as it was queued
         self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
@@ -93,7 +92,8 @@ class _Write:
         self.repository, self.instance = repository, instance
         if state is not None:
             state.puts += self.kind == "put"
-            self.reads, self.fell, self.number = state.reads, state.fell, state.puts
+            self.basis, self.number = _Basis(state), state.puts
+            self.basis.item = self.item
         return self
 
     @property
@@ -165,7 +165,7 @@ class _Write:
         if state is not None:
             state.note_write(self.item, self.number - (self.kind == "put"))  # the puts before it are older
         if self.kind == "put":
-            repository._apply(instance, values, self.item, planned_on=self.reads, fell=self.fell)
+            repository._apply(instance, values, self.item, self.basis)
         else:
             repository._apply(instance, values, None)
         if state is not None:

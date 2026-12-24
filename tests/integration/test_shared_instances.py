@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import random
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -182,13 +183,15 @@ async def test_a_refresh_that_read_before_a_write_does_not_take_the_writes_versi
 
     tally.views = 1
     kept = write in (saved, saved_in_a_transaction)  # as pending: a refresh() that is not answered yet reads again
-    if how != "cut before the refresh is answered" or not kept:
+    if how == "answered" or not kept:
         with pytest.raises(dynamoxy.VersionConflictError):
             await tallies.save(tally)
         await tallies.refresh(tally)
         assert (tally.clicks, tally.views) == (1, 0)
-    tally.views = 1
-    await tallies.save(tally)
+        tally.views = 1
+    await tallies.save(tally)  # one that was cut left the item that this one is made on, with its clicks
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.clicks, stored.views) == (tally.clicks, tally.views) == (1, 1)
 
 
 @pytest.mark.usefixtures("tables")
@@ -325,7 +328,7 @@ async def test_a_refresh_answered_after_other_tasks_writes_does_not_bring_older_
 async def test_an_update_answered_after_another_tasks_cut_save_does_not_undo_it(
     client: dynamoxy.Client, late: Write
 ) -> None:
-    """The instance holds the older item then: the save() made again is refused, and does not store that."""
+    """The instance takes the older item then, with what the save() was to store: made again, it finds itself."""
     tallies = client.model(VersionedTally)
     tally = await tallies.create(VersionedTally(tally_id="t1"))
 
@@ -359,13 +362,10 @@ async def test_an_update_answered_after_another_tasks_cut_save_does_not_undo_it(
     answer.set()
     await updating
     remove()
-    assert (tally.views, tally.clicks) == (1, 0)
-
-    for _ in range(2):
-        with pytest.raises(dynamoxy.VersionConflictError):
-            await tallies.save(tally)
-    await tallies.refresh(tally)
     assert (tally.views, tally.clicks) == (1, 1)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (tally.views, tally.clicks) == (1, 1)
 
 
 @pytest.mark.usefixtures("tables")
@@ -882,40 +882,30 @@ PARTS: dict[str, tuple[Callable[[Any], object], Callable[[Any], Any]]] = {
 @pytest.mark.parametrize("model", [Profile, VersionedProfile])
 @pytest.mark.parametrize("part", PARTS)
 @pytest.mark.parametrize("whole", ["save", "put"])
-async def test_a_save_after_a_cut_update_of_a_part_of_a_changed_value_is_refused(
+async def test_an_update_of_a_part_of_a_changed_value_is_refused_before_it_is_sent(
     client: dynamoxy.Client, model: Any, part: str, whole: str
 ) -> None:
-    """The instance shows one change and the item holds the other: a save() of either loses one without an error."""
+    """The instance would show one change and the item hold the other: a save() of either loses one without an error."""
     change, action = PARTS[part]
     await client.create_tables(model)
     profiles: Tallies = client.model(model)
     profile = await profiles.create(model(profile_id="p1", place={"zip": "1"}, log=["a"], tags={"a"}))
-    cut = True
-
-    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        response = await call_next(request)
-        if cut and request.operation == "UpdateItem":
-            raise asyncio.CancelledError
-        return response
-
-    client.use(middleware)
     change(profile)
-    with pytest.raises(asyncio.CancelledError):
-        await profiles.update(profile, action(model))
-    cut = False
-    left = await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True)
+    changed = copy.deepcopy(profile)
+    before = await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True)
     for _ in range(2):
         with pytest.raises(
-            dynamoxy.ConditionalCheckFailedError, match=r"was applied, and changed a part of \w+, which"
+            dynamoxy.ConditionalCheckFailedError, match=r"was not sent: it changes a part of \w+, which"
         ):
-            await getattr(profiles, whole)(profile)
-    assert await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True) == left
-    await profiles.refresh(profile)
-    change(profile)
+            await profiles.update(profile, action(model))
+    assert profile == changed
+    assert await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True) == before
     await getattr(profiles, whole)(profile)
+    saved = profile.copy()
+    await profiles.update(profile, action(model))
     stored = await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True)
     assert stored == profile
-    assert stored != left
+    assert stored != saved
 
 
 @pytest.mark.usefixtures("tables")
@@ -1156,10 +1146,10 @@ async def test_an_update_found_stored_does_not_take_back_what_another_task_was_a
     answer.set()
     await repeating
     remove()
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-        await tallies.save(tally)
-    await tallies.refresh(tally)
     assert (tally.name, tally.clicks) == ("Grace", 1)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.name, stored.clicks) == ("Grace", 1)
 
 
 @pytest.mark.usefixtures("tables")
@@ -1229,18 +1219,22 @@ async def test_a_save_after_two_updates_at_once_that_were_cut_replaces_neither(
 async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_applications(
     client: dynamoxy.Client, clicks: int
 ) -> None:
-    """A call that settles an earlier write gives the instance its item, and takes it back when it is refused itself.
+    """A call that settles an earlier write is made on its item, which the instance does not take when it is refused.
 
-    A write of another task planned in between took those values for the instance's own. When that write changed a
-    part of a value that the instance was made with, nothing tells whether it was assigned before or since.
+    A write of another task may be planned in between. When that write changed a part of a value that the instance was
+    made with, nothing tells whether it was assigned before or since.
     """
     tallies = client.model(Tally)
     await tallies.create(Tally(tally_id="t1", clicks=5))
     tally = Tally(tally_id="t1", clicks=clicks)  # never loaded: its clicks are the default, or its own
     cut, settled, planned, go = True, asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = 0
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        if request.operation == "UpdateItem" and asyncio.current_task() is refused and tally.clicks == 5:
+        nonlocal attempts
+        attempts += asyncio.current_task() is refused
+        if attempts == 2 and asyncio.current_task() is refused:  # on the item that it found
+            assert tally.clicks == clicks
             settled.set()
             await go.wait()
             raise dynamoxy.ThrottlingError("slow down")
@@ -1776,8 +1770,10 @@ async def test_a_cut_settling_leaves_no_version_of_a_batch_put_that_was_deleted_
     saving = asyncio.ensure_future(tallies.save(tally))
     await asyncio.wait_for(settled.wait(), 10)
     await tallies.batch_put([tally])
+    put = tally.version
     await tallies.delete(tally)
     deleted.set()
     with pytest.raises(asyncio.CancelledError):
         await saving
-    assert (tally.clicks, tally.version) == (0, before)
+    assert put != before
+    assert (tally.clicks, tally.version) == (0, put)  # the item's as it was deleted

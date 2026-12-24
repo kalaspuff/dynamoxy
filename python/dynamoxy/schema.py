@@ -64,7 +64,7 @@ from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, valida
 from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, as_condition, named_attributes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Container, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -815,12 +815,17 @@ class ModelState:
 
     Attributes:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
-        forgotten: ``(reads, stored)`` as they were when a write was applied whose item was not read back: ``last``.
+        forgotten: ``(reads, item)``: the item that the instance took its values from when it has no ``stored`` one,
+            a write
+            was applied whose item was not read back, or it is the attributes that a projection read (:attr:`last`).
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
-        pending: The planned writes (the last 20) of ``create()``, ``put()`` or ``save()`` of
-            the instance whose outcome is not known (cancelled, or failed, after they may have
-            been sent), which its next such write settles (ADR 0044).
+        pending: The writes of the instance whose outcome is not known (cancelled, or failed, after they may have
+            been sent), which its next write settles (ADR 0044), the last 20. And, in a model without a version, cut
+            updates that a later write did not find, and which may still arrive (``_WritePlan.late``).
+        given: ``(item, values)``: the values, by field, that came with ``item`` and are not what it says: what an
+            ``after_*`` hook made of them, a default that each read makes anew (``uuid4``), and what another answer
+            gave the instance. They are no changes of the application's (ADR 0066). Of the stored item it names only.
         partial: For an instance that holds only the fields a projection read
             (``project(..., as_model=True)``): the key of its item as stored, which its writes
             address (``None`` for other instances). It is not loaded, and writes of the whole item
@@ -845,9 +850,7 @@ class ModelState:
     repository: Repository[Any] | None = None
     partial: dict[str, Any] | None = None
     pending: list[Any] | None = None  # copies and pickles leave it out
-    #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
-    #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
-    made: tuple[dict[str, Any], dict[str, Any]] | None = None
+    given: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
     reads: object = None  # copies and pickles start over
     sets: dict[str, object] | None = None  # as reads
@@ -870,9 +873,15 @@ class ModelState:
     @property
     def last(self) -> dict[str, Any] | None:
         """The item that the instance took its values from last, also when it is forgotten."""
-        if self.stored is None and self.forgotten is not None and self.forgotten[0] is self.reads:
-            return self.forgotten[1]
-        return self.stored
+        if self.stored is not None:
+            return self.stored
+        if self.forgotten is not None:
+            return self.forgotten[1] if self.forgotten[0] is self.reads else None
+        return self.given[0] if self.reads is None and self.given is not None else None  # of a pickle
+
+    def gave(self) -> dict[str, Any]:
+        """The values, by field, that came with the item the instance holds beside it (:attr:`given`)."""
+        return self.given[1] if self.given is not None and self.given[0] is self.last else {}
 
     def note_write(self, item: dict[str, Any], puts: int) -> None:
         """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""
@@ -880,19 +889,29 @@ class ModelState:
             self.newest = (puts, item)
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)
+        copied = ModelState(self.stored, self.repository, self.partial, given=self.given, behind=self.behind)
+        copied.forgotten = self._left_out()
+        return copied
+
+    def _left_out(self) -> tuple[object, dict[str, Any]] | None:
+        """:attr:`forgotten` for a copy, whose ``reads`` start over."""
+        return None if self.stored is not None or self.last is None else (None, self.last)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
         return ModelState(
             copy.deepcopy(self.stored, memo),
             self.repository,
             copy.deepcopy(self.partial, memo),
-            made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+            given=copy.deepcopy(self.given, memo),  # the memo keeps the stored item the same object
             behind=self.behind,
+            forgotten=copy.deepcopy(self._left_out(), memo),
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
-        return ModelState, (self.stored, None, self.partial, None, self.made, self.behind)
+        # dynamoxy 0.9 and later read it. Without a stored item, `given` names the last one (`last`).
+        last = self.last
+        given = self.given if self.stored is not None or last is None else (last, self.gave())
+        return ModelState, (self.stored, None, self.partial, None, given, self.behind)
 
 
 class ModelAdapter(Protocol):
@@ -1406,6 +1425,12 @@ class ModelSchema:
         )
         # Decoders of partial instances, by the attributes a projection read (see decode_partial).
         self._partial_decoders: dict[frozenset[str], Callable[[Mapping[str, Any]], dict[str, Any] | None]] = {}
+        #: What the application may change: (name, attribute, encode, whether its values may hold both 1 and True).
+        self._changeable: tuple[tuple[str, str, Callable[[Any], Any], bool], ...] = tuple(
+            (name, attribute, encode, _is_untyped(spec.codec))
+            for name, attribute, encode, spec in self._encoders
+            if spec.role is None and spec.template is None and not spec.set_on_writes and not spec.from_key
+        )
         self._load_partial: Callable[[dict[str, Any], ModelState, list[str]], Any] | None = getattr(
             self.adapter, "load_partial", None
         )
@@ -2000,7 +2025,7 @@ class ModelSchema:
             if load_stored is not None:
                 instance = load_stored(values, stored, repository)
                 if self._remade:
-                    self.remember_made(instance)
+                    self.note_given(instance, self._remade)
                 return instance
             instance = self.adapter.load(values)
         except ItemDecodeError:
@@ -2027,31 +2052,84 @@ class ModelSchema:
         return bool(self.validators) or bool(getattr(self.adapter, "validates_whole", False))
 
     @functools.cached_property
-    def _remade(self) -> tuple[tuple[FieldSpec, bool], ...]:
-        """The fields that may hold a default each read makes anew, and whether it is inside a document."""
-        found = []
-        for spec in self.fields.values():
-            if spec.role is not None or spec.template is not None or spec.set_on_writes or spec.from_key:
-                continue
-            inside = _makes_values(spec.codec, set())
-            if inside or _makes_value(spec):
-                found.append((spec, inside))
-        return tuple(found)
+    def _remade(self) -> frozenset[str]:
+        """The fields that may hold a default which each read makes anew, or one inside a document."""
+        return frozenset(
+            spec.name
+            for spec in self.fields.values()
+            if spec.role is None
+            and spec.template is None
+            and not spec.set_on_writes
+            and not spec.from_key
+            and (_makes_values(spec.codec, set()) or _makes_value(spec))
+        )
 
-    def remember_made(self, instance: Any) -> None:
-        """Notes the values a read of the stored item made (``ModelState.made``), for :func:`dynamoxy.changes`."""
+    def unsaved(
+        self,
+        instance: Any,
+        item: Mapping[str, Any] | None,
+        given: Mapping[str, Any] | None = None,
+        only: Container[str] | None = None,
+    ) -> set[str]:
+        """The fields whose value the application changed: what ``instance`` holds is not what ``item`` says (ADR 0066).
+
+        Nor what came with it, which ``given`` holds. ``None``: the instance was made, and is compared with what an item
+        without the attributes reads. ``only`` the fields of these attributes. A field that a write sets by itself, and
+        one of the key, is none of them.
+
+        An instance holds the objects of its item where they are stored as they are, so that most fields need no
+        encoding. A list, set, dict or document is encoded: that alone shows what changed in it in place.
+        """
+        get: Callable[[str, Any], Any] = (
+            instance.__dict__.get if self._dict_backed else lambda name, _: self.adapter.get(instance, name)
+        )
+        stored = item if item is not None else {}
+        unsaved: set[str] = set()
+        for name, attribute, encode, untyped in self._changeable:
+            value, was = get(name, MISSING), stored.get(attribute)
+            if (value is was and type(value) in _ATOMS) or value is MISSING:
+                continue
+            if only is not None and attribute not in only:
+                continue
+            try:
+                encoded = None if value is None else encode(value)
+                if encoded is was or (item is not None and _is_stored(encoded, was, untyped=untyped)):
+                    continue
+            except Exception:  # noqa: BLE001, S110 - codecs raise anything: no value that a read gives
+                pass
+            if given and name in given and _is_same(value, given[name]):
+                continue
+            if not _is_same(value, self._read(name, attribute, stored)):
+                unsaved.add(name)
+        return unsaved
+
+    def _read(self, name: str, attribute: str, item: Mapping[str, Any]) -> Any:
+        """What the field ``name`` of ``item`` reads as (``MISSING``: nothing that another read would give too)."""
+        try:
+            if attribute in item:
+                return self.decode_attributes({attribute: item[attribute]})[name]
+            spec = self.fields[name]
+            if _makes_value(spec):
+                return MISSING
+            empty = spec.empty()
+            return empty if empty is not MISSING else spec.initial() if spec.has_default else None
+        except Exception:  # noqa: BLE001 - codecs and default factories raise anything
+            return MISSING
+
+    def note_given(self, instance: Any, only: Iterable[str] | None = None) -> None:
+        """Notes what ``instance``, just read, holds beside its item (``ModelState.given``): all of it was given."""
         state = self.adapter.state(instance)
-        if state is None or state.stored is None:
+        if state is None or state.last is None:
             return
-        values: dict[str, Any] = {}
-        for spec, inside in self._remade:
-            if inside or spec.attribute not in state.stored:
-                value = self.adapter.get(instance, spec.name)
-                try:
-                    values[spec.attribute] = None if value is None else _encoding(spec.codec)(value)
-                except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value of another type
-                    continue  # an invalid default: the write that stores it says so, not the read
-        state.made = (state.stored, values)
+        attributes = None if only is None else {self.fields[name].attribute for name in only}
+        self.give(instance, self.unsaved(instance, state.last, only=attributes))
+
+    def give(self, instance: Any, names: Iterable[str]) -> None:
+        """Notes that what ``instance`` holds in the fields ``names`` is no change of the application's."""
+        state = self.adapter.state(instance)
+        if state is not None and state.last is not None:
+            values = {name: _copied(self.adapter.get(instance, name)) for name in names}
+            state.given = (state.last, {**state.gave(), **values}) if values else state.given
 
     def decode_partial(
         self, item: Mapping[str, Any], read: frozenset[str], repository: Repository[Any] | None = None
@@ -2109,7 +2187,13 @@ class ModelSchema:
                         except KeyError:
                             pass
                     unset.append(spec.name)
-            return load_partial(values, ModelState(None, repository, partial=self.key_values(item)), unset)
+            # What was read tells what changes; not a field that was not read, whose default says nothing.
+            read_item = item if isinstance(item, dict) else dict(item)
+            state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item))
+            instance = load_partial(values, state, unset)
+            if self._remade:
+                self.note_given(instance, self._remade)
+            return instance  # noqa: TRY300
         except ItemDecodeError:
             raise
         except Exception as cause:
@@ -2739,6 +2823,47 @@ def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
 #: application's own functions) may give another value for each read of the item.
 #: Compared by identity: a factory may be a callable object that cannot be hashed.
 _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
+
+
+#: Types whose values never change in place: an instance that holds the very object of its item changed nothing.
+_ATOMS = frozenset({str, int, float, bool, bytes, Decimal, type(None)})
+
+
+def _is_untyped(codec: Codec[Any]) -> bool:
+    """Whether the values of a codec may hold a number in one place and a ``bool`` in the same one later."""
+    kind = type(codec)
+    if kind in (OptionalCodec, ListCodec, DictCodec):
+        return _is_untyped(codec.inner)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    return kind is not SetCodec and codec.dynamo_type not in ("S", "N", "B", "BOOL")
+
+
+def _is_stored(encoded: Any, stored: Any, *, untyped: bool) -> bool:
+    """Whether two stored forms are one to DynamoDB.
+
+    By ``==`` first, which is fifty times faster than ``stored_identity()`` for a large list. But ``1 == True`` in
+    Python, which matters where the field takes both.
+    """
+    if encoded == stored and type(encoded) is type(stored) and (not untyped or repr(encoded) == repr(stored)):
+        return True
+    return bool(stored_identity(encoded) == stored_identity(stored))
+
+
+def _is_same(value: Any, other: Any) -> bool:
+    """Whether a field's value is another one (one that cannot be compared is not)."""
+    try:
+        return type(value) is type(other) and bool(value == other)
+    except Exception:  # noqa: BLE001 - an application's type whose comparison fails
+        return False
+
+
+def _copied(value: Any) -> Any:
+    """A deep copy of a field's value (the value itself when it cannot be copied)."""
+    if type(value) in _ATOMS:
+        return value
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - an application's type that refuses to be copied
+        return value
 
 
 def _makes_value(spec: FieldSpec) -> bool:

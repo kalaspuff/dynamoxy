@@ -1794,13 +1794,38 @@ class SharedRound:
                 else set()
             )
             lost &= call.entries.get(number, set()) | own & call.cut.get(number, set())
-            back = {name for name in back if now[name] < call.marks.get(number, {}).get(name, 0)}
+            lost = {
+                name
+                for name in lost
+                if not self.was_dropped(number, lambda item, name=name: name in self.entries(item))
+            }
+            told = {name: call.marks.get(number, {}).get(name, 0) for name in back}
+            back = {
+                name
+                for name in back
+                if now[name] < told[name]
+                and not self.was_dropped(number, lambda item, name=name: item[name] >= told[name])
+            }
         if lost or back:
             self.problem(f"{write} took back {sorted(lost)} {sorted(back)} of item {number}")
         if len(set(held)) != len(held):
             again = {entry for entry in held if held.count(entry) > 1} - self.repeated
             if again:
                 self.problem(f"item {number} holds {again} twice after {write}")
+
+    def was_dropped(self, number: int, holds: Callable[[dict[str, Any]], bool]) -> bool:
+        """Whether another write had dropped, before the last one, what an instance was told that the item ``holds``.
+
+        A put of another copy may have replaced it, and a copy that wrote it again since brought it back: a put that
+        goes on from the item in between takes nothing back that its own instance had stored.
+        """
+        held = False
+        for item in self.history[number][:-1]:
+            if item is not None and holds(item):
+                held = True
+            elif held and item is not None:
+                return True
+        return False
 
     # ---- the calls ----
 

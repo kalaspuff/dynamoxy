@@ -104,6 +104,7 @@ class Sequence:
         self.mixed: set[str] = set()
         self.seen = True  # the instance was made from the item, or a write of it told it about the item
         self.told = True  # whether the instance knows every update that was applied
+        self.unknown = False  # whether the last write that was applied was cut
         self.refused = 0
 
     async def begin(self, start: str) -> None:
@@ -170,25 +171,48 @@ class Sequence:
         if step in ASSIGNMENTS:
             self.assign(step, value)
             return
-        kind, end = step[:-1], step[-1]
+        kind, end, held = step[:-1], step[-1], self.shown()
         self.cut.end, self.cut.on = end, {"GetItem", "BatchGetItem"} if kind == "refresh" else WRITES
         try:
             await self.call(kind, value)
             answered = True
         except asyncio.CancelledError:
             answered = False
-        except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
+        except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError) as error:
+            refusal = str(error)
             self.refused += 1
             assert await self.stored() == self.item, f"{step} was refused, and changed the item"
+            if self.is_mixed(kind):
+                assert "was not sent" in refusal, refusal
+            elif kind in UPDATES:  # a transaction settles nothing: the item holds a write that was cut
+                assert kind == "in transaction", f"{step} was refused: {refusal}"
+                assert self.unknown, f"{step} was refused: {refusal}"
+            assert self.shown() == held, f"{step} was refused, and changed the instance"
             return
         finally:
             self.cut.end = "+"
+        # (One that was cut before it was sent has not found what an earlier put stored.)
+        assert end == "-" or not self.is_mixed(kind), (
+            f"{step} was made: the item holds one of two changes, the instance the other"
+        )
         if kind != "refresh" and (answered or end == "!"):
             await self.applied(kind, value)
-        if answered:
-            self.assigned, self.mixed, self.seen, self.told = {}, set(), True, True
-            shown = {name: getattr(self.sheet, name) for name in FIELDS}
-            assert shown == self.item, f"the instance does not show the item after {step}"
+            self.unknown = True
+        if not answered:
+            assert self.shown() == held, f"{step} was cut, and changed the instance"
+            return
+        if kind == "refresh" or not self.seen:  # an update of an instance that was made from no item: an address
+            self.assigned = {}
+        self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
+        assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {step}"
+
+    def shown(self) -> Item:
+        return {name: copy.copy(getattr(self.sheet, name)) for name in FIELDS}
+
+    def is_mixed(self, kind: str) -> bool:
+        """Whether an update of ``kind`` changes a part of what the application changed too: neither would be both."""
+        name, whole = UPDATES.get(kind, ("", True))
+        return not whole and self.seen and name in self.assigned
 
     async def applied(self, kind: str, value: int) -> None:
         now = await self.stored()
