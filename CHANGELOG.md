@@ -29,6 +29,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- **Breaking:** reads by key take values of fields only (`users.get(User.user_id.eq("u1"))`). Plain values and keyword arguments
+  (`users.get("u1")`, `orders.query(customer_id="c1")`), deprecated in 0.9, raise a `TypeError` that names the key's fields.
+  Stored keys (dicts) and the keys of writes stay as they are ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 - **Breaking:** a list, map or set in a field that a key template reads (`Attr[Any]`) must not hold the template's separators in its
   text, as a text value must not: writes raise `ValidationError`. Applications that store such values name the field in
   `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).

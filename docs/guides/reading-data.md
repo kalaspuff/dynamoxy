@@ -107,8 +107,7 @@ key value you pass around `dynamoxy.KeyValue[User]`. Fields of pydantic models g
 `dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`.
 
 Plain values (`users.get("u1")`, `users.batch_get(["u1"])`) and keyword arguments
-(`orders.query(customer_id="c1")`) still work, with a `DeprecationWarning`, until dynamoxy 0.10;
-type checkers refuse them.
+(`orders.query(customer_id="c1")`) raise `TypeError`; type checkers refuse them too.
 
 ```python
 user = await users.get(User.user_id.eq("u1"))  # None when missing

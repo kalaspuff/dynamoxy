@@ -49,9 +49,8 @@ ty 1.4.0. "All" means that all four refuse the mistake, "none" that none does:
   the cost of a second declaration per table key and per index that must be kept in step; it can
   be added later as one more argument the same methods take.
 * Plain values and keyword arguments leave the typed signatures (`**key_values: Never` where a
-  method has no overloads), so checkers refuse them. At runtime they work as before with a
-  `DeprecationWarning` until dynamoxy 0.10: it costs one branch, since key values are resolved to the same
-  arguments by field name.
+  method has no overloads), so checkers refuse them. At runtime they worked as before with a
+  `DeprecationWarning` in dynamoxy 0.9, and raise a `TypeError` that names the key's fields since 0.10.
 * `dynamoxy.attr()` returns a `Path[T, object]`: any model takes it, as with `Any`, and mypy infers the
   model of `Get(Wallet, attr(Wallet.wallet_id).eq("w1"))` from its first argument instead of `Any`.
 

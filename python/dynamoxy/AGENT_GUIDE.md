@@ -494,7 +494,7 @@ sort key, a field that is no key and an index read with the table's key raise `V
 any request. `eq()` makes a key value, `==` a condition (`where()`, `filter()`, `condition=`):
 neither takes the place of the other. Tuples of key values name items with several key fields in
 `batch_get`. Plain values and keyword arguments (`users.get("u1")`,
-`orders.query(customer_id="c1")`) are deprecated and refused by checkers. A value of a templated key
+`orders.query(customer_id="c1")`) raise `TypeError`, and checkers refuse them. A value of a templated key
 field is the stored key (`Order.pk.eq("CUSTOMER#c1")`): it must have the template's form, else
 `ValidationError`, so pass the template's fields instead. Key values (of reads, queries,
 `User.key(...)` and writes by key) are validated like stored values: a normalizing validator applies
