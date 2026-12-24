@@ -146,7 +146,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -287,13 +287,14 @@ class _Basis:
     ) -> None:
         #: Which call of the instance it is: a later one has a higher number.
         self.at = 0
+        #: ``ModelState.reads``, ``fell``, ``last`` and ``sets`` then.
+        self.reads: object = None
+        self.fell: object = None
+        self.base: dict[str, Any] | None = None
+        self.sets: dict[str, object] | None = None
         if state is not None:
             state.calls = self.at = state.calls + 1
-        #: ``ModelState.reads``, ``fell``, ``last`` and ``sets`` then.
-        self.reads: object = state.reads if state is not None else None
-        self.fell: object = state.fell if state is not None else None
-        self.base: dict[str, Any] | None = state.last if state is not None else None
-        self.sets: dict[str, object] | None = state.sets if state is not None else None
+            self.reads, self.fell, self.base, self.sets = state.reads, state.fell, state.last, state.sets
         #: The attributes that an update sets, and whether it replaces them or changes a part. ``None``: it is a put.
         self.stores: dict[str, bool] | None = stores
         #: The item of a put.
@@ -1143,12 +1144,12 @@ class Repository[M]:
                     changed &= state.read  # nothing is known of the others, which no answer can contradict
                 behind = any(not _same_stored(now, item, attribute) for attribute in changed)
         else:
-            stores = [one.stores for one in (basis, *basis.settled)]
-            mine = {name for stored in stores for name in stored or ()}
+            mine: Collection[str] = basis.stores or ()
+            if basis.settled:
+                mine = {*mine, *(name for one in basis.settled for name in one.stores or ())}
             sets, before = state.sets or {}, basis.sets or {}
             if mine:
-                mark = object()
-                state.sets = {**sets, **dict.fromkeys(mine, mark)}
+                state.sets = {**sets, **dict.fromkeys(mine, object())}
             if state.behind and state.fell is not basis.fell:
                 # It fell behind since: this item need not hold what the other write left. Nor need that of an
                 # update that is still to be answered hold what this one set.
@@ -1167,7 +1168,8 @@ class Repository[M]:
                         or (base is not None and not _same_stored(now, base, name))
                     )
                 }
-                if state.behind or (changed and (None in stores or not changed.isdisjoint(mine))):
+                puts = basis.stores is None or any(one.stores is None for one in basis.settled)
+                if state.behind or (changed and (puts or not changed.isdisjoint(mine))):
                     # As changed, for the answers still to come.
                     self._end_changes(instance, basis)
                     given = state.gave()
@@ -1198,30 +1200,36 @@ class Repository[M]:
         schema = self.schema
         state = schema.state(instance)
         assert state is not None
+        last, get = state.last, schema.adapter.get
+        if last is not None and not state.pending and not basis.settled and basis.stores is not None:
+            # Most updates: what is below, for this one write.
+            unsaved = schema.unsaved(instance, last, state.gave())
+            later = set()
+            for name, value in (basis.values or {}).items():
+                now = get(instance, name)
+                if now is not value and _differs(now, value) and (basis.base is last or name in unsaved):
+                    later.add(name)
+            if not unsaved:
+                return {name: get(instance, name) for name in later} if later else {}
+            kept = (unsaved - self._stores(basis)) | later
+            return {name: get(instance, name) for name in schema.fields if name in kept}
         stored = (basis, *basis.settled)
         known = {id(one) for one in stored}
         maybe = [one.basis for one in state.pending or () if one.basis is not None and id(one.basis) not in known]
-        maybe = [one for one in maybe if one.base is state.last]  # else what the item gave the instance since is newer
-        address = address and state.last is None and all(one.stores is not None for one in stored)
+        maybe = [one for one in maybe if one.base is last]  # else what the item gave the instance since is newer
+        address = address and last is None and all(one.stores is not None for one in stored)
         if address and not maybe:
             return {}
-        get = functools.partial(schema.adapter.get, instance)
-        unsaved = schema.unsaved(instance, state.last, state.gave())
-        if (
-            not (unsaved or maybe or basis.settled)
-            and basis.stores is not None
-            and all(get(name) is value for name, value in (basis.values or {}).items())
-        ):
-            return {}  # most updates: a shortcut
+        unsaved = schema.unsaved(instance, last, state.gave())
         kept = set() if address else set(unsaved)
         for one in sorted((*stored, *maybe), key=lambda one: one.at):  # the last write of a field decides
             later = self._later(instance, state, one)
-            if one.base is not state.last:  # what another item gave it since is no change
+            if one.base is not last:  # what another item gave it since is no change
                 later &= unsaved
             kept |= later
             if id(one) in known:
                 kept -= self._stores(one) - later
-        return {name: get(name) for name in schema.fields if name in kept} if kept else {}
+        return {name: get(instance, name) for name in schema.fields if name in kept}
 
     def _later(self, instance: M, state: ModelState, basis: _Basis) -> set[str]:
         """The fields that were assigned since the write of ``basis`` was called, of those that it may have stored.
@@ -2659,21 +2667,36 @@ class Repository[M]:
                 return True
         return False
 
-    async def _refuse_mixed(
+    def _mixes(
         self,
         instance: M,
         source: M,
         state: ModelState,
         actions: Sequence[UpdateAction],
-        basis: _Basis | None,
+        basis: _Basis,
         view: _View | None,
-    ) -> None:
-        """Refuses an update that changes a part of a value, or counts, when the application changed that value too.
+    ) -> set[str]:
+        """The fields that an update changes a part of, or counts, while the application changed their value too.
 
         Such as ``user.profile.nickname = "x"`` before ``update(User.profile["city"].set("y"))``, or an assigned number
         before an ``add()``: the item would hold the one change, the instance the other, and neither is both. Not when
         the instance holds what the update makes of its item: that is one change, made in both places. ``source``, with
         its ``state``, is what the update is made on: ``instance``, or that of the ``view``.
+        """
+        schema, stored = self.schema, state.last
+        parts = [name for name, whole in (basis.stores or {}).items() if not whole]
+        if stored is None or not parts:
+            return set()
+        unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
+        if view is None and state.pending:
+            unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
+        if unsaved:
+            with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
+                unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
+        return unsaved
+
+    async def _refuse_mixed(self, instance: M, mixed: set[str], view: _View | None) -> None:
+        """Refuses an update for what it ``mixed`` (:meth:`_mixes`).
 
         A cut write of the instance may have stored its value, or replaced it: then a read tells, and the call goes on
         from the item that it finds.
@@ -2681,31 +2704,15 @@ class Repository[M]:
         Raises:
             ConditionalCheckFailedError: With a version, a ``VersionConflictError``.
         """
-        stored = state.last
-        parts = (
-            [name for name, whole in basis.stores.items() if not whole] if basis is not None and basis.stores else []
-        )
-        if stored is None or not parts:
-            return
-        schema = self.schema
-        unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
-        if view is None and state.pending:
-            unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
-        if unsaved:
-            with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
-                unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
-        if not unsaved:
-            return
-        owner = schema.state(instance)
-        if owner is not None and owner.pending:
+        state = self.schema.state(instance)
+        if state is not None and state.pending:
             key = self._write_key(instance)
             item = await self._get_raw(key)
             if self._found_pending(instance, item, view) is not None:
                 raise self._landed(key, item)
-            unsaved &= schema.unsaved(instance, item, only=parts)  # else a cut write stored that very value
-            if not unsaved:
-                return
-        raise self._mixed(instance, "update()", unsaved)
+            mixed = mixed & self.schema.unsaved(instance, item)  # else a cut write stored that very value
+        if mixed:
+            raise self._mixed(instance, "update()", mixed)
 
     def _mixed(
         self, instance: M, operation: str, fields: set[str], *, cut: bool = False
@@ -3083,8 +3090,10 @@ class Repository[M]:
         schema.check_key_values(
             {touched[name].attribute: value for name, value in literals.items() if name not in removed}
         )
-        if instance is not None and source is not None and held is not None and changing and not fresh:
-            await self._refuse_mixed(instance, source, held, actions, basis, view)
+        if instance is not None and source is not None and held is not None and changing and not fresh and basis:
+            mixed = self._mixes(instance, source, held, actions, basis, view)
+            if mixed:
+                await self._refuse_mixed(instance, mixed, view)
         assert schema.partition_key is not None
         parts: list[Condition] = []
         if not upsert:
@@ -3378,14 +3387,15 @@ class Repository[M]:
     def _update_basis(self, instance: M, actions: Iterable[UpdateAction], *, upsert: bool) -> _Basis:
         """What ``instance`` holds as an update of it with ``actions`` is made."""
         schema = self.schema
+        attributes, get = schema.attributes, schema.adapter.get
         stores: dict[str, bool] = {}
-        values = {name: schema.adapter.get(instance, name) for name, *_ in schema._changeable} if upsert else {}
+        values = {name: get(instance, name) for name, *_ in schema._changeable} if upsert else {}
         for action in actions:
             attribute = str(action.path.elements[0])
             stores[attribute] = action.replaces()
-            spec = schema.attributes.get(attribute)
+            spec = attributes.get(attribute)
             if spec is not None:
-                values[spec.name] = schema.adapter.get(instance, spec.name)
+                values[spec.name] = get(instance, spec.name)
         return _Basis(schema.state(instance), stores, values)
 
     def _after_removal(self, spec: FieldSpec) -> Any:

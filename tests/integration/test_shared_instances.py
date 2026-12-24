@@ -1917,7 +1917,7 @@ async def test_a_save_answered_after_an_update_is_seen_by_a_call_that_was_applie
     await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert stored.views == 1
-    assert stored.clicks == (2 if other == "update" else 1)
+    assert stored.clicks == (2 if other == "update" else 0)  # a refresh() reads what the save left
 
 
 async def test_two_calls_that_settle_one_cut_write_leave_a_versioned_instance_the_values_of_its_version(

@@ -15,6 +15,7 @@ import copy
 import dataclasses
 import enum
 import functools
+import itertools
 import operator
 import re
 import string
@@ -36,12 +37,14 @@ from dynamoxy.attributes import FieldPath
 from dynamoxy.codecs import (
     _UNCHANGED,
     AnyCodec,
+    BoolCodec,
     Codec,
     DateTimeCodec,
     DecimalCodec,
     DictCodec,
     DocumentCodec,
     EnumCodec,
+    FloatCodec,
     IntCodec,
     JsonValueCodec,
     ListCodec,
@@ -50,6 +53,7 @@ from dynamoxy.codecs import (
     RefusedByPydanticError,
     RootModelCodec,
     SetCodec,
+    StrCodec,
     _check_datetime_format,
     _decoder,
     _decodes_unchanged,
@@ -1430,13 +1434,21 @@ class ModelSchema:
         )
         # Decoders of partial instances, by the attributes a projection read (see decode_partial).
         self._partial_decoders: dict[frozenset[str], Callable[[Mapping[str, Any]], dict[str, Any] | None]] = {}
-        #: What the application may change: (name, attribute, encode, whether its values may hold both 1 and True).
+        #: What the application may change: (name, attribute, encode, whether its values may hold both 1 and True), with
+        #: the type of a list or dict instead of its ``encode`` when it is stored as it is.
         self._changeable: tuple[tuple[str, str, Callable[[Any], Any], bool], ...] = tuple(
-            (name, attribute, encode, _is_untyped(spec.codec))
+            (name, attribute, _plain_container(spec.codec) or encode, _is_untyped(spec.codec))
             for name, attribute, encode, spec in self._encoders
             if spec.role is None and spec.template is None and not spec.set_on_writes and not spec.from_key
         )
         self._changeable_by_attribute = {field[1]: field for field in self._changeable}
+        # Those whose values cannot change in place, with their names and attributes: one that is the very object of
+        # the item is unchanged. And the others.
+        whole = [_is_whole(self.fields[name].codec) for name, *_ in self._changeable]
+        self._whole_fields = tuple(itertools.compress(self._changeable, whole))
+        self._whole_names = tuple(name for name, *_ in self._whole_fields)
+        self._whole_attributes = tuple(attribute for _, attribute, *_ in self._whole_fields)
+        self._other_fields = tuple(field for field, one in zip(self._changeable, whole, strict=True) if not one)
         self._load_partial: Callable[[dict[str, Any], ModelState, list[str]], Any] | None = getattr(
             self.adapter, "load_partial", None
         )
@@ -2088,25 +2100,41 @@ class ModelSchema:
 
         ``instance`` may also be the values that one held, by field.
         """
-        get: Callable[[str, Any], Any]
+        get: Callable[..., Any]
         if type(instance) is dict:
             get = instance.get
         elif self._dict_backed:
             get = instance.__dict__.get
         else:
-            get = lambda name, _: self.adapter.get(instance, name)  # noqa: E731
+            get = lambda name, _=None: self.adapter.get(instance, name)  # noqa: E731
         stored = item if item is not None else {}
         unsaved: set[str] = set()
-        fields: Iterable[tuple[str, str, Callable[[Any], Any], bool]] = self._changeable
-        if only is not None:
+        fields: Iterable[tuple[str, str, Callable[[Any], Any], bool]]
+        if only is None:
+            fields = self._other_fields
+            changed = map(operator.is_not, map(get, self._whole_names), map(stored.get, self._whole_attributes))
+            for other in itertools.compress(self._whole_fields, changed):
+                name = other[0]
+                value, was = get(name), stored.get(other[1])
+                if type(value) is not type(was) or type(value) not in _ATOMS:
+                    fields = (other, *fields)
+                elif value != was and not (given and name in given and _is_same(value, given[name])):
+                    unsaved.add(name)
+        else:
             fields = [self._changeable_by_attribute[name] for name in only if name in self._changeable_by_attribute]
         for name, attribute, encode, untyped in fields:
             value, was = get(name, MISSING), stored.get(attribute)
-            if (value is was and type(value) in _ATOMS) or value is MISSING:
+            kind = type(value)
+            if encode is kind:  # a list or dict of plain values, stored as it is: != tells all
+                if value == was and kind is type(was) and value is not was:
+                    continue
+            elif (value is was and kind in _ATOMS) or value is MISSING:
                 continue
             try:
                 encoded = None if value is None else encode(value)
-                if encoded is was or (item is not None and _is_stored(encoded, was, untyped=untyped)):
+                if encoded is was or (not untyped and encoded == was and type(encoded) is type(was)):
+                    continue
+                if item is not None and _is_stored(encoded, was, untyped=untyped):
                     continue
             except Exception:  # noqa: BLE001, S110 - codecs raise anything: no value that a read gives
                 pass
@@ -2841,6 +2869,9 @@ _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, byt
 #: Types whose values never change in place: an instance that holds the very object of its item changed nothing.
 _ATOMS = frozenset({str, int, float, bool, bytes, Decimal, type(None)})
 
+#: The codecs that take values of these types only.
+_WHOLE_CODECS = frozenset({StrCodec, IntCodec, FloatCodec, DecimalCodec, BoolCodec})
+
 
 def _is_untyped(codec: Codec[Any]) -> bool:
     """Whether the values of a codec may hold a number in one place and a ``bool`` in the same one later."""
@@ -2848,6 +2879,19 @@ def _is_untyped(codec: Codec[Any]) -> bool:
     if kind in (OptionalCodec, ListCodec, DictCodec):
         return _is_untyped(codec.inner)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     return kind is not SetCodec and codec.dynamo_type not in ("S", "N", "B", "BOOL")
+
+
+def _is_whole(codec: Codec[Any]) -> bool:
+    """Whether the values of a codec are ``str``, numbers and the like, which never change in place."""
+    return type(codec.inner if type(codec) is OptionalCodec else codec) in _WHOLE_CODECS
+
+
+def _plain_container(codec: Codec[Any]) -> type[Any] | None:
+    """``list`` or ``dict`` for a codec of these whose members are stored as they are, all of one type."""
+    codec = codec.inner if type(codec) is OptionalCodec else codec
+    if type(codec) is ListCodec and not codec.as_tuple and type(codec.inner) in _WHOLE_CODECS:
+        return list
+    return dict if type(codec) is DictCodec and type(codec.inner) in _WHOLE_CODECS else None
 
 
 def _is_stored(encoded: Any, stored: Any, *, untyped: bool) -> bool:
