@@ -473,8 +473,9 @@ class Transaction:
                     for write in owner_state.pending or ()
                     if not any(write is one for one in (*plan.known, *kept)) and not write.is_same(plan)
                 ]
-                # Its write is applied: what else it was planned with is settled or not stored.
-                owner_state.pending = since or None
+                # Its write is applied: what else it was planned with is settled or not stored. What is kept stays
+                # in the list while the item is read back: another task may make its cut write again meanwhile.
+                owner_state.pending = [*kept, *since] or None
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -491,8 +492,6 @@ class Transaction:
                 applied.append(plan)
                 if kept:
                     plan.repository._stand_on(plan.owner, kept)
-            if kept and owner_state is not None:  # beside those cut meanwhile
-                owner_state.pending = [*kept, *(owner_state.pending or ())]
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).

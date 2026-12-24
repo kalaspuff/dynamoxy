@@ -813,6 +813,7 @@ class ModelState:
 
     Attributes:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
+        forgotten: ``(reads, stored)`` as they were when a write was applied whose item was not read back: ``last``.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
         pending: The planned writes (the last 20) of ``create()``, ``put()`` or ``save()`` of
@@ -850,11 +851,24 @@ class ModelState:
     puts: int = 0  # as reads, and so are the two below
     newest: tuple[int, dict[str, Any]] | None = None
     flushed: Any = None
+    forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
 
     @property
     def loaded(self) -> bool:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
+
+    def forget(self) -> None:
+        """The stored item is no longer the one that was read last, and what it is now is not known."""
+        if self.stored is not None:
+            self.stored, self.forgotten = None, (self.reads, self.stored)
+
+    @property
+    def last(self) -> dict[str, Any] | None:
+        """The item that the instance took its values from last, also when it is forgotten."""
+        if self.stored is None and self.forgotten is not None and self.forgotten[0] is self.reads:
+            return self.forgotten[1]
+        return self.stored
 
     def note_write(self, item: dict[str, Any], puts: int) -> None:
         """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""
