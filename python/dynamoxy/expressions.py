@@ -160,16 +160,15 @@ class ExpressionBuilder:
         """
         if not actions:
             return None
-        seen: list[Path[Any]] = []
+        written: dict[Any, Any] = {}
         for action in actions:
             path = action.path
-            for other in seen:
-                if path.overlaps(other):
-                    raise ValueError(
-                        f"two update actions write overlapping paths: {other.shown()} and {path.shown()}; "
-                        "combine them into one action"
-                    )
-            seen.append(path)
+            other = _claim(written, path)
+            if other is not None:
+                raise ValueError(
+                    f"two update actions write overlapping paths: {other.shown()} and {path.shown()}; "
+                    "combine them into one action"
+                )
         sections: dict[str, list[str]] = {"SET": [], "REMOVE": [], "ADD": [], "DELETE": []}
         for action in actions:
             sections[action.kind].append(action.compile(self))
@@ -205,6 +204,32 @@ class ExpressionBuilder:
         if self.values:
             arguments["expression_attribute_values"] = dict(self.values)
         return arguments
+
+
+def _claim(written: dict[Any, Any], path: Path[Any]) -> Path[Any] | None:
+    """Adds ``path`` to the paths of an update: the first of them that overlaps it, if any.
+
+    ``written`` holds the paths by their steps, a dict for each: an update may write as many members
+    of a map as a client sent, so comparing each path with each other would block the event loop.
+    A path itself is held where its last step leads.
+    """
+    at = written
+    *steps, last = [
+        # Hashed as text, with a random key: a client could choose numbers that collide.
+        step if isinstance(step, str) else (str(step),)
+        for step in path.elements
+    ]
+    for step in steps:
+        at = at.setdefault(step, {})
+        if isinstance(at, Path):
+            return at
+    if last not in at:
+        at[last] = path
+        return None
+    found = at[last]
+    while not isinstance(found, Path):  # the first path below this one
+        found = next(iter(found.values()))
+    return found
 
 
 class Operand:

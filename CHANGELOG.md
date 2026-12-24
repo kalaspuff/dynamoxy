@@ -229,6 +229,9 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.
+- **An `update()` of many members of a map takes time by their number.** Each path was compared with each before it, so a client that chose how many
+  members an update writes could block the event loop: 4,000 took 0.8 seconds, and 16,000 took 12, before the update was refused as too long.
+  0.9.1 and earlier have this: there, limit the number of members first.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
   failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.

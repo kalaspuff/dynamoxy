@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import dynamoxy
@@ -141,6 +142,60 @@ def test_overlapping_update_paths_are_rejected_early() -> None:
         builder.update([F("a").set(1), F("a")["b"].set(2)])
     with pytest.raises(ValueError, match="overlapping paths"):
         builder.update([F("a").set(1), F("a").remove()])
+
+
+@given(st.lists(st.lists(st.sampled_from(["a", "b", "1", 0, 1]), max_size=3), min_size=1, max_size=6))
+@example([["a"], ["a"]])
+@example([["a", "1"], ["a", 1]])
+@example([["a", "b", 0], ["a", 0], ["a", "b", 1], ["a"]])
+def test_the_first_pair_of_overlapping_update_paths_is_named(paths: list[list[str | int]]) -> None:
+    actions = []
+    for steps in paths:
+        path = F("m")
+        for step in steps:
+            path = path[step]
+        actions.append(path.remove())
+    # Each path is compared with each before it, as the update itself must not do.
+    overlapping = next(
+        (
+            (earlier.path, action.path)
+            for index, action in enumerate(actions)
+            for earlier in actions[:index]
+            if earlier.path.overlaps(action.path)
+        ),
+        None,
+    )
+    if overlapping is None:
+        assert ExpressionBuilder().update(actions) is not None
+        return
+    earlier, later = (path.shown() for path in overlapping)
+    with pytest.raises(ValueError, match="overlapping paths") as caught:
+        ExpressionBuilder().update(actions)
+    assert f"overlapping paths: {earlier} and {later};" in str(caught.value)
+
+
+def test_one_action_given_twice_overlaps_itself() -> None:
+    action = F("a")["b"].set(1)
+    with pytest.raises(ValueError, match="overlapping paths"):
+        ExpressionBuilder().update([action, action])
+
+
+@pytest.mark.parametrize("numbers", [False, True])
+def test_an_update_of_many_members_takes_time_by_their_number(numbers: bool) -> None:
+    # A client that sends the members of a map chooses how many an update writes, and in a list which:
+    # DynamoDB refuses the expression, but the paths are compared before, on the event loop's thread.
+    step = 2**61 - 1  # ints that differ by it have one hash
+    actions = [F("m")[index * step if numbers else f"k{index}"].set(index) for index in range(8_000)]
+
+    def fastest(count: int) -> float:
+        durations = []
+        for _ in range(3):
+            started = time.perf_counter()
+            ExpressionBuilder().update(actions[:count])
+            durations.append(time.perf_counter() - started)
+        return min(durations)
+
+    assert fastest(8_000) < 32 * fastest(1_000), "8 times the members: 8 times the time, not 64"
 
 
 def test_increment_and_decrement_are_add_actions() -> None:
