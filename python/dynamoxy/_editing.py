@@ -240,7 +240,7 @@ def written_as(schema: ModelSchema, item: Mapping[str, Any]) -> tuple[Any, ...]:
     return item.get(WRITE_ID_ATTRIBUTE), None if version is None else item.get(version.attribute)
 
 
-def _same(one: Any, other: Any) -> bool:
+def same_value(one: Any, other: Any) -> bool:
     """Whether two stored values are one to DynamoDB."""
     if type(one) is type(other) and isinstance(one, (str, bytes, bool, int)):  # most values, without a copy
         return one == other
@@ -256,7 +256,7 @@ def differences(
     (an item that has no version or time yet gets one) and what templates make of these. With ``keep_updated_at``
     only the application changes the time.
     """
-    changed = [name for name, value in item.items() if name not in base or not _same(base[name], value)]
+    changed = [name for name, value in item.items() if name not in base or not same_value(base[name], value)]
     changed += [name for name in base if name not in item]
     specs = (schema.version_field, None if keep_updated_at else schema.updated_at_field)
     automatic = {spec.name: spec.attribute for spec in specs if spec and base.get(spec.attribute) is not None}
@@ -276,7 +276,7 @@ def differences(
                 ignored |= {
                     spec.attribute
                     for spec in derived
-                    if spec.attribute in base and _same(base[spec.attribute], schema.render_template(spec, before))
+                    if spec.attribute in base and same_value(base[spec.attribute], schema.render_template(spec, before))
                 }
             except Exception:  # noqa: BLE001, S110 - the old version or time does not decode: a change repairs it
                 pass

@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
 from dynamoxy._deleting import DeleteMany
-from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, unchanged
+from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, same_value, unchanged
 from dynamoxy._patching import (
     EMPTY_PATCH,
     AllFields,
@@ -249,6 +249,13 @@ def _differs(value: Any, other: Any) -> bool:
         return bool(value != other)
     except Exception:  # noqa: BLE001 - an application's type whose comparison fails
         return True
+
+
+def _same_stored(one: Mapping[str, Any], other: Mapping[str, Any], name: str) -> bool:
+    """Whether two stored items hold the same value in an attribute, or both have none."""
+    if name in one and name in other:
+        return same_value(one[name], other[name])
+    return name not in one and name not in other
 
 
 def _copied(value: Any) -> Any:
@@ -458,6 +465,11 @@ class _WritePlan:
         self.needs_item: bool = False
         # The version an update stores, of an instance or not; one sent again stores another (_same_version).
         self.stores_version: str | None = None
+        # An update of an instance: its caller's actions, and the item and ModelState.sets that
+        # it was planned from, by which its answer is compared with others that came first.
+        self.actions: Sequence[UpdateAction] = ()
+        self.base: dict[str, Any] | None = None
+        self.sets_before: dict[str, object] | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
         # transaction cut after it was sent keeps the write pending (ADR 0046).
         self.owner: Any = None
@@ -997,13 +1009,15 @@ class Repository[M]:
         pending = list(state.pending or ()) if state is not None else []
         reads = 0
         while True:
-            held = (state.stored, state.pending) if state is not None else (None, None)
+            held = (state.stored, state.pending, state.reads) if state is not None else (None, None, None)
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
             # older, and older values must not replace what the instance holds. It is read again, unless the instance
-            # holds just what was read (another refresh()).
+            # holds just what was read (another refresh()), or once it fell behind meanwhile: then it does not hold it.
             overtaken = state is not None and (
-                state.pending != held[1] or (state.stored != held[0] and state.stored != item)
+                state.pending != held[1]
+                or (state.stored != held[0] and state.stored != item)
+                or (state.behind and state.reads is not held[2])
             )
             reads += 1
             if not overtaken or reads >= _REPLANS:
@@ -1023,7 +1037,7 @@ class Repository[M]:
             _drop_pending(state, pending)
             if not overtaken:
                 self._stand_on(instance, state.pending or ())
-            elif self.schema.version_field is not None:
+            elif behind or self.schema.version_field is not None:
                 self._fall_behind(instance)  # other tasks kept writing it: what was read last may be older too
         elif behind:
             self._fall_behind(instance)
@@ -1057,6 +1071,41 @@ class Repository[M]:
                         schema.remember_made(instance)
                     return
         self._assign(instance, self._load_written(item, operation, applied=applied), item)
+
+    def _assign_answer(self, instance: M, write: _WritePlan, item: dict[str, Any]) -> None:
+        """Sets ``instance`` to the ``item`` that an update of it returned (ADR 0046).
+
+        Answers of tasks that share an instance come in any order. A version refuses what is made from the older of
+        two items. Without one, an answer that comes after that of another write is taken as it is when it holds
+        what changed in the instance since this update was planned: then it is the newer item. Otherwise the
+        instance takes over what this update set, and keeps the rest. When both changed one attribute, nothing tells
+        which value is the later one: the instance is behind its item until it is read again.
+        """
+        state = self.schema.state(instance)
+        if state is None or self.schema.version_field is not None or not write.actions:
+            self._assign_written(instance, item, "update", applied=bool(write.actions))
+            return
+        now, base, sets, before = state.stored, write.base, state.sets or {}, write.sets_before or {}
+        mark = object()
+        mine = {str(action.path.elements[0]): mark for action in write.actions}
+        state.sets = {**sets, **mine}
+        if now is not base and now is not None:
+            computed = self.schema._computed_attributes
+            changed = {
+                name
+                for name in now.keys() | item.keys()
+                if name not in computed
+                and not _same_stored(now, item, name)
+                and (sets.get(name) is not before.get(name) or (base is not None and not _same_stored(now, base, name)))
+            }
+            if state.behind or not changed.isdisjoint(mine):
+                state.stored, state.reads = dict(now), object()  # as changed, for the answers still to come
+                self._fall_behind(instance)
+                return
+            if changed:
+                kept = {name: value for name, value in now.items() if name not in mine}
+                item = kept | {name: value for name, value in item.items() if name in mine}
+        self._assign_written(instance, item, "update")
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1572,8 +1621,9 @@ class Repository[M]:
             raise self._not_sent(
                 instance,
                 operation,
-                "an earlier write of this instance was applied, and its item could "
-                "not be read back or did not load, so that the instance does not hold what is stored: refresh() "
+                "an earlier write of this instance was applied, and its item could not be read back or did not "
+                "load, or two tasks changed the same attribute through this instance at once, so that the instance "
+                "may not hold what is stored: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
 
@@ -1653,7 +1703,8 @@ class Repository[M]:
         if state is not None:
             state.stored = dict(item) if item is not None else None
             state.repository = self
-            state.behind = False
+            if not state.behind or planned_on is MISSING or state.reads == planned_on:
+                state.behind = False  # else it fell behind since this write was planned
 
     def _overtaken(self, instance: M, planned_on: Any) -> bool:
         """Whether another task's read or update gave a versioned instance an item since a put or save was planned."""
@@ -2578,7 +2629,8 @@ class Repository[M]:
         if not changing and not standalone:
             raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
-        held_reads, puts = (state.reads, state.puts) if state is not None else (None, 0)
+        held_reads, held_item, held_sets = (state.reads, state.stored, state.sets) if state is not None else (None,) * 3
+        puts = state.puts if state is not None else 0
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
                 f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
@@ -2930,7 +2982,7 @@ class Repository[M]:
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read
                 )
             if attributes is not None:
-                self._assign_written(instance, attributes, "update", applied=bool(actions_list))
+                self._assign_answer(instance, write, attributes)
 
         async def after() -> None:
             if changing and instance is not None and hooks.has("after_update", type(instance)):
@@ -2964,6 +3016,7 @@ class Repository[M]:
             write.planned_on = held_reads
             write.new_version = stored_version
             write.owner, write.puts = instance, puts
+            write.actions, write.base, write.sets_before = actions_list[: len(actions)], held_item, held_sets
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write

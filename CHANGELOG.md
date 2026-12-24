@@ -50,6 +50,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   once, the one that was cancelled after it was applied was applied again when it was made again. The answer of a `refresh()` or `update()` that comes after another task's `save()`
   of a versioned instance no longer passes the values from before that save off as the version it stored: the next write
   raises `VersionConflictError` instead of undoing it. `refresh()` reads the item again when another task wrote the instance meanwhile.
+- **A `save()` after two `update()` calls at once of an instance without a version undoes neither.** When their answers came in the other order, the
+  instance held the older item, and `save()` stored it. When both changed the same attribute, `save()` raises `ConditionalCheckFailedError` until a
+  `refresh()`, as nothing tells which value is the later one (#484).
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests.
 - Lists and maps in an item given to `put_item()` of a batch writer are written as they were then, also when they change before the flush.

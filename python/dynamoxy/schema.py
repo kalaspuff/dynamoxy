@@ -832,6 +832,8 @@ class ModelState:
             or a write answers with its item (ADR 0046).
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
+        sets: An object for each attribute that an answered update of the instance set, a new one each time. For
+            models without a version, whose updates tell by it what others set since they were planned (ADR 0046).
         puts: How many times a batch writer queued a put of the instance.
         newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
             (the key of one it deleted). A flush would undo it with one of those puts.
@@ -847,6 +849,7 @@ class ModelState:
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
     reads: object = None  # copies and pickles start over
+    sets: dict[str, object] | None = None  # as reads
     puts: int = 0  # as reads, and so are the two below
     newest: tuple[int, dict[str, Any]] | None = None
     flushed: Any = None
@@ -1413,6 +1416,13 @@ class ModelSchema:
         self._timestamps = self.created_at_field is not None or self.updated_at_field is not None
         # Fields dynamoxy sets on writes (empty in new instances and copies).
         self._automatic: tuple[str, ...] = tuple(spec.name for spec in fields if spec.set_on_writes)
+        #: What every write sets, or renders from other fields: it does not tell which of two items is the newer one.
+        self._computed_attributes: frozenset[str] = frozenset(
+            (
+                WRITE_ID_ATTRIBUTE,
+                *(spec.attribute for spec in fields if spec.template is not None or spec is self.updated_at_field),
+            )
+        )
         #: Fields that a write may set on its instance and the application may assign too: ``created_at``, and epoch
         #: datetimes, which are stored in whole units.
         self._assignable: tuple[str, ...] = tuple(
