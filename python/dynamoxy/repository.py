@@ -1162,7 +1162,7 @@ class Repository[M]:
                 behind = any(not _same_stored(now, item, attribute) for attribute in changed)
             elif now is None and kept:  # assigned since a cut put, which need not have made this item
                 behind = not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
-            behind = behind or (state.behind and bool(kept))  # what they were made on was not this item's either
+            behind = behind or (state.is_astray and bool(kept))  # they still are
         else:
             mine: Collection[str] = basis.stores or ()
             if basis.settled:
@@ -1204,7 +1204,7 @@ class Repository[M]:
         for name, value in kept.items():
             schema.adapter.set(instance, name, value)
         if behind:
-            self._fall_behind(instance)
+            self._fall_behind(instance, astray=True)
 
     def _kept(self, instance: M, basis: _Basis, *, address: bool = True) -> dict[str, Any]:
         """The application's changes that a write did not store, by field: they go on top of the item that it left.
@@ -2793,16 +2793,17 @@ class Repository[M]:
         item = state.stored if write.mode == "update" and write.call is not None and not write.call[0] else None
         _end_pending(state, write.known or (), item, deleted=write.mode == "delete")  # patch() of nothing: it read
 
-    def _fall_behind(self, instance: M) -> None:
+    def _fall_behind(self, instance: M, *, astray: bool = False) -> None:
         """Notes that a write of ``instance`` was applied, and that its item could not be read back.
 
         Its caller knows that it was applied: one that was cut stays pending, and settles by that.
         Until the instance is read again or a write answers with its item, it refuses the writes of
         the whole of it (:meth:`_refuse_partial`), which would take that write back; one that
-        holds only the fields a projection read refuses them already.
+        holds only the fields a projection read refuses them already. ``astray``: ``ModelState.astray``.
         """
         state = self.schema.state(instance)
         if state is not None and not state.partial:
+            state.astray = astray or state.is_astray
             state.behind, state.fell = True, object()
 
     def _own_pending(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:

@@ -842,6 +842,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
+        astray: Why it is behind, in a model with a version: the item is known, but the changes on top were not made
+            from it. No write ends that as long as one of them is left.
         fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0066).
@@ -869,11 +871,17 @@ class ModelState:
     read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
     batched: list[Any] | None = None  # as reads
+    astray: bool = False
 
     @property
     def loaded(self) -> bool:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
+
+    @property
+    def is_astray(self) -> bool:
+        """Whether the instance is behind as :attr:`astray` says (of a pickle, ``behind`` says it)."""
+        return self.behind and (self.astray or self.behind is not True)
 
     def forget(self) -> None:
         """The stored item is no longer the one that was read last, and what it is now is not known."""
@@ -900,7 +908,7 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, given=self.given, behind=self.behind)
-        copied.forgotten, copied.read = self._left_out(), self.read
+        copied.forgotten, copied.read, copied.astray = self._left_out(), self.read, self.astray
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any]] | None:
@@ -916,13 +924,16 @@ class ModelState:
             behind=self.behind,
             forgotten=copy.deepcopy(self._left_out(), memo),
             read=self.read,
+            astray=self.astray,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
         # dynamoxy 0.9 and later read it. Without a stored item, `given` names the last one (`last`).
         last = self.last
         given = self.given if self.stored is not None or last is None else (last, self.gave())
-        return ModelState, (self.stored, None, self.partial, None, given, self.behind)
+        # An earlier version, which has no `astray`, reads 2 as behind too.
+        behind = 2 if self.is_astray else self.behind
+        return ModelState, (self.stored, None, self.partial, None, given, behind)
 
 
 class ModelAdapter(Protocol):

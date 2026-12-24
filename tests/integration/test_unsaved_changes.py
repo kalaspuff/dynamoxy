@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import pickle
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable
@@ -545,6 +546,38 @@ async def test_a_transaction_that_is_not_read_back_ends_the_change_that_it_repla
     assert (await stored(users)).name == "later"
 
 
+@pytest.mark.parametrize("model", [Profile, VersionedProfile])
+async def test_a_change_stays_after_an_update_that_was_not_read_back_and_another(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    """The items follow each other, so that the next ``save()`` stores the change."""
+    await client.create_tables(model)
+    users = client.model(model)
+    user = await created(users)
+    reads, lost = iter(()), False
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal lost
+        if request.operation not in WRITTEN and next(reads, True) is False:
+            raise dynamoxy.InternalServerError("the read failed")
+        response = await call_next(request)
+        if lost and request.operation in WRITTEN:
+            lost = False
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        return response
+
+    client.use(fail)
+    user.city, lost, reads = "Oslo", True, iter((True, False))
+    with pytest.raises(dynamoxy.DynamoxyError):  # one read tells that it was applied, and the next one fails
+        await users.update(user, model.name.set("Grace"), token=uuid.uuid4().hex)
+    with pytest.raises((dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError)):
+        await users.save(user)
+    await users.update(user, model.logins.add(1))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city, now.logins) == ("Grace", "Oslo", 1)
+
+
 @pytest.mark.parametrize("cut_first", ["create", "upsert"])
 async def test_a_field_emptied_after_a_cut_write_that_may_have_created_the_item_is_removed(
     client: dynamoxy.Client, users: Any, cut_first: str
@@ -562,9 +595,10 @@ async def test_a_field_emptied_after_a_cut_write_that_may_have_created_the_item_
     assert (now.name, now.tags, user.name, user.tags) == ("", set(), "", set())
 
 
+@pytest.mark.parametrize("copied", ["itself", "copied", "pickled"])
 @pytest.mark.parametrize("then", [None, *WRITES], ids=lambda write: write.__name__ if write else "nothing")
 async def test_what_was_assigned_after_a_cut_create_is_not_saved_over_another_writers_item(
-    client: dynamoxy.Client, then: Write | None
+    client: dynamoxy.Client, then: Write | None, copied: str
 ) -> None:
     """The ``create()`` was refused, and nobody heard of it: the item that the update left is another writer's."""
     await client.create_tables(VersionedProfile)
@@ -575,6 +609,10 @@ async def test_what_was_assigned_after_a_cut_create_is_not_saved_over_another_wr
     user.name = "Mary"
     await users.update(user, VersionedProfile.logins.add(1))
     assert (user.name, user.city, user.logins) == ("Mary", "Paris", 1)
+    if copied == "copied":
+        user = copy.copy(user)
+    elif copied == "pickled":
+        user = pickle.loads(pickle.dumps(user))
     if then is not None:  # it knows the item now, but the value was not made from it
         await then(client, users, user)
         assert user.name == "Mary"
