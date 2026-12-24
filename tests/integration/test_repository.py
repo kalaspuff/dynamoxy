@@ -6,6 +6,7 @@ import asyncio
 import copy
 import dataclasses
 import enum
+import gc
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -15,7 +16,21 @@ import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, F, GlobalIndex, Model, Projection, attr, field, partition_key, sort_key, updated_at, version
+from dynamoxy import (
+    Attr,
+    F,
+    GlobalIndex,
+    Model,
+    Projection,
+    attr,
+    field,
+    partition_key,
+    sort_key,
+    testing,
+    updated_at,
+    version,
+)
+from dynamoxy.repository import _WritePlan
 from dynamoxy.schema import schema_of
 from tests.conftest import ClientFactory
 from tests.helpers import at, record_consistent_reads, wait_for
@@ -2370,3 +2385,22 @@ async def test_a_key_given_many_times_is_decoded_once(client: dynamoxy.Client) -
     found = await events.batch_get([one, two, missing, one, {"stream": "s", "seq": Decimal("1.0")}] + [one] * 500)
     assert [event.seq for event in found] == [1, 2, 1, 1] + [1] * 500
     assert len({id(event) for event in found}) == 2
+
+
+async def test_planned_writes_are_freed_without_the_garbage_collector() -> None:
+    """A plan that its own functions refer to is a cycle, which costs each write some 3 µs in collections."""
+    async with testing.memory_client(tables=(User,)) as client:
+        users = client.model(User)
+        user = await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+        gc.collect()
+        before = {id(one) for one in gc.get_objects() if type(one) is _WritePlan}
+        gc.disable()
+        try:
+            await users.put(user)
+            await users.save(user)
+            await users.update(user, User.name.set("Bea"))
+            await users.delete(user)
+            left = [one for one in gc.get_objects() if type(one) is _WritePlan and id(one) not in before]
+        finally:
+            gc.enable()
+    assert left == []
