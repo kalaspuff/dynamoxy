@@ -2468,3 +2468,106 @@ async def test_automatic_timestamps_are_stored_by_the_codec_of_their_annotation(
     async with client.transaction() as tx:
         tx.create(stamp := model(stamp_id="s1"))
     await check(stamp)
+
+
+class SecondsText(dynamoxy.codecs.Codec[datetime]):
+    """Whole seconds as text, by a codec that leaves the rest to ``encode()``."""
+
+    dynamo_type = "S"
+
+    @override
+    def validate(self, value: Any) -> datetime:
+        if not isinstance(value, datetime):
+            raise ValueError("expected a datetime")
+        return value
+
+    @override
+    def encode(self, value: datetime) -> str:
+        return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @override
+    def decode(self, value: Any) -> datetime:
+        return datetime.fromisoformat(value)
+
+
+class CutOnValidation(dynamoxy.codecs.DateTimeCodec):
+    """Whole seconds only in ``validate()``: the write must store the value it validated."""
+
+    @override
+    def validate(self, value: Any) -> datetime:
+        return super().validate(value).replace(microsecond=0)
+
+
+type EncodedSecond = Annotated[datetime, dynamoxy.UseCodec(SecondsText())]
+type ValidatedSecond = Annotated[datetime, dynamoxy.UseCodec(CutOnValidation("iso_z"))]
+
+
+class CodecEntry(Model, table="entries"):
+    entry_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key(template="AT#{made}")
+    label: Attr[str] = field(default="")
+    made: Attr[EncodedSecond] = dynamoxy.created_at()
+    changed: Attr[ValidatedSecond] = updated_at()
+    changed_key: Attr[str] = field(template="C#{changed}")
+
+
+class PydanticCodecEntry(dynamoxy.PydanticModel, table="entries"):
+    entry_id: Annotated[str, dynamoxy.PartitionKey()]
+    sk: Annotated[str | None, dynamoxy.SortKey(template="AT#{made}")] = None
+    label: str = ""
+    made: Annotated[ValidatedSecond | None, dynamoxy.CreatedAt()] = None
+    changed: Annotated[EncodedSecond | None, dynamoxy.UpdatedAt()] = None
+    changed_key: Annotated[str | None, dynamoxy.Template("C#{changed}")] = None
+
+
+@pytest.mark.parametrize("model", [CodecEntry, PydanticCodecEntry])
+async def test_automatic_timestamps_hold_what_their_codec_stores(client: dynamoxy.Client, model: Any) -> None:
+    await client.create_tables(model)
+    entries: Any = client.model(model)
+
+    async def check(entry: Any) -> None:
+        raw = await entries.table.get(entry.primary_key(), consistent=True)
+        assert raw is not None
+        assert raw["sk"] == f"AT#{raw['made']}"
+        assert raw["changed_key"] == f"C#{raw['changed']}"
+        read = model.from_item(raw)
+        assert entry.made.microsecond == entry.changed.microsecond == 0
+        assert (entry.made, entry.changed, entry.sk) == (read.made, read.changed, read.sk)
+
+    entry = await entries.create(model(entry_id="e1"))
+    await check(entry)
+    entry.label = "saved"  # its key is rendered from the time it holds: another one would be another item
+    await entries.save(entry)
+    await check(entry)
+    await check(await entries.update(entry, model.label.set("updated")))
+    async with client.batch_writer() as batch:
+        await batch.put(entry := model(entry_id="e2"))
+    await check(entry)
+
+
+@pytest.mark.parametrize("stored", ["epoch", "epoch_ms"])
+async def test_a_timestamp_with_a_codec_reads_the_numbers_stored_while_the_codec_was_ignored(
+    client: dynamoxy.Client, stored: Any
+) -> None:
+    class Old(Model, table="olds", datetime_format=stored):
+        old_id: Attr[str] = partition_key()
+        made: Attr[datetime] = dynamoxy.created_at()
+        changed: Attr[datetime] = updated_at()
+
+    class New(Model, table="olds", datetime_format=stored):
+        old_id: Attr[str] = partition_key()
+        made: Attr[Annotated[datetime, dynamoxy.UseCodec(dynamoxy.codecs.DateTimeCodec("iso_z"))]] = (
+            dynamoxy.created_at()
+        )
+        changed: Attr[Second] = updated_at()
+
+    await client.create_tables(Old)
+    old = await client.model(Old).create(Old(old_id="o1"))
+    news = client.model(New)
+    new = await news.get_or_raise(New.old_id.eq("o1"))
+    assert (new.made, new.changed) == (old.made, old.changed)
+    await news.save(new)
+    raw = await news.table.get({"old_id": "o1"})
+    assert raw is not None
+    assert raw["changed"].endswith("Z")
+    assert (await news.get_or_raise(New.old_id.eq("o1"))).made == old.made
