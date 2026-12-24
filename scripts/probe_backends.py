@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import re
 import secrets
@@ -35,7 +36,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 if str(Path(__file__).resolve().parent) not in sys.path:  # when a test loads the script
     sys.path.append(str(Path(__file__).resolve().parent))
@@ -780,12 +781,14 @@ async def settling(probe: Probe) -> None:
     lose = Lose(client)
     wallets, tickets = client.model(Wallet), client.model(Ticket)
 
+    once = uuid.uuid4().hex[:12]  # DynamoDB remembers a token for ten minutes, also for another run's tables
+
     async def held(key: str) -> Any:
         item = await wallets.get(Wallet.wallet_id.eq(key), consistent=True)
         return None if item is None else item.balance
 
     async def token_update(key: str) -> Any:
-        return await wallets.update(Wallet.wallet_id.eq(key), Wallet.balance.add(1), token=f"token-{key}")
+        return await wallets.update(Wallet.wallet_id.eq(key), Wallet.balance.add(1), token=f"{once}-{key}")
 
     for how, label in ((dynamoxy.WriteOutcomeUnknownError, "lost"), (asyncio.CancelledError, "cut")):
         for kind, operation in (
@@ -862,16 +865,17 @@ async def tokens(probe: Probe) -> None:
     name = table.physical_name
     await wallets.create(Wallet(wallet_id="k1"))
     key = Wallet.wallet_id.eq("k1")
-    await wallets.update(key, Wallet.balance.add(5), token="applied")
-    await probe.fact("another_write_after_applied", wallets.update(key, Wallet.balance.add(7), token="applied"))
-    refused = wallets.update(key, Wallet.balance.add(-50), condition=Wallet.balance >= 50, token="refused")
+    applied, rejected, used = (uuid.uuid4().hex for _ in range(3))
+    await wallets.update(key, Wallet.balance.add(5), token=applied)
+    await probe.fact("another_write_after_applied", wallets.update(key, Wallet.balance.add(7), token=applied))
+    refused = wallets.update(key, Wallet.balance.add(-50), condition=Wallet.balance >= 50, token=rejected)
     await probe.fact("refused", refused)
-    await probe.fact("another_write_after_refused", wallets.update(key, Wallet.balance.add(1), token="refused"))
+    await probe.fact("another_write_after_refused", wallets.update(key, Wallet.balance.add(1), token=rejected))
     stale = await wallets.get_or_raise(key, consistent=True)
     await wallets.update(key, Wallet.balance.add(1))
-    await probe.fact("stale_instance", wallets.update(stale, Wallet.balance.add(1), token="used-up"))
+    await probe.fact("stale_instance", wallets.update(stale, Wallet.balance.add(1), token=used))
     fresh = await wallets.get_or_raise(key, consistent=True)
-    await probe.fact("fresh_instance_same_token", wallets.update(fresh, Wallet.balance.add(1), token="used-up"))
+    await probe.fact("fresh_instance_same_token", wallets.update(fresh, Wallet.balance.add(1), token=used))
     probe.note("balance", (await wallets.get_or_raise(key, consistent=True)).balance)
 
     # Open after round 8: a cancellation with a ValidationError reason that is not about the table's key.
@@ -1204,14 +1208,45 @@ WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore")
 # ---- commands --------------------------------------------------------------------------------
 
 
+def say(text: str, *, to: TextIO | None = None) -> None:
+    """Prints to stderr, or ``to``; nothing when nobody reads it any longer, so that a run still tidies up.
+
+    A closed terminal, or a pipe whose reader ended, raises ``OSError``.
+    """
+    with contextlib.suppress(OSError):
+        print(text, file=to or sys.stderr, flush=True)
+
+
+async def patient(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+    """Makes a call again that is throttled in all its attempts: a new on-demand table does that to large writes.
+
+    Eleven items of 390 KB at once are enough. Rather than more attempts of the client, since a budget
+    (:class:`Meter`) sets aside what all of them could cost, and a call of 8,600 write units has four.
+    """
+    for wait in (5, 10, 20, 30):
+        try:
+            return await call_next(request)
+        except dynamoxy.ThrottlingError:
+            pass
+        except dynamoxy.TransactionCanceledError as error:
+            if not {"ThrottlingError", "ProvisionedThroughputExceeded"} & {
+                each.code for each in error.cancellation_reasons
+            }:
+                raise
+        await asyncio.sleep(wait)
+    return await call_next(request)
+
+
 def make_client(target: str, prefix: str, args: argparse.Namespace, **options: Any) -> dynamoxy.Client:
     if target == "memory":
         return testing.memory_client(table_prefix=prefix, **options)
     if target == "aws":
-        # A new on-demand table throttles bursts of large writes (eleven 390 KB items at once):
-        # more attempts, longer backoff.
-        options.setdefault("retry", dynamoxy.RetryPolicy(max_attempts=12, base_delay=0.5, max_delay=20))
-        return dynamoxy.Client(region=args.region, table_prefix=prefix, **options)
+        retry = options.pop("retry", None)
+        policy = retry or dynamoxy.RetryPolicy(base_delay=0.5, max_delay=20)
+        client = dynamoxy.Client(region=args.region, table_prefix=prefix, retry=policy, **options)
+        if retry is None:
+            client.use(patient)
+        return client
     endpoint = args.endpoint or DEFAULT_ENDPOINTS.get(target)
     if endpoint is None:
         raise SystemExit(f"--endpoint is needed for {target}")
@@ -1248,7 +1283,7 @@ async def delete_tables(client: dynamoxy.Client, prefix: str, asked: Iterable[st
             except dynamoxy.ResourceNotFoundError:
                 return None  # deleted meanwhile
             except dynamoxy.DynamoxyError as error:
-                print(f"could not delete {name} ({error}): run cleanup later", file=sys.stderr)
+                say(f"could not delete {name} ({error}): run cleanup later")
                 return None
         return name
 
@@ -1293,7 +1328,7 @@ class Run:
 
     async def scenario(self, name: str) -> None:
         probe = self.probe.of(name)
-        print(f"{name} ...", file=sys.stderr, flush=True)
+        say(f"{name} ...")
         started = time.monotonic()
         try:
             await SCENARIOS[name](probe)
@@ -1301,7 +1336,7 @@ class Run:
             self.probe.facts[name]["scenario_failed"] = probe.error(error)
         finally:
             await probe.close()
-        print(f"{name} took {time.monotonic() - started:.0f} s", file=sys.stderr, flush=True)
+        say(f"{name} took {time.monotonic() - started:.0f} s")
 
     async def waiting(self, names: list[str]) -> None:
         """Those of ``names`` that mostly wait, at once."""
@@ -1323,7 +1358,7 @@ class Run:
 async def run(args: argparse.Namespace) -> dict[str, Any]:
     prefix = f"{PREFIX}{secrets.token_hex(3)}-"
     selected = args.only or [name for name in SCENARIOS if not (args.fast and name in WAITING)]
-    print(f"at most {BUDGET.dollars:.2f} USD", file=sys.stderr)
+    say(f"at most {BUDGET.dollars:.2f} USD")
     one = Run(args, prefix)
     try:
         if args.target == "memory":  # whose clock scenarios set forward
@@ -1338,7 +1373,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             await delete_tables(one.client, prefix)
         finally:
             await one.client.close()
-    print(f"spent: {json.dumps(one.spent.summary())}", file=sys.stderr)
+    say(f"spent: {json.dumps(one.spent.summary())}")
     return one.result()
 
 

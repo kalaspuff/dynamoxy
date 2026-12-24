@@ -327,7 +327,11 @@ class Writer:
         except BudgetError as error:
             # A call may have sent a request before the one that was refused.
             return self._ended(what, Told("unknown", error=error))
-        except (dynamoxy.WriteOutcomeUnknownError, dynamoxy.IdempotentParameterMismatchError) as error:
+        except (
+            dynamoxy.WriteOutcomeUnknownError,
+            dynamoxy.IdempotentParameterMismatchError,
+            dynamoxy.TransactionInProgressError,  # an earlier attempt with its token still runs
+        ) as error:
             return self._ended(what, Told("unknown", error=error))
         except (*REFUSED, *expected) as error:
             return self._ended(what, Told("refused", error=error))
@@ -839,7 +843,7 @@ class Large(Writer):
         return (f"{op} " * (size // (len(op) + 1) + 1))[:size]
 
     async def run(self, until: float) -> None:
-        """Its writes, spread over the time: they have a part of the budget to themselves (:class:`Pace`)."""
+        """Its writes, spread over the time: they cost a good part of the budget."""
         started = time.monotonic()
         rounds = self.crew.large_rounds
         for step in range(rounds * self.ITEMS):
@@ -917,51 +921,60 @@ class Large(Writer):
 
 
 class Pace:
-    """Spreads a budget over the time that a job has."""
+    """Spreads a budget over the time that a job has.
+
+    Each slot of the clock has an even part of what is left, which is used at once: the processes, whose clocks are
+    the same, then all write in the same moments, and meet each other as often as they can. A call that cost a
+    lot, such as a cut one that is charged for all its attempts, makes the later slots smaller, and nobody waits for it.
+    """
 
     #: How much of the budget the steps may use up: what is left is for the last calls and their attempts.
     SHARE = 0.85
 
-    def __init__(self, meter: Meter, seconds: float, *, heavy: float = 0.0) -> None:
+    def __init__(self, meter: Meter, seconds: float) -> None:
         self.meter = meter
         self.seconds = seconds
         self.started = time.monotonic()
-        # What of the budget is for the heavy calls, which come rarely: the other steps do not wait for them.
-        self.heavy = heavy
-        # Each slot of the clock has a share, which is used at once: the processes, whose clocks are the same, then
-        # all write in the same moments, and meet each other as often as they can.
         self.slot = min(2.0, seconds / 10) or 1.0
         self.steps = 0
         self.going: set[asyncio.Task[Any] | None] = set()  # the tasks that are in a step
+        self._now = -1  # the slot that these are of
+        self._quota: tuple[float, ...] = ()
+        self._before = Budget()
 
-    def used(self) -> float:
-        """The share of the budget for light steps that is spent, and that the steps going on will spend.
-
-        Heavy calls that cost more than their part, such as a cut one that is charged for all its attempts,
-        make the budget of the light steps smaller for the whole time, rather than stop them until it is made up for.
-        """
-        spent, heavy, limit = (
-            dataclasses.astuple(each) for each in (self.meter.spent, self.meter.heavy, self.meter.limit)
+    def room(self, slot: int, left: float) -> bool:
+        """Whether the slot numbered ``slot`` has something for one more step, with ``left`` seconds to go."""
+        spent, limit = dataclasses.astuple(self.meter.spent), dataclasses.astuple(self.meter.limit)
+        remains = [most * self.SHARE - cost for cost, most in zip(spent, limit, strict=True)]
+        if min(remains) <= 0:
+            return False
+        if slot != self._now:
+            self._now, self._before = slot, self.meter.spent
+            self._quota = tuple(rest / max(1.0, left / self.slot) for rest in remains)
+        before = dataclasses.astuple(self._before)
+        # The steps that are going on will cost what one did so far, on average.
+        ahead = len(self.going) / max(self.steps, 1)
+        return all(
+            cost - old + ahead * cost < quota or cost == old == 0
+            for cost, old, quota in zip(spent, before, self._quota, strict=True)
         )
-        used = 0.0
-        for cost, rare, most in zip(spent, heavy, limit, strict=True):
-            left = most - max(rare, most * self.heavy)
-            used = max(used, (cost - rare) / left if left > 0 else 1.0)
-        return used * (1 + len(self.going) / max(self.steps - len(self.going), 1))
 
     async def turn(self) -> bool:
         """Waits until the budget has something for a step of this task; whether there is time for one."""
         task = asyncio.current_task()
         self.going.discard(task)
         while (passed := time.monotonic() - self.started) < self.seconds:
-            into = time.time() % self.slot
-            now = min(1.0, (passed - into + self.slot) / self.seconds)
-            if self.used() < self.SHARE * now:
+            slot, into = divmod(time.time(), self.slot)
+            if self.room(int(slot), self.seconds - passed) or (not self.going and self._idle(int(slot))):
                 self.steps += 1
                 self.going.add(task)
                 return True
             await asyncio.sleep(min(self.slot - into, self.seconds - passed) + 0.005)
         return False
+
+    def _idle(self, slot: int) -> bool:
+        """Whether nothing was spent in ``slot`` yet, and something may be: one step then goes on, whatever it costs."""
+        return slot == self._now and self.meter.spent == self._before and self._quota != ()
 
     def stats(self) -> dict[str, Any]:
         """For how long the job worked, of how long it was meant to."""
@@ -984,7 +997,7 @@ class Crew:
         self.counts.watch(client)
         self.lags: list[float] = []
         self.bulk_size = 99 if job.budget.writes >= 30_000 else 14
-        self.pace = Pace(meter, job.seconds, heavy=0.3 if job.large else 0.15 if self.bulk_size > 14 else 0.0)
+        self.pace = Pace(meter, job.seconds)
         #: Up to how many seconds a call is given that is cut: around the time that one takes.
         self.cut = 0.01 if job.target == "memory" else 0.12
         #: For how long a request whose caller is gone may still be on its way.
@@ -1173,7 +1186,8 @@ def run_network(job: Job, proxy: Any, endpoint: str | None) -> None:
         pace=step,
     )
     for problem in result.violations:
-        ledger.note("budget" if "BudgetError" in problem else "problem", masked(f"network: {problem}"))
+        said = problem.split("its last calls:")[0]  # those may name a refusal that this is not about
+        ledger.note("budget" if "BudgetError" in said else "problem", masked(f"network: {problem}"))
     spent = sum((meter.spent for meter in meters), Budget())
     tally = dataclasses.asdict(result.tally)
     refused = sum(meter.refused for meter in meters)

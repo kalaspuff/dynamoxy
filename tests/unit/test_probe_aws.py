@@ -6,7 +6,9 @@ import argparse
 import asyncio
 import contextlib
 import importlib
+import io
 import json
+import sys
 import tarfile
 import time
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any
 import pytest
 
 import dynamoxy
-from dynamoxy.testing import memory_client
+from dynamoxy.testing import inject_fault, memory_client
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 
@@ -105,6 +107,16 @@ def test_a_write_of_an_unknown_outcome_that_was_read_must_stay(tmp_path: Path) -
     assert ledger.verify(writes, tables(), {}) == ["loose/3: LOST: update() e was read, and is not stored"]
 
 
+def test_a_refused_delete_does_not_hide_a_lost_write(tmp_path: Path) -> None:
+    ledger = script("probe_ledger")
+    lines = journal(tmp_path / "journal.jsonl")
+    lines += ['["start","g","delete_many()",{"named/1":{"gone":true}},null]', '["end","g","refused",null,null]']
+    stored = tables()
+    stored["named"][0] |= {"n": 1, "log": ["a"], "note": "a", "version": "v1"}
+    writes, _ = ledger.read(lines)
+    assert ledger.verify(writes, stored, {}) == ["named/1: LOST: save() b was acknowledged, and is not stored"]
+
+
 def test_a_history_in_which_a_write_vanishes_is_a_problem() -> None:
     check = script("probe_ledger").check_history
     images = [{"pk": "1", "log": log} for log in (["a"], ["a", "b"], ["a", "b", "c"])]
@@ -157,17 +169,80 @@ async def test_a_budget_is_spread_over_the_time_of_a_job() -> None:
     assert len([at for at in spent if at < 0.25]) < 70, "half of the time has half of the budget"
 
 
-async def test_heavy_calls_do_not_make_the_others_wait() -> None:
+async def test_a_call_that_cost_a_lot_makes_later_slots_smaller_and_nobody_waits() -> None:
     budget, workload = script("probe_budget"), script("probe_workload")
     async with memory_client(logging=None) as client:
         meter = budget.Meter(client, budget.Budget(writes=1000, reads=100, requests=100, received=100))
-        pace = workload.Pace(meter, 100.0, heavy=0.3)
-        meter.spent = meter.heavy = budget.Budget(writes=300)
-        assert pace.used() == 0
-        meter.spent = meter.heavy = budget.Budget(writes=600)  # more than their part
-        assert pace.used() == 0
-        meter.spent += budget.Budget(writes=100)
-        assert pace.used() == pytest.approx(100 / 400), "less is left for the others"
+        pace = workload.Pace(meter, 100.0)
+        assert pace.room(1, left=100)
+        pace.steps = 10
+        meter.spent = budget.Budget(writes=400)
+        assert not pace.room(1, left=99), "this slot is used up"
+        assert pace.room(2, left=98), "and the next is not"
+        meter.spent = budget.Budget(writes=400 + 450 / 49 + 1)
+        assert not pace.room(2, left=98), "which has an even part of what is left"
+        meter.spent = budget.Budget(writes=850)
+        assert not pace.room(3, left=96), "the rest is for the last calls"
+
+
+async def test_a_throttled_call_of_a_scenario_is_made_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    backends = script("probe_backends")
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    async with memory_client(logging=None, retry=dynamoxy.RetryPolicy.none()) as client:
+        table = client.table("items")
+        await table.create(partition_key=("pk", "S"))
+        client.use(backends.patient)
+        inject_fault(client, operation="PutItem", error="throttling", times=2)
+        with monkeypatch.context() as patched:
+            patched.setattr(backends.asyncio, "sleep", sleep)
+            await table.put({"pk": "1"})
+        assert await table.get({"pk": "1"}) is not None
+    assert waits == [5, 10]
+
+
+def test_a_run_whose_terminal_is_gone_deletes_its_tables_and_keeps_its_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Gone(io.StringIO):
+        def write(self, text: str) -> int:
+            raise OSError(5, "Input/output error")
+
+    probe, backends = script("probe_aws"), script("probe_backends")
+    deleted: list[str] = []
+    delete_tables = backends.delete_tables
+
+    async def watched(*arguments: Any) -> list[str]:
+        deleted.extend(await delete_tables(*arguments))
+        return deleted[len(deleted) :]
+
+    monkeypatch.setattr(backends, "delete_tables", watched)
+    monkeypatch.setattr(backends, "SCENARIOS", {})
+    arguments = ["run", "--target", "memory", "--fast", "--workload", "1", "--steady", "0", "--pause", "0.02"]
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "stderr", Gone())
+        patched.setattr(sys, "stdout", Gone())
+        probe.main([*arguments, "--out", str(tmp_path)])
+    assert any(name.endswith("-versioned") for name in deleted)
+    assert list(tmp_path.glob("*.tar.gz"))
+
+
+async def test_a_scenario_that_breaks_is_a_finding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    probe, backends = script("probe_aws"), script("probe_backends")
+
+    async def breaks(_: Any) -> None:
+        raise script("probe_budget").BudgetError("Scan was not sent")
+
+    monkeypatch.setitem(backends.SCENARIOS, "breaks", breaks)
+    arguments = argparse.Namespace(target="memory", region=None, endpoint=None, out=tmp_path, seed="1", limit=1.0)
+    session = probe.Session(argparse.Namespace(**vars(arguments), pause=0.1))
+    session.scenarios = backends.Run(arguments, session.prefix)
+    await session.scenarios.scenario("breaks")
+    assert await session.finish()
+    assert ["the scenario breaks did not end" in finding for finding in session.report.values["findings"]] == [True]
 
 
 def test_a_process_that_worked_too_little_is_a_finding(tmp_path: Path) -> None:

@@ -35,8 +35,6 @@ _STATEMENTS = frozenset({"ExecuteStatement", "BatchExecuteStatement", "ExecuteTr
 
 #: Seconds without a call after which a client is no longer at work.
 GAP = 5.0
-#: What a call costs that is counted as a heavy one: write units, and bytes received.
-HEAVY = (100, 500_000)
 #: Seconds between two looks at what other calls have given back.
 WAIT = 0.01
 
@@ -128,8 +126,6 @@ class Meter:
     ) -> None:
         self.limit = limit
         self.spent = Budget()
-        #: What of it the heavy calls cost (:data:`HEAVY`).
-        self.heavy = Budget()
         self.reserved = Budget()
         self.refused = 0
         #: The tables that it was asked to create, by their whole names, whatever became of the requests.
@@ -242,8 +238,6 @@ class Meter:
             with self._lock:
                 self.reserved += reservation * -1
                 self.spent += charge
-                if charge.writes >= HEAVY[0] or charge.received >= HEAVY[1]:
-                    self.heavy += charge
                 self._mark()
 
     def _reserve(self, request: dynamoxy.Request, reservation: Budget) -> bool:

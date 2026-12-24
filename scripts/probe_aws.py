@@ -49,6 +49,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:  # when a test loads th
 import probe_backends
 import probe_ledger
 import probe_workload
+from probe_backends import say
 from probe_budget import READ_PRICE, WRITE_PRICE, Budget, Meter
 from probe_workload import Job, Kind
 
@@ -120,7 +121,7 @@ class Report:
 
     def finding(self, text: str) -> None:
         text = probe_workload.masked(text)
-        print(f"  FINDING {text if len(text) < 1000 else f'{text[:300]} ... {text[-600:]}'}", file=sys.stderr)
+        say(f"  FINDING {text if len(text) < 1000 else f'{text[:300]} ... {text[-600:]}'}")
         self.values["findings"].append(text)
         self.write()
 
@@ -332,7 +333,8 @@ class Session:
         writes, notes = probe_ledger.read(self.journals("*.jsonl"))
         for problem in notes["problem"]:
             self.report.finding(problem)
-        if self.store is None and not sum(sum(seen["faults"].values()) for seen in notes["network"]):
+        cut = sum(times for seen in notes["network"] for fault, times in seen["faults"].items() if fault != "none")
+        if self.store is None and not cut:
             self.report.finding("no connection was cut: the requests did not go through the tunnels")
         await asyncio.sleep(0 if self.store is not None else 5)  # for requests whose sender was killed
         tables = {}
@@ -565,7 +567,7 @@ class Session:
                 await self.scenarios.scenario(name)
 
     async def part(self, name: str, work: Awaitable[None]) -> None:
-        print(f"[{datetime.datetime.now():%H:%M:%S}] {name}", file=sys.stderr, flush=True)
+        say(f"[{datetime.datetime.now():%H:%M:%S}] {name}")
         try:
             await work
         finally:
@@ -575,6 +577,9 @@ class Session:
     async def finish(self) -> bool:
         """Ends the processes, deletes the tables, writes the results; whether every table is gone."""
         await self.end(self.processes)
+        for name, facts in (self.scenarios.probe.facts if self.scenarios is not None else {}).items():
+            if "scenario_failed" in facts:
+                self.report.finding(f"the scenario {name} did not end: {json.dumps(facts['scenario_failed'])}")
         spent = self.meter.spent
         for part in ("workload", "network", "latency", "connections"):
             for path in {"workload": "[abks]*x", "network": "network"}.get(part, part).split():
@@ -606,7 +611,7 @@ class Session:
         A request that was interrupted may make its table after this looked, and ``ListTables`` shows a new table
         late: it is done when it found nothing twice, by name nor in the list, some seconds apart.
         """
-        print("deleting the tables ...", file=sys.stderr, flush=True)
+        say("deleting the tables ...")
         apart = 0.0 if self.store is not None else LATE if self.args.target == "aws" else 1.0
         until, quiet = time.monotonic() + 600, 0
         while time.monotonic() < until:
@@ -625,13 +630,13 @@ class Session:
 
 
 async def run(args: argparse.Namespace) -> int:
-    print(plan(args), file=sys.stderr, flush=True)
+    say(plan(args))
     if args.target != "memory":
         try:  # credentials that are missing or may not do this, or no server: before anything is made
             async with probe_backends.make_client(args.target, "", args) as client:
                 await client.list_tables()
         except dynamoxy.DynamoxyError as error:
-            print(f"nothing was created: {probe_workload.masked(str(error))}", file=sys.stderr)
+            say(f"nothing was created: {probe_workload.masked(str(error))}")
             return 2
     session = Session(args)
     report = session.report
@@ -639,7 +644,7 @@ async def run(args: argparse.Namespace) -> int:
     told: list[str] = []
 
     def stop(name: str) -> None:
-        print(f"\n{name}: ending, and deleting the tables. Please wait.", file=sys.stderr, flush=True)
+        say(f"\n{name}: ending, and deleting the tables. Please wait.")
         if not told:
             main.cancel()
         told.append(name)
@@ -653,7 +658,7 @@ async def run(args: argparse.Namespace) -> int:
         done, _ = await asyncio.wait({main}, timeout=session.left())
         if not done:
             ended = "the time limit"
-            print("the time is over: what was measured is kept", file=sys.stderr)
+            say("the time is over: what was measured is kept")
             main.cancel()
         await asyncio.gather(main, return_exceptions=True)
         if told:
@@ -669,16 +674,16 @@ async def run(args: argparse.Namespace) -> int:
     path = report.archive()
     findings = len(report.values["findings"])
     for finding in report.values["findings"][:20]:
-        print(f"  FINDING {finding[:300]}", file=sys.stderr)
+        say(f"  FINDING {finding[:300]}")
     worked = ", ".join(
         f"{name} {did:.0f}/{meant:.0f}" for name, (did, meant) in report.values["worked_s_of_meant"].items()
     )
-    print(f"seconds worked, of those meant: {worked or 'none'}", file=sys.stderr)
-    print(f"ended by: {ended}; {findings} findings; spent {json.dumps(report.values['spent'])}", file=sys.stderr)
+    say(f"seconds worked, of those meant: {worked or 'none'}")
+    say(f"ended by: {ended}; {findings} findings; spent {json.dumps(report.values['spent'])}")
     if not gone:
         where = f" --region {args.region}" if args.region else ""
-        print(f"SOME TABLES ARE LEFT: run probe_aws.py cleanup --target {args.target}{where}", file=sys.stderr)
-    print(f"send back: {path}")
+        say(f"SOME TABLES ARE LEFT: run probe_aws.py cleanup --target {args.target}{where}")
+    say(f"send back: {path}", to=sys.stdout)
     return 0 if gone and ended == "complete" and not findings else 1
 
 

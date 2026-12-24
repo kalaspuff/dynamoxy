@@ -127,7 +127,11 @@ def verify(
     for op, write in writes.items():
         for key in write.items:
             written[key].append(op)
-    deleted = {key for key, ops in written.items() if any("gone" in writes[op].items[key] for op in ops)}
+    deleted = {
+        key
+        for key, ops in written.items()
+        if any("gone" in writes[op].items[key] and writes[op].outcome != "refused" for op in ops)
+    }
 
     for key, item in stored.items():
         problems += _check_item(key, item, writes)
