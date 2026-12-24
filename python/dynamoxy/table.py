@@ -134,14 +134,21 @@ class TableDefinition:
     models: tuple[type[Any], ...] = ()
 
     def attribute_definitions(self) -> list[tuple[str, str]]:
-        """Types of every key attribute of the table and its indexes."""
+        """Types of every key attribute of the table and its indexes.
+
+        Raises:
+            TypeError: Two keys use one attribute with different types: DynamoDB gives it one.
+        """
         definitions: dict[str, str] = {}
         keys = [self.partition_key, self.sort_key]
         for index in self.indexes:
             keys += [index.partition_key, index.sort_key]
         for key in keys:
-            if key is not None:
-                definitions[key[0]] = key[1]
+            if key is not None and definitions.setdefault(key[0], key[1]) != key[1]:
+                raise TypeError(
+                    f"keys of table {self.name!r} and its indexes use the attribute {key[0]!r} as {definitions[key[0]]} "
+                    f"and as {key[1]}: a key attribute has one type; store one of them in another attribute"
+                )
         return sorted(definitions.items())
 
 
@@ -257,6 +264,8 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
                         merged = tuple(dict.fromkeys(existing.projection.attributes + definition.projection.attributes))
                         projection = Projection("INCLUDE", merged) if merged else Projection.keys_only()
                     definition = dataclasses.replace(definition, projection=projection)
+                if existing is not None and definition.throughput is None:
+                    definition = dataclasses.replace(definition, throughput=existing.throughput)
                 indexes[spec.name] = definition
             if schema.ttl_field is not None:
                 ttl = _merge(table, ttl, schema.ttl_field.attribute, "the TTL attribute", members)
@@ -1137,7 +1146,10 @@ class Table:
             BackupError: Point-in-time recovery is not enabled, ``at`` is before the
                 earliest restorable time or in the future (``InvalidRestoreTimeException``), or the
                 target exists.
+            ValueError: ``at`` has no time zone: the wrong hours could be restored without an error.
         """
+        if at is not None and at.utcoffset() is None:
+            raise ValueError("restore_to() needs a datetime with a time zone for at=, such as datetime.now(UTC)")
         target_name = self.client.table_name(target)
         output = await self.client.call(
             "restore_table_to_point_in_time",

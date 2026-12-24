@@ -171,6 +171,10 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
+- `create_tables()` and `table.create()` raise `TypeError` when two keys (of indexes that models of one table declare, say) use one attribute with different types.
+  The table was created with the type of the last one, and refused the items of the other model. An index that several models declare keeps the `throughput=`
+  that one of them gives, in whatever order they come.
+- `table.restore_to(at=...)` refuses a datetime without a time zone. It was taken for the process's local time, so a restore could be hours off without an error.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
   failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.
