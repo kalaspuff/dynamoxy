@@ -413,8 +413,8 @@ def _end_pending(
     own next call tells what became of it (ADR 0046). An update may still arrive, unless a version refuses it then,
     or ``item`` shows that it did, or the item is ``deleted``: the next put looks for it (``_WritePlan.late``).
 
-    A put may be stored under what was answered. When the instance does not take that item, as it could not be read, what
-    was assigned since the put stays a change (:func:`note_loose`).
+    A put may be stored under what was answered. When the instance does not take that item, as it could not be read,
+    what was assigned since the put stays a change (:func:`note_loose`).
     """
     if state.pending is None:
         return

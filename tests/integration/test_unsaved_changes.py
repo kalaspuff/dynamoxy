@@ -942,7 +942,7 @@ async def test_what_an_update_stored_that_was_not_read_back_is_the_instances_own
     with contextlib.suppress(dynamoxy.DynamoxyError):  # one read tells that it was applied, and the next one fails
         await write(client, users, user)
     assert ((await stored(users)).logins, user.logins) == (3, 0)
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh()"):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="repeat this"):
         await users.save(user)
     user.logins = 7
     await users.update(user, model.city.set("Lund"))
