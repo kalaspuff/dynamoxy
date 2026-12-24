@@ -842,22 +842,22 @@ async def test_create_tables_with_exist_ok_warns_when_it_cannot_enable_the_ttl(
     assert (await table.time_to_live()).enabled, "enabled once it can be"
 
 
-class Reading(Model, table="readings"):
-    reading_id: Attr[str] = partition_key()
+class Measure(Model, table="measures"):
+    measure_id: Attr[str] = partition_key()
     place: Attr[str] = field(default="")
 
     by_place = GlobalIndex(partition_key=place, throughput=dynamoxy.Throughput(4, 2))
 
 
-class Forecast(Model, table="readings"):
-    reading_id: Attr[str] = partition_key()
+class Forecast(Model, table="measures"):
+    measure_id: Attr[str] = partition_key()
     place: Attr[str] = field(default="")
 
     by_place = GlobalIndex(partition_key=place)
 
 
-class Station(Model, table="readings"):
-    reading_id: Attr[str] = partition_key()
+class Station(Model, table="measures"):
+    measure_id: Attr[str] = partition_key()
     place: Attr[int] = field(default=0)
 
     by_number = GlobalIndex(partition_key=place)
@@ -866,11 +866,11 @@ class Station(Model, table="readings"):
 async def test_an_attribute_that_two_keys_store_as_different_types_is_refused(client: dynamoxy.Client) -> None:
     """The table was created with the type of the last one, and then refused the items of the other model."""
     with pytest.raises(TypeError, match="use the attribute 'place' as S and as N: a key attribute has one type"):
-        await client.create_tables(Reading, Station)
-    assert not await client.table("readings").exists()
+        await client.create_tables(Measure, Station)
+    assert not await client.table("measures").exists()
 
 
-@pytest.mark.parametrize("models", [(Reading, Forecast), (Forecast, Reading)])
+@pytest.mark.parametrize("models", [(Measure, Forecast), (Forecast, Measure)])
 def test_the_capacity_of_an_index_that_models_share_does_not_depend_on_their_order(
     models: tuple[type[Any], ...],
 ) -> None:

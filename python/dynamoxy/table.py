@@ -145,9 +145,10 @@ class TableDefinition:
             keys += [index.partition_key, index.sort_key]
         for key in keys:
             if key is not None and definitions.setdefault(key[0], key[1]) != key[1]:
+                kinds = f"{definitions[key[0]]} and as {key[1]}"
                 raise TypeError(
-                    f"keys of table {self.name!r} and its indexes use the attribute {key[0]!r} as {definitions[key[0]]} "
-                    f"and as {key[1]}: a key attribute has one type; store one of them in another attribute"
+                    f"keys of table {self.name!r} and its indexes use the attribute {key[0]!r} as {kinds}: "
+                    "a key attribute has one type; store one of them in another attribute"
                 )
         return sorted(definitions.items())
 
