@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 #: How much more a call may cost: well above what the same code differs between two measurements (docs/adr/0066).
 THRESHOLD = 0.02
 
+#: Each call is measured this often, and the lowest count is taken.
+ROUNDS = 5
+
 #: Valgrind processes at once, each with some of the calls.
 PROCESSES = 4
 
@@ -152,9 +155,9 @@ async def prepare(client: dynamoxy.Client) -> dict[str, tuple[int, Call]]:
     }
 
 
-async def make_calls(names: Sequence[str]) -> list[tuple[str, int, int]]:
+async def make_calls(names: Sequence[str]) -> list[tuple[str, int, float]]:
     """Makes the calls ``names``, each between two ``getpgid()``: Valgrind writes its counts at each of those."""
-    done: list[tuple[str, int, int]] = []
+    done: list[tuple[str, int, float]] = []
     async with testing.memory_client() as client:
         calls = await prepare(client)
         for name in names or calls:
@@ -164,14 +167,24 @@ async def make_calls(names: Sequence[str]) -> list[tuple[str, int, int]]:
             gc.collect()
             gc.freeze()  # what exists by now is not looked at again
             gc.disable()
-            os.getpgid(0)
-            for _ in range(count):
-                await call()
-            os.getpgid(0)
-            garbage = gc.collect()
+            garbage = 0
+            for _ in range(ROUNDS):
+                os.getpgid(0)
+                for _ in range(count):
+                    await call()
+                os.getpgid(0)
+                garbage += gc.collect()
             gc.enable()
-            done.append((name, count, garbage))
+            done.append((name, count, garbage / ROUNDS))
     return done
+
+
+def instructions(dump: Path) -> int:
+    """The instructions of one of Callgrind's files."""
+    total = re.search(r"^(?:totals|summary): (\d+)", dump.read_text(), re.MULTILINE)
+    if total is None:
+        raise SystemExit(f"{dump} has no total")
+    return int(total[1])
 
 
 def measure_calls(names: Sequence[str], directory: Path) -> Costs:
@@ -193,16 +206,15 @@ def measure_calls(names: Sequence[str], directory: Path) -> Costs:
         raise SystemExit(f"the calls {', '.join(names)} failed:\n{result.stdout}\n{result.stderr}")
     costs: Costs = {}
     made = json.loads(output.read_text())
+    expected = 2 * ROUNDS * len(made)
     dumps = len(list(directory.glob("counts.*")))
-    if dumps not in (2 * len(made), 2 * len(made) + 1):  # and one at the end, by some versions
-        raise SystemExit(
-            f"Valgrind wrote {dumps} counts for {len(made)} calls: getpgid() was not seen, or by others too"
-        )
+    if dumps not in (expected, expected + 1):  # and one at the end, by some versions
+        raise SystemExit(f"Valgrind wrote {dumps} counts, not {expected}: getpgid() was not seen, or called by others")
+    # Each getpgid() ends one: what came before the round (odd numbers), then the round (even ones).
+    totals = [instructions(Path(f"{counts}.{number}")) for number in range(2, expected + 1, 2)]
     for position, (name, count, garbage) in enumerate(made):
-        text = Path(f"{counts}.{2 * position + 2}").read_text()
-        total = re.search(r"^(?:totals|summary): (\d+)", text, re.MULTILINE)
-        assert total is not None
-        costs[name] = {"instructions": int(total[1]) / count, "garbage": garbage / count}
+        rounds = totals[position * ROUNDS : (position + 1) * ROUNDS]
+        costs[name] = {"instructions": min(rounds) / count, "garbage": garbage / count}
     return costs
 
 
