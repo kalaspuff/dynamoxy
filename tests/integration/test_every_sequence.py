@@ -393,3 +393,66 @@ async def test_no_long_sequence_of_calls_loses_or_repeats_a_change(model: Any, s
         for _ in range(500 if LENGTH == 2 else 20_000)
     )
     await check(model, start, sequences)
+
+
+#: Calls and assignments around the change of another writer, which sets the clicks once in each sequence.
+AROUND = ("assign", "save!", "save-", "put+", "batch_put!", "set!", "add views!", "add views+", "patch note+")
+AROUND += ("with token+", "in transaction+")
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(model: Any, start: str) -> None:
+    """Once an update of the instance was answered with the other writer's value, only who saw that value replaces it.
+
+    The instance keeps what was assigned to the field before, and a ``save()`` or ``put()`` of it is refused.
+    """
+    undone: list[str] = []
+    refused = 0
+    cut = Cut()
+    async with (
+        testing.memory_client(tables=(model,), retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as other,
+    ):
+        client.use(cut)
+        # A batch writes no guards of unique values, and is refused for them.
+        around = [step for step in AROUND if model is not NamedSheet or step != "batch_put!"]
+        for steps in itertools.product(around, repeat=LENGTH + 1):
+            for place in range(LENGTH + 2):
+                sequence = Sequence(client, other, cut, model)
+                await sequence.start(start)
+                key, theirs, seen, told = model.sheet_id.eq(sequence.sheet_id), -1, False, False
+                for number, step in enumerate((*steps[:place], "theirs", *steps[place:], "save+", "put+")):
+                    if step == "theirs":
+                        theirs = 1000
+                        await sequence.reader.update(key, model.clicks.set(theirs))
+                        continue
+                    if step == "assign":
+                        sequence.sheet.clicks = 10 + number
+                        continue
+                    kind, cut.end, cut.on = step[:-1], step[-1], {*WRITES, "BatchWriteItem"}
+                    sequence.token = uuid.uuid4().hex
+                    answered = False
+                    try:
+                        if kind == "batch_put":
+                            await sequence.sheets.batch_put([sequence.sheet])
+                        else:
+                            await sequence.call(kind, 10 + number)
+                        answered = True
+                    except asyncio.CancelledError:
+                        pass
+                    except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
+                        refused += theirs > 0
+                    finally:
+                        cut.end = "+"
+                    if theirs < 0:
+                        continue
+                    if (await sequence.stored())["clicks"] != theirs:
+                        if told and not seen and kind != "set":
+                            undone.append(", ".join((*steps[:place], "theirs", *steps[place:], "save+", "put+")))
+                        break  # it is not in the item any more
+                    told = told or (answered and kind in UPDATES)
+                    seen = seen or sequence.sheet.clicks == theirs
+    assert not undone, f"{len(undone)}, such as {undone[:5]}"
+    assert refused, "some would have"
