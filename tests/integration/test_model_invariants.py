@@ -1003,6 +1003,25 @@ def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
     members.consistent()
 
 
+@pytest.mark.parametrize("applied", [(False, True), (True, False)], ids=["the second", "the first"])
+def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
+    members: MemberMachine, applied: tuple[bool, bool]
+) -> None:
+    """One that was not applied may have been, before the other: what it set is stored again, or refused."""
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    held.instance.name = "ann"
+    updates = [Action("set_name", "bo"), Action("increment", 1)]
+    if applied[0]:
+        updates.reverse()
+    for update, sent in zip(updates, applied, strict=True):
+        members.fault_next(f"cancel_{'after' if sent else 'before'}_call_1")
+        members.attempt(Operation([members.instance_step("update", held, chosen=(update,))]))
+    members.attempt(Operation([members.instance_step("save", held)]))
+    assert members.reference["m1"].name == ("ann" if applied[1] else "")
+    members.consistent()
+
+
 def test_a_put_is_refused_when_another_application_changed_what_a_cut_one_left(members: MemberMachine) -> None:
     """Once an update is pending, a put may have settled it: the next one must not replace what it cannot settle."""
     held = Held("held", members.new("m1", Values("a@x")))

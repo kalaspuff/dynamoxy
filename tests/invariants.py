@@ -154,12 +154,12 @@ class Pending:
     # What a create() wrote to settle an earlier write: on condition of that write's item, which a
     # put() or save() does not have. It is another write than theirs, and they write again.
     guarded: bool = False
-    # What the application had assigned when an update was called, and the update did not set: it is still to be stored.
+    # What the application had assigned to the instance, and not stored, when an update was called.
     unsaved: frozenset[str] = frozenset()
     never_loaded: bool = False  # the instance, of a model with a version, had not been read or written then
-    sets: frozenset[str] = frozenset()  # what an update set, and the pending updates before it
-    partly: frozenset[str] = frozenset()  # those of them that it did not set as a whole
-    parts: frozenset[str] = frozenset()  # those of these that the application had changed as well
+    # What an update set, and the update before it that it found applied; ``partly``: not as a whole.
+    sets: frozenset[str] = frozenset()
+    partly: frozenset[str] = frozenset()
 
     def left(self, current: dict[str, Any] | None) -> bool:
         """Whether ``current`` is stored as this write left it, so that the instance's next write settles it.
@@ -527,6 +527,7 @@ class InvariantMachine(RuleBasedStateMachine):
         if not matches:
             return "refused" if self.refuses_landed(step, held, current) else None
         match = matches[-1]
+        matches_at = max(index for index, entry in enumerate(held.pending) if entry is match)
         if (
             step.kind in ("put", "save")
             and not self.refuses_landed(step, held, current)
@@ -553,19 +554,29 @@ class InvariantMachine(RuleBasedStateMachine):
             # As if the earlier write had answered: its item, and what the instance changed since
             # it was called (for an earlier put of the same values, the instance's values).
             stored = self.value_of(current)
-            if step.values is not None:
+            merged = self.merge_values(stored, step.values, match.snapshot)
+            if match.kind == "update" and step.values is not None:
                 now, then, found = map(self.fields_of, (step.values, match.snapshot, stored))
-                lost = match.never_loaded and any(found[name] != then[name] for name in match.unsaved)
-                if lost or any(now[name] == then[name] for name in match.parts):
+                sets, partly = set(match.sets), set(match.partly)
+                for later in held.pending[matches_at + 1 :]:  # cut as well: it may have been applied before this one
+                    if later.kind == "update" and later.snapshot is not None:
+                        unknown = self.unchanged(later, now) - match.sets
+                        sets |= unknown
+                        partly |= unknown
+                unsaved = match.unsaved - sets
+                lost = match.never_loaded and any(found[name] != then[name] for name in unsaved)
+                if lost or any(now[name] == then[name] for name in match.unsaved & partly):
                     # Its values were not made from the item that the update found, or the item has one of two changes.
                     self.found.pop(id(operation))
                     return "refused"
-            merged = self.merge_values(stored, step.values, match.snapshot)
-            if match.unsaved and step.values is not None:
-                held_now = self.fields_of(step.values)
-                merged = self.with_fields(merged, {name: held_now[name] for name in match.unsaved})
+                merged = self.with_fields(merged, {name: now[name] for name in unsaved})
             self.merged[id(operation)] = merged
         return "write"
+
+    def unchanged(self, update: Pending, now: dict[str, Any]) -> set[str]:
+        """What ``update`` set, but for the fields that were assigned since it was called."""
+        then = self.fields_of(update.snapshot)
+        return {name for name in update.sets if now[name] == then[name]}
 
     def unsaved_by(self, step: Any) -> frozenset[str]:
         """The fields that the instance of an update holds other values of than the item it was read as."""
@@ -981,9 +992,7 @@ class InvariantMachine(RuleBasedStateMachine):
         if step.kind == "delete" or not held.instance.is_loaded:
             return pending
         values = self.instance_step(step.kind, held).values
-        return [
-            dataclasses.replace(entry, snapshot=values, unsaved=frozenset(), parts=frozenset()) for entry in pending
-        ]
+        return [dataclasses.replace(entry, snapshot=values, unsaved=frozenset()) for entry in pending]
 
     async def keep_pending(
         self,
@@ -1021,19 +1030,20 @@ class InvariantMachine(RuleBasedStateMachine):
             guarded = step.kind == "create" and settled == "write"
             entry = Pending(family(step.kind), applied, self.call_of(step), step.values, guarded)
             if step.kind == "update":
-                unsaved = self.unsaved_by(step)
-                mine = {action.attribute for action in step.chosen}
+                sets = {action.attribute for action in step.chosen}
                 partly = {action.attribute for action in step.chosen if action.changes_part}
-                partly |= set().union(*(earlier.partly for earlier in held.pending)) - mine
-                sets = mine.union(*(earlier.sets for earlier in held.pending))
+                earlier = self.found.get(id(operation))  # which this one found applied, and was made on
+                if earlier is not None and earlier.kind == "update" and None not in (step.values, earlier.snapshot):
+                    carried = self.unchanged(earlier, self.fields_of(step.values))
+                    partly |= (earlier.partly & carried) - sets
+                    sets |= carried
                 versioned = schema_of(type(step.instance)).version_field is not None
                 entry = dataclasses.replace(
                     entry,
-                    unsaved=unsaved - sets,
+                    unsaved=self.unsaved_by(step),
                     never_loaded=versioned and getattr(step, "loaded", None) is None,
                     sets=frozenset(sets),
                     partly=frozenset(partly),
-                    parts=unsaved & partly,
                 )
             held.pending = [*held.pending, entry][-PENDING_WRITES:]
             if self.cancel_answered:
