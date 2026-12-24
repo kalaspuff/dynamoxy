@@ -1241,10 +1241,15 @@ impl Client {
                     };
                     let sent = progress.may_have_sent();
                     match progress.awaited_credentials() {
-                        Some(source) => Err(Error::Credentials {
-                            message: format!("they did not arrive {within}: {source} (nothing was sent to DynamoDB)"),
-                            retryable: true,
-                        }),
+                        Some(source) => {
+                            let before = if refused.is_some() {
+                                "DynamoDB refused the ones before"
+                            } else {
+                                "nothing was sent to DynamoDB"
+                            };
+                            let message = format!("they did not arrive {within}: {source} ({before})");
+                            Err(Error::Credentials { message, retryable: true })
+                        }
                         None => {
                             let what = if sent { "no response" } else { "not sent: no connection" };
                             let message = format!("{what} {within}");

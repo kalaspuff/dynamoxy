@@ -307,6 +307,8 @@ async def test_a_call_with_refused_credentials_says_that_their_source_is_away(
         with pytest.raises(dynamoxy.CredentialsError, match="container credentials endpoint") as caught:
             await table.update({"id": "a"}, F("n").add(1))
         assert caught.value.retryable
+        assert "nothing was sent" not in str(caught.value)
+        assert mode == "down" or "DynamoDB refused the ones before" in str(caught.value)
         assert len(dynamodb.requests) == 1, "the refused keys are not sent again"
         aws.mode = "ok"
         await table.update({"id": "a"}, F("n").add(1))
