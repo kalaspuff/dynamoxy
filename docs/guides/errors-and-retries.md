@@ -431,7 +431,12 @@ it will, so three things can happen without an error. A `version()` prevents the
 that was stored last can be recognized: when both of two `update()` calls were cut and applied, the earlier one counts twice
 when it is made again. Give each a `token=`, write by key, or put both into one `update()`. An `update()`
 or `refresh()` of one task replaces what another assigned to the instance and did not save yet, and may be answered after that other task's `save()`.
-The next write of an instance with a `version()` is then refused with `VersionConflictError`; without a version it can store the older values again.
+The next write of an instance with a `version()` is then refused with `VersionConflictError`.
+
+Without a version, updates of different attributes at once are safe: `asyncio.gather()` of two `update()` calls and then a `save()` undoes neither,
+in whatever order the answers come. When two updates change the same attribute at once, nothing tells which value is the later one,
+and the instance is [behind its item](#an-instance-behind-its-item): `save()` is refused until a `refresh()`. That is all it notices. A `save()` of one task
+that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can.
 
 A model whose items have several writers, or whose instances are written again after a timeout, should have a
 [`version()`](constraints-and-concurrency.md#optimistic-locking).

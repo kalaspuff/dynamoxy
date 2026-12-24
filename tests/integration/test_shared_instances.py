@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -442,6 +444,222 @@ async def test_a_put_planned_again_after_a_refresh_does_not_give_its_version_to_
             await tallies.save(tally)
         await tallies.refresh(tally)
         assert (tally.clicks, tally.name) == (1, "Joan")
+
+
+class LabelledTally(Model, table="shared-labelled-tallies"):
+    """An update of either count renders the label, and sets the time."""
+
+    tally_id: Attr[str] = partition_key()
+    views: Attr[int] = field(default=0)
+    clicks: Attr[int] = field(default=0)
+    stars: Attr[int] = field(default=0)
+    label: Attr[str | None] = field(template="{views}/{clicks}")
+    updated_at: Attr[datetime | None] = dynamoxy.updated_at()
+
+
+async def answered_in_turns(
+    client: dynamoxy.Client,
+    writes: list[Callable[[], Awaitable[Any]]],
+    order: Sequence[int],
+    between: Callable[[int], Awaitable[Any]] | None = None,
+) -> None:
+    """Makes the ``writes`` in turn, all planned before the first is applied, and answers them in ``order``."""
+    planned, answers = [asyncio.Event() for _ in writes], [asyncio.Event() for _ in writes]
+    applied, go = [asyncio.Event() for _ in writes], [asyncio.Event() for _ in writes]
+    mine: dict[Any, int] = {}
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        number = mine.get(asyncio.current_task())
+        if number is None or request.operation == "GetItem":
+            return await call_next(request)
+        planned[number].set()
+        await go[number].wait()
+        response = await call_next(request)  # refused, it is planned and made again
+        applied[number].set()
+        await answers[number].wait()
+        return response
+
+    async def run(number: int) -> None:
+        mine[asyncio.current_task()] = number
+        await writes[number]()
+
+    remove = client.use(middleware)
+    tasks = [asyncio.ensure_future(run(number)) for number in range(len(writes))]
+    for one in planned:
+        await one.wait()
+    for number in range(len(writes)):
+        go[number].set()
+        await applied[number].wait()
+        if between is not None:
+            await between(number)
+    for number in order:
+        answers[number].set()
+        await tasks[number]
+    remove()
+
+
+@pytest.mark.parametrize("model", [Tally, LabelledTally])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_a_save_after_two_updates_at_once_undoes_neither(
+    client: dynamoxy.Client, model: Any, order: tuple[int, int]
+) -> None:
+    """The answers come in any order: the later one may be of the update that was applied first."""
+    await client.create_tables(model)
+    tallies: Tallies = client.model(model)
+    tally = await tallies.create(model(tally_id="t1"))
+    await answered_in_turns(
+        client,
+        [lambda: tallies.update(tally, model.views.add(1)), lambda: tallies.update(tally, model.clicks.add(1))],
+        order,
+    )
+    assert (tally.views, tally.clicks) == (1, 1)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 1)
+    assert dynamoxy.changes(tally) == []
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("second", [1, -1])
+async def test_updates_of_one_attribute_at_once_leave_the_instance_behind(
+    client: dynamoxy.Client, second: int, order: tuple[int, int]
+) -> None:
+    """Nothing tells which answer is the later one, also when the attribute is back at its first value."""
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    await answered_in_turns(
+        client,
+        [lambda: tallies.update(tally, Tally.views.add(1)), lambda: tallies.update(tally, Tally.views.add(second))],
+        order,
+    )
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="two tasks changed the same attribute"):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert tally.views == 1 + second
+    await tallies.save(tally)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("ends", ["update", "refresh"])
+async def test_an_instance_behind_stays_so_for_answers_of_earlier_updates(client: dynamoxy.Client, ends: str) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    one = lambda: tallies.update(tally, Tally.views.add(1))  # noqa: E731
+    # Applied before the second one of views, and answered last: it holds none of that one.
+    await answered_in_turns(client, [one, lambda: tallies.update(tally, Tally.clicks.add(1)), one], (0, 2, 1))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tallies.save(tally)
+    if ends == "update":  # alone, it answers with the item
+        await tallies.update(tally, Tally.views.add(1))
+    else:
+        await tallies.refresh(tally)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (2 + (ends == "update"), 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_updates_that_set_one_attribute_to_one_value_can_be_saved(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    write = lambda: tallies.update(tally, Tally.views.set(5))  # noqa: E731
+    await answered_in_turns(client, [write, write], (1, 0))
+    await tallies.save(tally)
+    assert (await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)).views == 5
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_the_newer_answer_also_brings_what_another_writer_changed(
+    client: dynamoxy.Client, order: tuple[int, int]
+) -> None:
+    await client.create_tables(LabelledTally)
+    tallies = client.model(LabelledTally)
+    tally = await tallies.create(LabelledTally(tally_id="t1"))
+    key = LabelledTally.tally_id.eq("t1")
+
+    async def between(number: int) -> None:
+        if number == 0:
+            await tallies.update(key, LabelledTally.stars.add(7))
+
+    await answered_in_turns(
+        client,
+        [
+            lambda: tallies.update(tally, LabelledTally.views.add(1)),
+            lambda: tallies.update(tally, LabelledTally.clicks.add(1)),
+        ],
+        order,
+        between,
+    )
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(key, consistent=True)
+    assert (stored.views, stored.clicks, stored.stars, stored.label) == (1, 1, 7, "1/1")
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_answered_after_a_save_does_not_take_the_saved_values_back(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+
+    async def save() -> None:
+        tally.clicks = 5
+        await tallies.save(tally)
+
+    await answered_in_turns(client, [lambda: tallies.update(tally, Tally.views.add(1)), save], (1, 0))
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 5)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+async def test_a_save_after_updates_at_once_undoes_none_or_is_refused(shared: bool) -> None:
+    """Up to three tasks, whose updates change fields of their own, or the same ones."""
+    refused = 0
+    for seed in range(500):
+        chance = random.Random(seed)
+
+        async def middleware(
+            request: dynamoxy.Request, call_next: dynamoxy.CallNext, chance: random.Random = chance
+        ) -> dynamoxy.Response:
+            for _ in range(chance.randrange(4)):
+                await asyncio.sleep(0)
+            response = await call_next(request)
+            for _ in range(chance.randrange(4)):
+                await asyncio.sleep(0)
+            return response
+
+        async def count(tallies: Tallies, tally: Any, names: list[str], chance: random.Random = chance) -> None:
+            for _ in range(chance.randrange(1, 3)):
+                action = getattr(LabelledTally, chance.choice(names)).add(chance.choice([1, 1, -1]))
+                # A transaction is not planned again when the label changed meanwhile: it is refused, and made nothing.
+                refusals = dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError
+                with contextlib.suppress(*refusals):
+                    match chance.choice(["update", "update", "token", "transaction"]):
+                        case "update":
+                            await tallies.update(tally, action)
+                        case "token":
+                            await tallies.update(tally, action, token=f"{chance.random()}")
+                        case _:
+                            async with tallies.client.transaction() as tx:
+                                tx.update(tally, action)
+
+        async with testing.memory_client(
+            tables=(LabelledTally,), retry=dynamoxy.RetryPolicy(max_attempts=10)
+        ) as client:
+            tallies: Tallies = client.model(LabelledTally)
+            tally = await tallies.create(LabelledTally(tally_id="t1"))
+            client.use(middleware)
+            fields = ["views", "clicks", "stars"]
+            await asyncio.gather(*(count(tallies, tally, fields if shared else [name]) for name in fields))
+            (before,) = testing.items(client, LabelledTally)
+            try:
+                await tallies.save(tally)
+            except dynamoxy.ConditionalCheckFailedError:
+                refused += 1
+                continue
+            (after,) = testing.items(client, LabelledTally)
+            assert [before[name] for name in fields] == [after[name] for name in fields], f"seed {seed}"
+    assert (refused > 0) == shared
 
 
 @pytest.mark.parametrize("block", range(4))

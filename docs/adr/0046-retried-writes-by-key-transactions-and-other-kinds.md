@@ -155,6 +155,13 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   item; otherwise it is a version conflict. The same call made again still settles. A `refresh()` reads again
   (up to 10 times) when another task wrote the instance meanwhile, and what is assigned after it is compared with what it read. Of two updates
   that were both cut and applied, only the later one can be recognized by the item: a token is for that.
+* The answers of updates of a shared instance without a version (#484). One that comes after another write of the instance was answered is
+  compared with what the instance was planned from and holds now. It is taken as it is when it holds what changed since: it is the newer item.
+  Otherwise the instance takes over only the attributes that this update set. (The first version took every answer whole, so that the answer that
+  came last could be of the older item, and a `save()` undid an answered update.) When both changed one attribute to
+  different values, their order is unknown, and the instance is behind its item. `updated_at()`, the write id and rendered
+  attributes do not count, as every update sets them. The late answer of a `save()` is not compared: without a version, a save and another write at once are
+  two writers, of which the last one wins in the table as well.
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
   values it was called with (cheap) and copies, as its call ends, the value it was called with
