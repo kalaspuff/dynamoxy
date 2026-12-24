@@ -129,7 +129,8 @@ pub(super) fn cause(error: &(dyn std::error::Error + 'static)) -> String {
         .find_map(|(at, error)| error.to_string().strip_prefix("tunnel error: ").map(|text| (at + 1, text.to_owned())));
     let Some((below, text)) = tunnel else { return happened(&chain, failed_to_connect(error)) };
     match text.as_str() {
-        "unsuccessful" => "the proxy refused to connect to it".to_owned(),
+        // Any status but 200 and 407: a proxy that forbids it, or one that cannot reach it either.
+        "unsuccessful" => "the proxy did not connect to it".to_owned(),
         "proxy authorization required" => {
             "the proxy refused the user name and password of its URL, or wants some".to_owned()
         }

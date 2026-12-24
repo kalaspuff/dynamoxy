@@ -32,7 +32,9 @@ REMOTE = "https://dynamodb.example.com"
 
 def _reset(writer: asyncio.StreamWriter) -> None:
     connection = writer.get_extra_info("socket")
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    # Windows' struct has two shorts: with two ints, it takes the zero for "off", and closes without a reset.
+    layout = "hh" if sys.platform == "win32" else "ii"
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
     writer.transport.abort()
 
 
@@ -56,13 +58,18 @@ def after_request(answer: bytes = b"", *, reset: bool = False) -> Handler:
     return handler
 
 
-def after_first_bytes(answer: bytes = b"", *, reset: bool = False) -> Handler:
-    """Reads what comes first (a TLS client's hello, a CONNECT), sends ``answer`` and ends the connection."""
+def after_first_bytes(answer: bytes = b"", *, reset: bool = False, more: bool = False) -> Handler:
+    """Reads what comes first (a TLS client's hello, a CONNECT), sends ``answer`` and ends the connection.
+
+    ``more``: only after what comes next, since closing a connection with bytes unread resets it.
+    """
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.read(10 if reset else 65536)
         writer.write(answer)
         await writer.drain()
+        if more:
+            await reader.read(65536)
         if reset:
             _reset(writer)
 
@@ -142,10 +149,11 @@ class Cases:
         await self.call("proxy: unknown host", REMOTE, proxy_url(3128, "nowhere.invalid"))
         for name, handler in {
             "proxy: forbids": after_first_bytes(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
+            "proxy: bad gateway": after_first_bytes(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n"),
             "proxy: wants a password": after_first_bytes(b"HTTP/1.1 407 No\r\ncontent-length: 0\r\n\r\n"),
             "proxy: closes": after_first_bytes(),
             "proxy: resets": after_first_bytes(reset=True),
-            "proxy: closed behind it": after_first_bytes(b"HTTP/1.1 200 OK\r\n\r\n"),
+            "proxy: closed behind it": after_first_bytes(b"HTTP/1.1 200 OK\r\n\r\n", more=True),
         }.items():
             await self.call(name, REMOTE, proxy_url(await serve(handler)))
         no_tls = proxy_url(await serve(after_first_bytes(PLAIN))).replace("http:", "https:")
