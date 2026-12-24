@@ -394,7 +394,9 @@ cancelled call leaves depends on when it was cut:
   instance**: every instance written is final before the first hook runs; an instance whose
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
   that had not run yet do not run. Its writes stay pending as well, since the call did not say
-  that they were applied: the same `update()` made again is not applied twice.
+  that they were applied: the same `update()` made again is not applied twice. After an `update()` that runs as a
+  transaction of its own, as one of a unique field, an instance that held no `version()` yet (it was made, not read) [has to be refreshed](#an-instance-behind-its-item)
+  before it is saved: it has the new version, and may lack what another writer changed since it was read.
 
 Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
 `WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
@@ -593,7 +595,7 @@ a `save()` or `put()` writes the same values again.
 
 A transaction returns no item, so an update that runs as one reads the item back: an update with a
 token, one of a unique field, one in `client.transaction()` of a model without a version. When the
-update was applied and that read fails (throttled, no permission), or the item does not load, the
+update was applied and that read fails (throttled, no permission; for a model with a `version()`, cancelled), or the item does not load, the
 instance does not hold what is stored, and saving it would take the update back, or another
 writer's change. Until it is read again, every write of the whole item (`save()`, `put()`, a batch
 put, a put or save in a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError`
