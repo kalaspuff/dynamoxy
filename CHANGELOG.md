@@ -49,8 +49,9 @@ were read by each other, and both can work on one table while you deploy, or rol
   - A `Decimal` of a subclass that writes another number than it is, such as a rounded one: by its `__str__` where the field itself is the
     key, by its `__format__` in a template.
 
-  A process that has neither needs nothing here. Otherwise write such items under their new keys once no 0.9.1 process is left, and delete the
-  old ones. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
+  A process that has neither needs nothing here. Otherwise, once no 0.9.1 process is left: where the table's key changes, write the item
+  under its new key and delete the one under the old. Where only the key of an index does, save the item with the exact value, which moves
+  it in the index: it is the same item, so **delete nothing**. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
 
 #### Before the deploy of 0.10.0
 
@@ -139,7 +140,8 @@ Processes of both versions may read and write the same items, and a rollback nee
   0.9.1 process is left.
 - Items under one of the two kinds of keys that are another now (`timedelta` under a lowered precision, some subclasses of `Decimal`; see above). Processes of one version do not find those of the other, so
   that `create()` can make a second item beside the first. Stop the writes of such models from the start of the deploy until their items have
-  moved. To roll back after that, move them back under their old keys first.
+  moved. To roll back after that, stop the writes
+  again, move the items back under their old keys, and start them again when only 0.9.1 processes are left.
 
 #### After the deploy of 0.10.0
 
