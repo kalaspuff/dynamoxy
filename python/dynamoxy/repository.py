@@ -266,6 +266,11 @@ def _copied(value: Any) -> Any:
         return value
 
 
+#: What an instance held when a write of the whole of it was called: ``ModelState.reads``, the values by name (not
+#: copies), ``ModelState.last`` and ``ModelState.made``. Taken for each such step of a transaction: a plain tuple.
+type _Held = tuple[object, dict[str, Any], dict[str, Any] | None, Any]
+
+
 class _Snapshot(dict[str, Any]):
     """Copies of an instance's field values, by name, and the stored item and ``ModelState.made`` it had then."""
 
@@ -1674,8 +1679,9 @@ class Repository[M]:
                 instance,
                 operation,
                 "an earlier write of this instance was applied, and its item could not be read back or did not "
-                "load, or two tasks changed the same attribute through this instance at once, so that the instance "
-                "may not hold what is stored: refresh() "
+                "load, or two tasks changed the same attribute through this instance at once, or another task's answer "
+                "replaced what a save() that waited was called with, so that the instance "
+                "may not hold what is stored, or what was assigned to it: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
 
@@ -1702,6 +1708,63 @@ class Repository[M]:
             "keeps no more of them: refresh() it (with a consistent read, the default), which shows what they did, "
             "before you write it again",
         )
+
+    def _held(self, instance: M) -> _Held:
+        """What ``instance`` holds now: the values themselves, not copies."""
+        schema = self.schema
+        state = schema.state(instance)
+        values = dict(instance.__dict__) if schema._dict_backed else schema.values(instance)
+        return (None, values, None, None) if state is None else (state.reads, values, state.last, state.made)
+
+    def _refuse_replaced(self, instance: M, operation: str, held: _Held, edited: Unchanged | None = None) -> None:
+        """Refuses to write ``instance`` when another task's answer replaced what was assigned to it before the call.
+
+        ``held`` is what it held at the call, which waited since: for a ``before_save`` hook, or for the steps of the
+        transaction before this one. The write would be answered though it stores nothing of these values (#505).
+        What a hook or a task assigned since, in place of them, is the application's own. ``edited``: it is the save of
+        a patch() or rewrite(), whose instance is its own: only a hook replaced the values, and nothing is behind.
+
+        Raises:
+            ConditionalCheckFailedError: An assigned value is gone (with a version a ``VersionConflictError``). The
+                instance refuses to be saved until it is read again: the same call made again would lose it too.
+        """
+        state = self.schema.state(instance)
+        if state is None or state.reads is held[0]:
+            return
+        called = _Snapshot(*held[1:])
+        lost = self._unsaved(called)
+        if not lost:
+            return
+        now = _Snapshot(self.schema.values(instance), state.last, state.made)
+        assigned = self._unsaved(now)
+        if self.client.hooks.has("after_load", self.model_class):
+            # What a hook decrypts or masks never is what the item holds: it is compared with what a read gives.
+            read, reads = self._as_read(called.stored), self._as_read(now.stored)
+            lost = {name for name in lost if name not in read or _differs(called[name], read[name])}
+            assigned = {name for name in assigned if name not in reads or _differs(now[name], reads[name])}
+        names = sorted(name for name in lost - assigned if _differs(called[name], now[name]))
+        if not names:
+            return
+        if edited is None:
+            self._fall_behind(instance)
+        else:
+            edited.refused = True
+        raise self._not_sent(
+            instance,
+            operation,
+            "while it waited, an update() or refresh() of this instance (of another task, or of a before_save hook) "
+            f"replaced what was assigned to {', '.join(names)}, so that it would not be stored: refresh() the "
+            "instance, change it again and repeat this",
+        )
+
+    def _as_read(self, item: dict[str, Any] | None) -> dict[str, Any]:
+        """The field values that a read of ``item`` gives, ``after_load`` hooks included (none if it does not load)."""
+        if item is None:
+            return {}
+        try:
+            return self.schema.values(self._load(copy.deepcopy(item)))
+        except Exception:  # noqa: BLE001 - what a hook raises: the values are compared with the item's then
+            return {}
 
     def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
         """The error of a write that is refused before any request, until ``instance`` is read again."""
@@ -1939,7 +2002,9 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if not hooked and hooks.has("before_save", type(instance)):
+                held = self._held(instance)
                 await hooks.run("before_save", instance, self._context(mode))
+                self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
             # Before any other await: with the values it stores.
             planned_on, fell = (state.reads, state.fell) if state is not None else (None, None)
