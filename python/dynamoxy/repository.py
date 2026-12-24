@@ -487,6 +487,7 @@ class _WritePlan:
         self.actions: Sequence[UpdateAction] = ()
         self.base: dict[str, Any] | None = None
         self.made: Any = None  # ModelState.made with it
+        self.fell: object = None  # ModelState.fell with it
         self.sets_before: dict[str, object] | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
         # transaction cut after it was sent keeps the write pending (ADR 0046).
@@ -1110,6 +1111,8 @@ class Repository[M]:
         mark = object()
         mine = {str(action.path.elements[0]): mark for action in write.actions}
         state.sets = {**sets, **mine}
+        if state.behind and state.fell is not write.fell:
+            return  # it fell behind since: this item need not hold what the other write left
         if now is not base and now is not None:
             computed = self.schema._computed_attributes
             changed = {
@@ -2387,7 +2390,7 @@ class Repository[M]:
         """
         state = self.schema.state(instance)
         if state is not None and not state.partial:
-            state.behind = True
+            state.behind, state.fell = True, object()
 
     def _unsettled(
         self,
@@ -2776,7 +2779,7 @@ class Repository[M]:
             raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
         held_reads, held_item, held_sets = (state.reads, state.last, state.sets) if state is not None else (None,) * 3
-        held_made = state.made if state is not None else None
+        held_made, held_fell = (state.made, state.fell) if state is not None else (None, None)
         puts = state.puts if state is not None else 0
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
@@ -3156,7 +3159,7 @@ class Repository[M]:
             write.new_version = stored_version
             write.owner, write.puts = instance, puts
             write.actions, write.base, write.sets_before = actions_list[: len(actions)], held_item, held_sets
-            write.made = held_made
+            write.made, write.fell = held_made, held_fell
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
@@ -3461,10 +3464,10 @@ class Repository[M]:
     ) -> M:
         """Changes attributes in place and returns the new state.
 
-        ``target`` is an instance (refreshed in place; its version is checked for versioned
-        models) or a key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for
-        keys of several fields, a stored key, or a dict of key field values
-        (``{"customer_id": "c1", "order_id": "o1"}``).
+        ``target`` is an instance (refreshed in place, which replaces what was assigned to it and not
+        saved: save it first, or assign afterwards; its version is checked for versioned models) or a
+        key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several
+        fields, a stored key, or a dict of key field values (``{"customer_id": "c1", "order_id": "o1"}``).
 
         With ``upsert=True`` a missing item is created. It is completed like a constructed
         instance: untouched fields get their defaults (or the instance's values) with

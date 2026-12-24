@@ -1092,3 +1092,33 @@ async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_s
         await tallies.save(tally)
     await tallies.refresh(tally)
     assert (tally.views, tally.clicks) == (1, 25)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_instance_behind_stays_so_when_an_earlier_update_is_answered(client: dynamoxy.Client) -> None:
+    """The answer holds nothing of the write whose item was not read back: a save() of it undid that write."""
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    applied, answer = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "GetItem":
+            raise dynamoxy.ThrottlingError("slow down")
+        response = await call_next(request)
+        if request.operation == "UpdateItem":
+            applied.set()
+            await answer.wait()
+        return response
+
+    remove = client.use(middleware)
+    updating = asyncio.ensure_future(tallies.update(tally, Tally.clicks.add(1)))
+    await applied.wait()
+    await by_transaction(client, tallies, tally)
+    answer.set()
+    await updating
+    remove()
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tallies.save(tally)
+    await tallies.update(tally, Tally.clicks.add(1))
+    await tallies.save(tally)
+    assert (tally.views, tally.clicks) == (1, 2)

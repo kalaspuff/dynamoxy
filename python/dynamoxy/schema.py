@@ -828,6 +828,7 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
+        fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
         sets: An object for each attribute that an answered update of the instance set, a new one each time. For
@@ -852,6 +853,7 @@ class ModelState:
     newest: tuple[int, dict[str, Any]] | None = None
     flushed: Any = None
     forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
+    fell: object = None  # as reads
 
     @property
     def loaded(self) -> bool:

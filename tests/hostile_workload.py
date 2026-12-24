@@ -2011,6 +2011,7 @@ class SharedRound:
             if whole and write.kind not in self.WHOLE and not state.behind:
                 self.learn(holder)
             if write.kind in self.UPDATES:
+                holder.cut.discard(write.name)
                 if write.name in self.held(holder):
                     holder.entries.add(write.name)
                 elif call.alone and not state.behind and self.kept(call, holder.number):

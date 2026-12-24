@@ -158,7 +158,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make. The same held for a cut `patch()`, `update(token=)` or transaction. 0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
 - **Tasks that share an instance lose no more answered writes when calls are cut.** A `save()` could take back an update of its own instance that was cut and applied while
   another task's answer came, an `update()` given again with its `token=` could bring back older values, a cancelled update could undo what a `refresh()` had just read,
-  an update cut while a transaction read its items back could be applied twice, and `delete_many()` could report an item as deleted that
+  an update cut while a transaction read its items back could be applied twice, an update answered late could make an instance that was known to be behind its item savable again, and `delete_many()` could report an item as deleted that
   another task was writing. In a model without a `version()`, a `save()` that cannot tell which values are newer now raises `ConditionalCheckFailedError` until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
