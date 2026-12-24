@@ -186,13 +186,15 @@ class Collection[M]:
         """Every item of the collection's models in one partition.
 
         Give the partition key (``Order.pk.eq(...)``) or the fields of a model's key template
-        (``Order.customer_id.eq("c1")``), as fields of any of the models. ``consistent=True`` reads
-        with strong consistency (not on global secondary indexes).
+        (``Order.customer_id.eq("c1")``), as fields of any of the models. The key is made by the model whose
+        field is given when it can make one, as models may have partitions of different forms. ``consistent=True``
+        reads with strong consistency (not on global secondary indexes).
         """
-        named: Mapping[str, Any] = self._named_values(values, key_values, index)
+        named, owners = self._named_values(values, key_values, index)
         last_error: Exception | None = None
         refused: ValidationError | None = None
-        for repository in (*self._repositories.values(), *self._prefixes.values()):
+        repositories = (*self._repositories.values(), *self._prefixes.values())
+        for repository in sorted(repositories, key=lambda one: one.model_class not in owners):
             schema = repository.schema
             spec = schema.indexes.get(index) if index is not None else None
             if index is not None and spec is None:
@@ -233,16 +235,17 @@ class Collection[M]:
 
     def _named_values(
         self, values: tuple[Any, ...], key_values: Mapping[str, Any], index: str | None
-    ) -> Mapping[str, Any]:
-        """The arguments of :meth:`query` by field name: values of any of the models' fields."""
+    ) -> tuple[Mapping[str, Any], set[type[Any]]]:
+        """The arguments of :meth:`query` by field name, and the models whose fields they are values of."""
         if not values:
             if key_values:
                 schema, spec = self._index_spec(index)
                 schema.warn_untyped_key((), "collection query", spec)
-            return key_values
+            return key_values, set()
         if key_values:
             raise TypeError("collection query: give the key as values of fields or as keyword arguments, not both")
         named: dict[str, Any] = {}
+        owners: set[type[Any]] = set()
         for value in values:
             schema = self._first.schema
             schema.refuse_condition(value, "query")
@@ -257,11 +260,12 @@ class Collection[M]:
                         f"({names})"
                     )
                 schema = schema_of(found)
+                owners.add(found)
             for name, given in schema.named_values((value,)).items():
                 if name in named:
                     raise ValueError(f"collection query: the key has two values for {name}")
                 named[name] = given
-        return named
+        return named, owners
 
     def scan(self, *, index: str | None = None, consistent: bool = False) -> CollectionScan[M]:
         """Every item of the collection's models in the table.

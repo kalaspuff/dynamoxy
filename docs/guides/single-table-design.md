@@ -393,6 +393,8 @@ assert len(paid) == 1 and len(items) == 2
 -->
 
 A collection reads a partition (or scans the table) once and decodes each item by its entity.
+When its models have partitions of different forms (`TEAM#{id}`, `PERSON#{id}`), the partition is that of the model whose
+field you give: `Person.id.eq("1")` reads `PERSON#1`.
 Items of entities not in the collection are skipped.
 
 ## Deleting an item collection

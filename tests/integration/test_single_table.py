@@ -166,6 +166,36 @@ async def test_collections_raise_validation_errors_for_refused_values_whatever_t
         client.collection(Tenant, Org).query(dynamoxy.F("team").eq("x"))
 
 
+async def test_a_collection_reads_the_partition_of_the_model_whose_field_is_given(client: dynamoxy.Client) -> None:
+    """Models of one collection may have partitions of different forms, and fields of one name."""
+    table = f"partitions-{uuid.uuid4().hex[:8]}"
+
+    class Team(Model, table=table, entity="Team"):
+        pk: Attr[str] = partition_key(template="TEAM#{id}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        id: Attr[str]
+        kind: Attr[str] = field(default="k")
+        gsi: Attr[str] = field(template="TEAMS#{kind}")
+        by_kind = GlobalIndex(partition_key="gsi", name="by_kind")
+
+    class Person(Model, table=table, entity="Person"):
+        pk: Attr[str] = partition_key(template="PERSON#{id}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        id: Attr[str]
+        kind: Attr[str] = field(default="k")
+        gsi: Attr[str] = field(template="PEOPLE#{kind}")
+        by_kind = GlobalIndex(partition_key="gsi", name="by_kind")
+
+    await client.create_tables(Team, Person)
+    await client.model(Team).create(Team(id="1"))
+    await client.model(Person).create(Person(id="1"))
+    for models in ((Team, Person), (Person, Team)):
+        both = client.collection(*models)
+        assert [type(item) for item in await both.query(Team.id.eq("1")).all()] == [Team]
+        assert [type(item) for item in await both.query(Person.id.eq("1")).all()] == [Person]
+        assert [type(item) for item in await both.query(Person.kind.eq("k"), index="by_kind").all()] == [Person]
+
+
 async def test_collections_read_consistently(app: dynamoxy.Client) -> None:
     await app.model(Customer).create(Customer(customer_id="c1", name="Ada"))
     await app.model(Order).create(order("o1", 1))
