@@ -1762,7 +1762,8 @@ client = dynamoxy.Client(logging=dynamoxy.LoggingConfig(levels={"operation.*": "
 Useful kinds: `request.retry`, `request.throttled` (field `reasons`: DynamoDB's throttling
 reasons and the table or index each names), `credentials.renewal_failed` (alert on it: calls fail in
 `int(event.fields["expires_in_s"])` seconds unless `credentials.recovered` comes; keys that do not expire
-have no such field), `request.gave_up`, `request.slow`,
+have no such field. It comes at once and then at most once a minute, so count down yourself, and only while calls are made: read
+something on a timer), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
 write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.
@@ -1904,6 +1905,8 @@ await test_signup(testing.memory_client(store=testing.snapshot(memory)))
   recovery and, while it is set, `created_at()`/`updated_at()` read it.
   `testing.set_time(client, None)` returns to the system clock.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
+- No fault makes AWS credentials fail. Give a hook of `credentials.*` an event of your own
+  (`dynamoxy.Event(dynamoxy.EventKind.CREDENTIALS_RENEWAL_FAILED, "...", {"expires_in_s": "240"})`), and test a `CredentialsError` with a middleware that raises it.
 - Emulators: `Client(endpoint_url=..., region="us-east-1", credentials=dynamoxy.Credentials("test", "test"))`.
 
 ## 17. Deployment, permissions and limits
