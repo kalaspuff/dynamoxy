@@ -1187,6 +1187,12 @@ class Repository[M]:
         get = functools.partial(schema.adapter.get, instance)
         given = state.gave()
         unsaved = schema.unsaved(instance, state.last, given)
+        if (
+            not (unsaved or basis.settled)
+            and basis.stores is not None
+            and all(get(name) is value for name, value in (basis.values or {}).items())
+        ):
+            return {}  # most updates: a shortcut
         kept, stored = set(unsaved), set[str]()
         for one in (basis, *basis.settled):
             then = one.values or {}
@@ -2528,7 +2534,13 @@ class Repository[M]:
             raise self._mixed(instance, operation, doubtful, "was applied, and")
 
     async def _refuse_mixed(
-        self, instance: M, source: M, state: ModelState, actions: Sequence[UpdateAction], view: _View | None
+        self,
+        instance: M,
+        source: M,
+        state: ModelState,
+        actions: Sequence[UpdateAction],
+        basis: _Basis | None,
+        view: _View | None,
     ) -> None:
         """Refuses an update that changes a part of a value, or counts, when the application changed that value too.
 
@@ -2544,7 +2556,10 @@ class Repository[M]:
             ConditionalCheckFailedError: With a version, a ``VersionConflictError``.
         """
         stored = state.last
-        if stored is None or not (parts := {str(one.path.elements[0]) for one in actions if not one.replaces()}):
+        parts = (
+            [name for name, whole in basis.stores.items() if not whole] if basis is not None and basis.stores else []
+        )
+        if stored is None or not parts:
             return
         schema = self.schema
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
@@ -2596,6 +2611,8 @@ class Repository[M]:
     @staticmethod
     def _answered(state: ModelState, write: _WritePlan) -> None:
         """What is still pending once ``write`` was answered: what was cut since it was planned."""
+        if state.pending is None:
+            return
         _drop_pending(state, [write, *write.found])
         item = state.stored if write.mode == "update" and write.call is not None and not write.call[0] else None
         _end_pending(state, write.known or (), item, deleted=write.mode == "delete")  # patch() of nothing: it read
@@ -2928,7 +2945,7 @@ class Repository[M]:
             {touched[name].attribute: value for name, value in literals.items() if name not in removed}
         )
         if instance is not None and source is not None and held is not None and changing and not fresh:
-            await self._refuse_mixed(instance, source, held, actions, view)
+            await self._refuse_mixed(instance, source, held, actions, basis, view)
         assert schema.partition_key is not None
         parts: list[Condition] = []
         if not upsert:
@@ -4067,7 +4084,7 @@ class Repository[M]:
         transaction = Transaction(self.client, token=check_token(token))
         transaction._repositories[self.model_class] = self
         transaction._hooked, transaction._view, transaction._basis = hooked, view, basis
-        transaction._alone = True
+        transaction._alone, transaction._sent = True, sent
         add(transaction)
         try:
             await transaction.commit()
@@ -4076,7 +4093,7 @@ class Repository[M]:
                 raise error.errors[0] from error
             raise
         finally:
-            sent.extend(transaction._plans)
+            transaction._sent = None
         write = sent[-1]
         state = self.schema.state(write.owner) if write.owner is not None else None
         if view is not None and state is not None:

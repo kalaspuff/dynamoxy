@@ -148,7 +148,7 @@ class Transaction:
         self._view: _View | None = None  # the item of that earlier write, on which it is made
         self._basis: _Basis | None = None  # and what the call was made with
         self._alone = False  # the one write of update(token=) or delete(token=)
-        self._plans: list[_WritePlan] = []
+        self._sent: list[_WritePlan] | None = None  # the list that takes its plan: none is held, which would be a cycle
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -408,7 +408,8 @@ class Transaction:
             return
         try:
             operations, owners, plans = await self._plan()
-            self._plans = plans
+            if self._sent is not None:
+                self._sent.extend(plans)
         except BaseException:
             # Nothing was sent (a before_* hook or a validation raised, or the commit was cancelled
             # while it planned): the transaction may be committed again.

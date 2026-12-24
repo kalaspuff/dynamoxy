@@ -64,7 +64,7 @@ from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, valida
 from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, as_condition, named_attributes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Container, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -1431,6 +1431,7 @@ class ModelSchema:
             for name, attribute, encode, spec in self._encoders
             if spec.role is None and spec.template is None and not spec.set_on_writes and not spec.from_key
         )
+        self._changeable_by_attribute = {field[1]: field for field in self._changeable}
         self._load_partial: Callable[[dict[str, Any], ModelState, list[str]], Any] | None = getattr(
             self.adapter, "load_partial", None
         )
@@ -2069,7 +2070,7 @@ class ModelSchema:
         instance: Any,
         item: Mapping[str, Any] | None,
         given: Mapping[str, Any] | None = None,
-        only: Container[str] | None = None,
+        only: Iterable[str] | None = None,
     ) -> set[str]:
         """The fields whose value the application changed: what ``instance`` holds is not what ``item`` says (ADR 0066).
 
@@ -2091,11 +2092,12 @@ class ModelSchema:
             get = lambda name, _: self.adapter.get(instance, name)  # noqa: E731
         stored = item if item is not None else {}
         unsaved: set[str] = set()
-        for name, attribute, encode, untyped in self._changeable:
+        fields: Iterable[tuple[str, str, Callable[[Any], Any], bool]] = self._changeable
+        if only is not None:
+            fields = [self._changeable_by_attribute[name] for name in only if name in self._changeable_by_attribute]
+        for name, attribute, encode, untyped in fields:
             value, was = get(name, MISSING), stored.get(attribute)
             if (value is was and type(value) in _ATOMS) or value is MISSING:
-                continue
-            if only is not None and attribute not in only:
                 continue
             try:
                 encoded = None if value is None else encode(value)

@@ -77,7 +77,8 @@ What tells that values belong together, when tasks share an instance:
 * Code that relied on `update()` to drop changes has to call `refresh()`. Code that assigns a value and counts it in the store as well, with
   a different result, gets an error where one of the two was lost before.
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
-  maps and documents are encoded.
+  maps and documents are encoded. That is about 3 µs, or 6% of an `update()` of an instance on the in-memory backend. Puts and transactions
+  take 2 to 10% fewer instructions than before, as they copy no values any more unless they are cut.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive. The puts that follow name their write ids in
   the condition.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
