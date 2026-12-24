@@ -8,6 +8,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Performance
+
+- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
+
 ## [0.10.0] - 2026-12-24
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
