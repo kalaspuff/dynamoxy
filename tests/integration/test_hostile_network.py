@@ -40,6 +40,7 @@ import pytest
 import dynamoxy
 from dynamoxy import testing
 from dynamoxy.expressions import F
+from tests import loops
 from tests.conftest import emulator_client, unique_name
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
 from tests.hostile_workload import (
@@ -320,7 +321,7 @@ def test_histories_of_instances_lose_and_repeat_nothing(
 
     for number in range(5000 if LONG else 60):
         seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
-        violations = asyncio.run(run(seed, rate))
+        violations = loops.run_alone(run(seed, rate))
         assert not violations, f"{kind.__name__}(seed={seed!r}, steps=40, rate={rate}): {violations[:3]}"
         capsys.readouterr()  # what dynamoxy logged
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
@@ -344,7 +345,7 @@ def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.Captu
     for number in range(10_000 if LONG else 400):
         seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         steps = (3, 6, 12)[number // 3 % 3]
-        violations = asyncio.run(run(seed, rate, steps))
+        violations = loops.run_alone(run(seed, rate, steps))
         assert not violations, f"run_shared(seed={seed!r}, steps={steps}, rate={rate}): {violations[:3]}"
         capsys.readouterr()
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100

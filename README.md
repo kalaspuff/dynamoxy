@@ -83,7 +83,7 @@ asyncio.run(main())
 - **Observable.** Structured logs and event hooks out of the box; OpenTelemetry spans and metrics
   when you configure it. Item contents are never logged.
 - **Single-table design** with key templates such as `"CUSTOMER#{customer_id}"`.
-- **Fast.** 2.5 to 3 times less client CPU per call than boto3 ([numbers](#performance)).
+- **Fast.** About 3 times less client CPU per call than boto3 ([numbers](#performance)).
 - **No required dependencies.** pydantic and OpenTelemetry are optional extras.
 
 Also covered: indexes, cursors, batches, transactions, TTL, streams, backups, PartiQL and table
@@ -194,17 +194,17 @@ return DynamoDB JSON):
 
 | | dynamoxy | boto3 | aiobotocore |
 | --- | ---: | ---: | ---: |
-| `GetItem`, one item | 0.20 ms | 0.52 ms | 0.49 ms |
-| `PutItem`, one item | 0.19 ms | 0.51 ms | 0.49 ms |
-| `Query`, 100 items | 0.55 ms | 1.61 ms | 1.63 ms |
+| `GetItem`, one item | 0.11 ms | 0.41 ms | 0.39 ms |
+| `PutItem`, one item | 0.13 ms | 0.41 ms | 0.40 ms |
+| `Query`, 100 items | 0.44 ms | 1.31 ms | 1.32 ms |
 
-- **Cold start** (import and first read): 60 ms, against 109 ms for boto3.
-- **In memory**, a `get()` takes about 15 µs, so large test suites run in seconds.
+- **Cold start** (import and first read): 52 ms, against 101 ms for boto3.
+- **In memory**, a `get()` takes about 10 µs, so large test suites run in seconds.
 
 Why it is fast: signing, HTTP, JSON and retries run in Rust outside the GIL; each model plans its
 encoding once, when the class is created; and features you do not use cost nothing.
 
-Measured with dynamoxy 0.9.1, boto3 1.43, aiobotocore 3.10 on Python 3.14, aarch64 Linux,
+Measured with dynamoxy 0.10.0, boto3 1.43, aiobotocore 3.10 on Python 3.14, aarch64 Linux,
 December 2026. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/dynamoxy/blob/main/scripts/benchmark.py)
 measures it on yours.
