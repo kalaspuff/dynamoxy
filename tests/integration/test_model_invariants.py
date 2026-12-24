@@ -595,6 +595,9 @@ class MemberMachine(InvariantMachine):
     )
     def project(self, member_id: str, fields: set[str]) -> Held:
         """A partial instance: ``project(..., as_model=True)`` of some fields."""
+        return self.projected(member_id, fields)
+
+    def projected(self, member_id: str, fields: set[str]) -> Held:
         query = self.repository.query(self.model.member_id.eq(member_id)).project(
             *(getattr(self.model, name) for name in sorted(fields)), as_model=True
         )
@@ -618,7 +621,7 @@ class MemberMachine(InvariantMachine):
     )
     def update_a_projection(self, member_id: str, fields: set[str], theirs: str, ours: str, saves: bool) -> Held:
         """An update of a partial instance whose name was assigned, and perhaps changed by another writer since."""
-        held = self.project(member_id, fields)
+        held = self.projected(member_id, fields)
         self.attempt(Operation([Step("update", member_id, chosen=(Action("set_name", theirs),))]))
         held.instance.name = ours
         self.attempt(Operation([self.instance_step("update", held, chosen=(Action("increment", 1),))]))

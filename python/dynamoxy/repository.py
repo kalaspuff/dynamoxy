@@ -138,6 +138,7 @@ from dynamoxy.schema import (
     _copied,
     _KnownValues,
     invalid_given,
+    is_alike,
     prefix_of,
     registry_generation,
     schema_of,
@@ -146,6 +147,7 @@ from dynamoxy.schema import (
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
@@ -246,8 +248,10 @@ _PENDING_WRITES = 20
 
 def _differs(value: Any, other: Any) -> bool:
     """Whether a field's value differs from another (a value that cannot be compared differs)."""
+    if value is other:
+        return False
     try:
-        return bool(value != other)
+        return bool(value != other) or not is_alike(value, other)
     except Exception:  # noqa: BLE001 - an application's type whose comparison fails
         return True
 
@@ -270,7 +274,7 @@ class _Basis:
     An answer goes by it: which changes of the application's its item holds, and whether another item came first.
     """
 
-    __slots__ = ("base", "checked", "fell", "item", "left", "reads", "sets", "settled", "stores", "values")
+    __slots__ = ("at", "base", "checked", "fell", "item", "left", "reads", "sets", "settled", "stores", "values")
 
     def __init__(
         self,
@@ -281,6 +285,10 @@ class _Basis:
         *,
         checked: bool = False,
     ) -> None:
+        #: Which call of the instance it is: a later one has a higher number.
+        self.at = 0
+        if state is not None:
+            state.calls = self.at = state.calls + 1
         #: ``ModelState.reads``, ``fell``, ``last`` and ``sets`` then.
         self.reads: object = state.reads if state is not None else None
         self.fell: object = state.fell if state is not None else None
@@ -290,8 +298,9 @@ class _Basis:
         self.stores: dict[str, bool] | None = stores
         #: The item of a put.
         self.item: dict[str, Any] | None = None
-        #: What the instance held in the fields that an update sets, or in all of them for a put of a view. These are
-        #: references, and copies once the write is kept pending: a value changed in place before that counts as stored.
+        #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
+        #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
+        #: is kept pending: a value changed in place before that counts as stored.
         self.values = values
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
         self.settled: tuple[_Basis, ...] = settled
@@ -450,7 +459,8 @@ class _WritePlan:
         # it returned; None in a transaction, when an update may read the item back unless not
         # `read`). after(): runs the after_* hooks. Separate, so that a transaction makes every
         # instance final before the first hook (or read-back) can be cancelled or fail.
-        self._apply = apply  # given the plan: a function that held it would make a cycle, for the garbage collector
+        # It is given the plan: a function that held it would make a cycle, for the garbage collector.
+        self._apply: Callable[[_WritePlan, dict[str, Any] | None, bool], Awaitable[None]] | None = apply
         self.after = after
         self.upsert = upsert
         self.instance = instance
@@ -490,8 +500,10 @@ class _WritePlan:
         self.basis: _Basis | None = None
         # How many puts of its instance batch writers had queued when it was made (ModelState.puts).
         self.puts: int = 0
-        # The writes that were pending on its instance when it was planned.
+        # The writes that were pending on its instance when it was planned; once it is pending itself, their write
+        # ids only, as each would keep those before it.
         self.known: list[_WritePlan] | None = None
+        self.knew: frozenset[str | None] = frozenset()
         # The write was applied: what its call raises now comes after it (a read back, a hook).
         self.written: bool = False
         # The write was applied and its instance is final: what its call raises now is an after_* hook's error.
@@ -570,6 +582,7 @@ class _WritePlan:
 
     def apply(self, attributes: dict[str, Any] | None, read: bool = True) -> Awaitable[None]:
         """Makes the instance the item that the write left (see ``__init__``)."""
+        assert self._apply is not None, "its call has not ended"
         return self._apply(self, attributes, read)
 
     def note(self) -> None:
@@ -1139,6 +1152,7 @@ class Repository[M]:
             if state.behind and state.fell is not basis.fell:
                 # It fell behind since: this item need not hold what the other write left. Nor need that of an
                 # update that is still to be answered hold what this one set.
+                self._end_changes(instance, basis)
                 self._fall_behind(instance)
                 return
             if now is not None and now is not base:
@@ -1155,6 +1169,7 @@ class Repository[M]:
                 }
                 if state.behind or (changed and (None in stores or not changed.isdisjoint(mine))):
                     # As changed, for the answers still to come.
+                    self._end_changes(instance, basis)
                     given = state.gave()
                     state.stored, state.reads = dict(now), object()
                     state.given = (state.stored, given)
@@ -1173,8 +1188,9 @@ class Repository[M]:
         """The application's changes that a write did not store, by field: they go on top of the item that it left.
 
         A put stored its item. An update stored the attributes that it sets, unless they were assigned again since it
-        was called. So did the writes that it was made on, whose items ``instance`` never took. What a read or
-        another task's answer gave the instance since is no change.
+        was called. So did the writes that it was made on, whose items ``instance`` never took. The item may hold other
+        writes that were cut as well: what was assigned since one of them is a change. What a read or another task's
+        answer gave the instance since is none.
 
         Of an instance that no read nor put gave an item, an update knows the key only: it is an ``address``, and has
         no changes. A put stores its values all the same.
@@ -1182,33 +1198,65 @@ class Repository[M]:
         schema = self.schema
         state = schema.state(instance)
         assert state is not None
-        if address and state.last is None and all(one.stores is not None for one in (basis, *basis.settled)):
+        stored = (basis, *basis.settled)
+        known = {id(one) for one in stored}
+        maybe = [one.basis for one in state.pending or () if one.basis is not None and id(one.basis) not in known]
+        maybe = [one for one in maybe if one.base is state.last]  # else what the item gave the instance since is newer
+        address = address and state.last is None and all(one.stores is not None for one in stored)
+        if address and not maybe:
             return {}
         get = functools.partial(schema.adapter.get, instance)
-        given = state.gave()
-        unsaved = schema.unsaved(instance, state.last, given)
+        unsaved = schema.unsaved(instance, state.last, state.gave())
         if (
-            not (unsaved or basis.settled)
+            not (unsaved or maybe or basis.settled)
             and basis.stores is not None
             and all(get(name) is value for name, value in (basis.values or {}).items())
         ):
             return {}  # most updates: a shortcut
-        kept, stored = set(unsaved), set[str]()
-        for one in (basis, *basis.settled):
-            then = one.values or {}
-            if one.stores is None:
-                fields = schema.fields.keys()
-                later = schema.unsaved(instance, one.item, given if one.item is state.last else None)
-            else:
-                fields = then.keys()
-                later = set(fields)
-            later = {name for name in later if name not in then or _differs(get(name), then[name])}
+        kept = set() if address else set(unsaved)
+        for one in sorted((*stored, *maybe), key=lambda one: one.at):  # the last write of a field decides
+            later = self._later(instance, state, one)
             if one.base is not state.last:  # what another item gave it since is no change
                 later &= unsaved
             kept |= later
-            stored |= fields - later
-        kept -= stored
+            if id(one) in known:
+                kept -= self._stores(one) - later
         return {name: get(name) for name in schema.fields if name in kept} if kept else {}
+
+    def _later(self, instance: M, state: ModelState, basis: _Basis) -> set[str]:
+        """The fields that were assigned since the write of ``basis`` was called, of those that it may have stored.
+
+        They are changes, also a value that is what the instance was read with: the item may hold the write's.
+        """
+        get = functools.partial(self.schema.adapter.get, instance)
+        then = basis.values or {}
+        later = set(then)
+        if basis.stores is None:
+            later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
+        return {name for name in later if name not in then or _differs(get(name), then[name])}
+
+    def _stores(self, basis: _Basis) -> AbstractSet[str]:
+        """The fields that the write of ``basis`` stores for sure, if it was applied."""
+        if basis.stores is None:
+            return self.schema.fields.keys()
+        stores, fields = basis.stores, self.schema.fields
+        return {name for name in basis.values or () if fields[name].attribute in stores}
+
+    def _reassigned(self, instance: M) -> set[str]:
+        """The fields that were assigned since a cut write that may have stored them (:meth:`_later`)."""
+        state = self.schema.state(instance)
+        if state is None or state.pending is None:
+            return set()
+        maybe = [one.basis for one in state.pending if one.basis is not None and one.basis.base is state.last]
+        return {name for one in maybe for name in self._later(instance, state, one)}
+
+    def _end_changes(self, instance: M, basis: _Basis) -> None:
+        """Ends the changes that an answered write stored or replaced, when ``instance`` does not take its item."""
+        state = self.schema.state(instance)
+        if state is not None and state.last is not None:
+            unsaved = self.schema.unsaved(instance, state.last, state.gave())
+            if unsaved:
+                self.schema.give(instance, unsaved - self._kept(instance, basis, address=False).keys())
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1853,11 +1901,13 @@ class Repository[M]:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
         given: set[str] = set()
         if overtaken:
+            assert basis is not None
             assert item is not None
             assert state is not None
             version = schema.version_field
             if version is not None or view is not None:
                 if version is None or (state.last or {}).get(version.attribute) != item.get(version.attribute):
+                    self._end_changes(instance, basis)
                     self._fall_behind(instance)
                 return  # else it was read since, and holds this very item
             given = schema.unsaved(instance, item) - schema.unsaved(instance, state.last, state.gave())
@@ -2148,8 +2198,16 @@ class Repository[M]:
 
     @staticmethod
     def _bases(found: Iterable[_WritePlan]) -> tuple[_Basis, ...]:
-        """What the writes stored that a call ``found``, for the write made on their items (``_Basis.settled``)."""
-        return tuple(basis for write in found if write.basis for basis in (write.basis, *write.basis.settled))
+        """What the writes stored that a call ``found``, for the write made on their items (``_Basis.settled``).
+
+        From the latest put on: it stored every field, whatever came before.
+        """
+        settled: list[_Basis] = []
+        for basis in (basis for write in found if write.basis for basis in (write.basis, *write.basis.settled)):
+            settled.append(basis)
+            if basis.stores is None:
+                break
+        return tuple(settled)
 
     async def _run_after(self, point: HookPoint, instance: M, operation: str) -> None:
         """Runs the ``after_*`` hooks of a write of ``instance``.
@@ -2159,14 +2217,20 @@ class Repository[M]:
         hooks = self.client.hooks
         if not hooks.has(point, type(instance)):
             return
+        schema, state = self.schema, self.schema.state(instance)
+        if state is None:
+            await hooks.run(point, instance, self._context(operation))
+            return
         before = dict(instance.__dict__)
+        changed = schema.unsaved(instance, state.last, state.gave())
         try:
             await hooks.run(point, instance, self._context(operation))
         finally:
             values = instance.__dict__
-            made = [name for name, *_ in self.schema._changeable if values.get(name) is not before.get(name)]
+            made = {name for name, *_ in schema._changeable if values.get(name) is not before.get(name)}
+            made |= schema.unsaved(instance, state.last, state.gave()) - changed  # in place
             if made:
-                self.schema.give(instance, made)
+                schema.give(instance, made)
 
     def _not_landed(
         self,
@@ -2525,10 +2589,12 @@ class Repository[M]:
             for write in state.pending or ():
                 if write.mode != "update" or write.is_same(earlier) or write.basis is None:
                     continue
-                if all(any(write.is_same(one) for one in attempt.known or ()) for attempt in attempts):
+                if all(write.write_id in attempt.knew for attempt in attempts):
                     continue  # it was not the last write of the item when `earlier` was applied
                 then = write.basis.values or {}
-                doubtful |= {name for name in kept.keys() & then.keys() if not _differs(kept[name], then[name])}
+                doubtful |= {
+                    name for name in kept.keys() & self._stores(write.basis) if not _differs(kept[name], then[name])
+                }
         doubtful &= schema.unsaved(instance, item)
         if doubtful:
             raise self._mixed(instance, operation, doubtful, "was applied, and")
@@ -2563,6 +2629,10 @@ class Repository[M]:
             return
         schema = self.schema
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
+        reassigned: set[str] = set()
+        if view is None and state.pending:
+            reassigned = {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
+            unsaved |= reassigned
         if unsaved:
             with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
                 unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
@@ -2574,6 +2644,9 @@ class Repository[M]:
             item = await self._get_raw(key)
             if self._found_pending(instance, item, view) is not None:
                 raise self._landed(key, item)
+            unsaved -= reassigned - schema.unsaved(instance, item)  # the item holds the value that it was set back to
+            if not unsaved:
+                return
         raise self._mixed(instance, "update()", unsaved, "")
 
     def _mixed(self, instance: M, operation: str, fields: set[str], applied: str) -> ConditionalCheckFailedError:
@@ -2724,6 +2797,8 @@ class Repository[M]:
                 if write.mode == "update" and not write.applied:
                     if write.call is not None and not write.call[0]:
                         return  # patch() without values: nothing was written, and what is pending stays so
+                    if write.basis is not None:
+                        write.repository._end_changes(write.owner, write.basis)
                     write.repository._fall_behind(write.owner)
                 write.repository._answered(state, write)
                 return
@@ -2737,7 +2812,10 @@ class Repository[M]:
                 basis.values = first.values  # what was assigned since the first attempt with its token is a change
             else:
                 basis.keep()
-        write.found = ()
+        write.knew = write.knew | {one.write_id for one in write.known or ()}
+        write.found, write.known, write.evaluated = (), None, None
+        if write.mode != "delete":  # else the next one, which finds the item gone, answers with it
+            write._apply = None
         state.pending = _and_pending(state.pending or (), write)
 
     def _own_update(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -2865,7 +2943,7 @@ class Repository[M]:
         ):
             await hooks.run("before_update", instance, self._context("update"))
         if instance is not None and basis is None:  # before any other await
-            basis = self._update_basis(instance, actions)
+            basis = self._update_basis(instance, actions, upsert=upsert)
             if not standalone:  # a value changed in place after the call is a change
                 basis.keep()
         source, held = (instance, state) if view is None else (view.instance, schema.state(view.instance))
@@ -3236,11 +3314,11 @@ class Repository[M]:
             basis.checked, basis.left = expected is not None, stored_version
         return write
 
-    def _update_basis(self, instance: M, actions: Iterable[UpdateAction]) -> _Basis:
+    def _update_basis(self, instance: M, actions: Iterable[UpdateAction], *, upsert: bool) -> _Basis:
         """What ``instance`` holds as an update of it with ``actions`` is made."""
         schema = self.schema
         stores: dict[str, bool] = {}
-        values: dict[str, Any] = {}
+        values = {name: schema.adapter.get(instance, name) for name, *_ in schema._changeable} if upsert else {}
         for action in actions:
             attribute = str(action.path.elements[0])
             stores[attribute] = action.replaces()
@@ -3481,6 +3559,8 @@ class Repository[M]:
             write.gone = read and current is None
         except Exception as error:  # noqa: BLE001 - the commit succeeded: the refresh may not fail it
             write.unread = error
+            if write.basis is not None:
+                self._end_changes(instance, write.basis)
             self._fall_behind(instance)
         finally:  # also when cancelled
             if current is None and state is not None:
@@ -3911,7 +3991,7 @@ class Repository[M]:
         if looked and token is not None and own is not None:
             check_token(token)
             await self.client.hooks.run("before_update", own, self._context("update"))
-            basis = self._update_basis(own, actions)  # before the read
+            basis = self._update_basis(own, actions, upsert=upsert)  # before the read
             found = await self._look_for_pending(own, pending, token)
         hooked = looked
         while True:
@@ -3940,7 +4020,7 @@ class Repository[M]:
             assert own is not None
             assert state is not None
             (earlier, item), found = found, None
-            basis = basis or self._update_basis(own, actions)
+            basis = basis or self._update_basis(own, actions, upsert=upsert)
             waits = not earlier.late and any(one is earlier for one in state.pending or ())  # no other call settled it
             call = earlier.call if earlier.mode == "update" and waits else None
             if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
@@ -3959,9 +4039,12 @@ class Repository[M]:
         """
         fields, stores = self.schema.fields, basis.stores or {}
         basis = copy.copy(basis)
-        basis.values = {name: value for name, value in (basis.values or {}).items() if stores[fields[name].attribute]}
-        if earlier.basis is not None and earlier.basis.reads is basis.reads:
-            basis.checked = earlier.basis.checked
+        values = basis.values or {}
+        basis.values = {name: value for name, value in values.items() if stores.get(fields[name].attribute, True)}
+        if earlier.basis is not None:
+            basis.settled = earlier.basis.settled  # it was made on their items, which the instance never took
+            if earlier.basis.reads is basis.reads:
+                basis.checked = earlier.basis.checked
         return basis
 
     async def _update_once(

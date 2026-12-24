@@ -592,6 +592,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             "the new item from a copy (create(instance.copy())) and delete the old one"
         )
     given = state.gave()  # such as a default that each read makes anew (uuid4)
+    reassigned = repository._reassigned(instance)  # since a cut write, which the item may hold
     as_read: dict[str, _Held] | None = None
     actions: list[UpdateAction[M]] = []
     named: dict[str, str] = {}
@@ -613,7 +614,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             continue
         held_values[attribute] = now = _Held(value, held)
         identity = stored_identity(value)
-        if identity == stored_identity(stored.get(attribute)):
+        if identity == stored_identity(stored.get(attribute)) and field not in reassigned:
             continue
         if field in given and _is_same(held, given[field]):
             continue
@@ -623,7 +624,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             except ItemDecodeError:
                 as_read = {}  # converted by the application: everything it holds is a change
         # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
-        same = attribute in as_read and _same(encode, now, as_read[attribute])
+        same = attribute in as_read and _same(encode, now, as_read[attribute]) and field not in reassigned
         if same or (value is None and spec.set_on_writes):
             continue
         first = spec.immutable and stored.get(attribute) is None

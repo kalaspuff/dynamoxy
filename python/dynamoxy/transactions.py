@@ -483,17 +483,6 @@ class Transaction:
         applied: list[_WritePlan] = []
         for position, plan in enumerate(plans):
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
-            if owner_state is not None:
-                _drop_pending(owner_state, [plan])
-                known = plan.known or ()
-                if self.token is not None and plan.write_id is not None:
-                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
-                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
-                    # of it, which may be another writer's doing by now.
-                    known = [write for write in known if write.mode == "delete"]
-                # Its write is applied: what else it was planned with is settled or not stored. What is left stays
-                # in the list while the item is read back: another task may make its cut write again meanwhile.
-                _end_pending(owner_state, known, deleted=plan.mode == "delete")
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -505,9 +494,21 @@ class Transaction:
             except Exception as error:  # noqa: BLE001 - raised once every instance is final
                 errors.append(error)
                 if plan.owner is not None and plan.mode == "update":
+                    if plan.basis is not None:
+                        plan.repository._end_changes(plan.owner, plan.basis)
                     plan.repository._fall_behind(plan.owner)  # the update was made, and it is not what it left
             else:
                 applied.append(plan)
+            if owner_state is not None:
+                _drop_pending(owner_state, [plan])
+                known = plan.known or ()
+                if self.token is not None and plan.write_id is not None:
+                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
+                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
+                    # of it, which may be another writer's doing by now.
+                    known = [write for write in known if write.mode == "delete"]
+                # Its write is applied: what else it was planned with is settled or not stored.
+                _end_pending(owner_state, known, deleted=plan.mode == "delete")
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).

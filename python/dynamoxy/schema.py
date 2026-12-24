@@ -833,6 +833,7 @@ class ModelState:
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
         read: The attributes that this projection asked for, as nothing is known of the others (``None``: all).
+        calls: How many writes of the instance were called, which tells their order.
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
@@ -861,6 +862,7 @@ class ModelState:
     forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
     fell: object = None  # as reads
     read: frozenset[str] | None = None  # pickles leave it out
+    calls: int = 0  # as reads
 
     @property
     def loaded(self) -> bool:
@@ -2862,9 +2864,19 @@ def _is_stored(encoded: Any, stored: Any, *, untyped: bool) -> bool:
 def _is_same(value: Any, other: Any) -> bool:
     """Whether a field's value is another one (one that cannot be compared is not)."""
     try:
-        return type(value) is type(other) and bool(value == other)
+        return type(value) is type(other) and bool(value == other) and is_alike(value, other)
     except Exception:  # noqa: BLE001 - an application's type whose comparison fails
         return False
+
+
+def is_alike(value: Any, other: Any) -> bool:
+    """Whether two equal values hold ``True`` and ``False`` in the same places: to Python, ``1 == True``."""
+    kind = type(value)
+    if kind is dict and type(other) is dict:
+        return all(is_alike(member, other[name]) for name, member in value.items())
+    if kind in (list, tuple) and type(other) in (list, tuple):
+        return all(map(is_alike, value, other))
+    return (kind is bool) == (type(other) is bool)
 
 
 def _copied(value: Any) -> Any:
