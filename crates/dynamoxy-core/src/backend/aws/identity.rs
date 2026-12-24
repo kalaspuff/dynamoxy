@@ -24,22 +24,31 @@ use super::credentials::LoadFailure;
 const OTHERS: [&str; 5] = ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SECRET_ACCESS_KEY"];
 
 /// The variables that a `credential_process`, which inherits the environment, may take its identity from.
-const OF_A_COMMAND: [&str; 10] = [
+const OF_A_COMMAND: [&str; 13] = [
     "AWS_PROFILE",
     "AWS_DEFAULT_PROFILE",
     "AWS_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
     "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
     "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_EC2_METADATA_DISABLED",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
     "HOME",
     "USERPROFILE",
 ];
 
-/// The same, whose values must not be seen in a list of processes.
-const SECRETS_OF_A_COMMAND: [&str; 4] =
-    ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN"];
+/// The same, whose values must not be seen in a list of processes: keys, and addresses that may hold one.
+const SECRETS_OF_A_COMMAND: [&str; 6] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+];
 
 /// The settings of a profile that say whose credentials it gives. Not its keys, which tools renew in
 /// place, nor what such tools write next to them.
@@ -115,18 +124,18 @@ impl Environment {
     }
 }
 
-/// A shell's assignment of `value` to a variable of the environment. `None` for a value that would end the
-/// line of the profile's file, or be read as something else by `cmd.exe`.
+/// A shell's assignment of `value` to a variable of the environment, which takes every character as it is.
+/// `None` for a value that cannot be written so.
 fn assignment(name: &str, value: &str) -> Option<String> {
-    let comment = value.split([' ', '\t']).skip(1).any(|word| word.starts_with(['#', ';']));
-    if comment || value.contains(['\n', '\r']) || (cfg!(windows) && value.contains(['"', '%'])) {
-        return None;
+    if cfg!(windows) {
+        // Nothing quotes for `cmd.exe` in every configuration: only what is a character like any other.
+        let plain = |c: char| c.is_alphanumeric() || r" \/:._-+=,@~()".contains(c);
+        return value.chars().all(plain).then(|| format!("set \"{name}={value}\"&"));
     }
-    Some(if cfg!(windows) {
-        format!("set \"{name}={value}\"&")
-    } else {
-        format!("export {name}='{}';", value.replace('\'', r"'\''"))
-    })
+    // What would end the line of the profile's file, or be a comment there; and what was no text.
+    let comment = value.split([' ', '\t']).skip(1).any(|word| word.starts_with(['#', ';']));
+    let quoted = || format!("export {name}='{}';", value.replace('\'', r"'\''"));
+    (!comment && !value.contains(['\n', '\r', char::REPLACEMENT_CHARACTER])).then(quoted)
 }
 
 /// The profile files as one load reads them: once, so that the SDK takes its credentials from the same
@@ -158,7 +167,16 @@ impl Files {
             .build()
     }
 
-    /// Has the shell run `line` before each `credential_process`.
+    /// Has the shell that runs a `credential_process` give it `environment` instead of `now`. Changes nothing
+    /// when a command sees the same in both. Whether that can be done.
+    fn restore(&mut self, environment: &Environment, now: &Environment) -> bool {
+        let line = environment.restored_from(now);
+        if let Some(line) = line.as_deref().filter(|line| !line.is_empty()) {
+            self.run_before_commands(line);
+        }
+        line.is_some()
+    }
+
     fn run_before_commands(&mut self, line: &str) {
         for contents in [&mut self.config, &mut self.credentials] {
             let lines = contents.lines().map(|text| match text.split_once('=') {
@@ -266,11 +284,8 @@ impl Basis {
         let mut files = Files::read(environment).await;
         let described = Described::by(&files, environment, selected).await;
         let now = Environment::now();
-        let line = environment.restored_from(&now);
-        if let Some(line) = line.as_deref().filter(|line| !line.is_empty()) {
-            files.run_before_commands(line);
-        }
-        Self { files, described, now, commands: line.is_some() }
+        let commands = files.restore(environment, &now);
+        Self { files, described, now, commands }
     }
 }
 
@@ -416,14 +431,20 @@ mod tests {
 
     #[test]
     fn a_command_gets_the_environment_back() {
-        let connected = environment(&[("AWS_PROFILE", "it's"), ("HOME", "/a"), ("AWS_REGION", "x")]);
+        let name = if cfg!(windows) { "my app" } else { "it's" };
+        let connected = environment(&[("AWS_PROFILE", name), ("HOME", "/a"), ("AWS_REGION", "x")]);
         assert_eq!(connected.restored_from(&connected).as_deref(), Some(""));
         let now = environment(&[("AWS_PROFILE", "b"), ("HOME", "/a"), ("AWS_ACCESS_KEY_ID", "k")]);
         let line = connected.restored_from(&now).unwrap();
         if cfg!(windows) {
-            assert_eq!(line, r#"set "AWS_PROFILE=it's"&set "AWS_ACCESS_KEY_ID="&"#);
+            assert_eq!(line, r#"set "AWS_PROFILE=my app"&set "AWS_ACCESS_KEY_ID="&"#);
         } else {
             assert_eq!(line, r"export AWS_PROFILE='it'\''s';unset AWS_ACCESS_KEY_ID;");
+        }
+        // Every other variable that a command may take its identity from comes back.
+        for name in OF_A_COMMAND {
+            let line = environment(&[(name, "x")]).restored_from(&environment(&[(name, "y")])).unwrap();
+            assert!(line.contains(name) && line.contains('x'), "{line}");
         }
         let mut files = Files {
             config: "[profile a]\nCredential_Process = run --it  # why\nregion = x".into(),
@@ -433,8 +454,121 @@ mod tests {
         assert_eq!(files.config, "[profile a]\nCredential_Process =X;run --it  # why\nregion = x\n");
         // What would be seen in a list of processes, or cut by the file's format.
         assert_eq!(now.restored_from(&connected), None);
+        for name in SECRETS_OF_A_COMMAND {
+            assert_eq!(environment(&[(name, "x")]).restored_from(&environment(&[(name, "y")])), None, "{name}");
+        }
         assert_eq!(environment(&[("HOME", "/a #b")]).restored_from(&connected), None);
         assert_eq!(environment(&[("HOME", "/a\nb")]).restored_from(&connected), None);
+    }
+
+    /// What a `credential_process` that prints HOME prints, run as the SDK does: from the profile's file, by
+    /// the shell.
+    async fn printed(home: &str) -> Option<String> {
+        let print = if cfg!(windows) { "echo %HOME%" } else { "printf %s \"$HOME\"" };
+        let config = format!("[profile app]\ncredential_process = {print}\n");
+        let mut files = Files { config, credentials: String::new() };
+        if !files.restore(&environment(&[("HOME", home)]), &environment(&[("HOME", "/other")])) {
+            return None;
+        }
+        let set = aws_config::profile::load(&Fs::real(), &environment(&[]).0, &files.files(), Some("app".into())).await;
+        let set = set.unwrap();
+        let command = set.get_profile("app").unwrap().get("credential_process").unwrap();
+        let mut shell = std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
+        shell.args([if cfg!(windows) { "/C" } else { "-c" }, command]);
+        let output = shell.current_dir(std::env::temp_dir()).output().unwrap();
+        assert!(output.stderr.is_empty(), "{home:?}: {output:?}");
+        Some(String::from_utf8(output.stdout).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_value_of_the_environment_runs_anything() {
+        let nasty = [
+            "",
+            " ",
+            "/a b",
+            "  both  ",
+            "-n",
+            "--help",
+            "-",
+            "$HOME",
+            "$(echo ran)",
+            "`echo ran`",
+            "${IFS}",
+            "$'x'",
+            "'",
+            "''",
+            "'; echo ran; '",
+            "'\\''; echo ran; '\\''",
+            "\"; echo ran; \"",
+            "\"$(echo ran)\"",
+            "\\",
+            "\\'",
+            "a\\",
+            "\\n",
+            "; echo ran",
+            "& echo ran &",
+            "| echo ran",
+            "&& echo ran",
+            "> ran",
+            "*",
+            "~",
+            "!!",
+            "a#b",
+            "#a",
+            "a=b",
+            "=",
+            "[x]",
+            "%PATH%",
+            "\t",
+            "\u{7}",
+            "\u{b}",
+            "\u{a0}",
+            "é",
+            "日本",
+        ];
+        for value in nasty {
+            // As it is, or not at all.
+            assert_eq!(printed(value).await.as_deref(), Some(value));
+        }
+        for value in ["a\nb", "a\n[profile app]\n", "a\recho ran", "a #b", "a ;b", "a\t; echo ran", "\u{fffd}"] {
+            assert_eq!(printed(value).await, None, "{value:?}");
+        }
+        // Any mix of the characters that mean something to a shell or to the file.
+        let alphabet: Vec<char> = "'\"\\$`;&|<>(){}*?!~#=%- \ta\n".chars().collect();
+        for _ in 0..500 {
+            let value: String = (0..fastrand::usize(1..12)).map(|_| *fastrand::choice(&alphabet).unwrap()).collect();
+            let printed = printed(&value).await;
+            assert!(printed.is_none_or(|printed| printed == value), "{value:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_value_of_the_environment_runs_anything() {
+        for value in [r"C:\Users\Ada B", "-n", "a=b", "arn:aws:iam::123456789012:role/app"] {
+            assert_eq!(printed(value).await.as_deref().map(str::trim_end), Some(value));
+        }
+        for value in
+            ["\"", "\"&echo ran&\"", "%PATH%", "!PATH!", "^", "a&b", "a|b", "a>b", "/?", "$x", "'", "a\nb", "a #b"]
+        {
+            assert_eq!(printed(value).await, None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_whose_environment_did_not_change_is_left_alone() {
+        let config = "[profile app]\r\ncredential_process =  run  'it' \"$HOME\" # why\r\n\n  region=x";
+        let credentials = "[app]\ncredential_process=other";
+        let mut files = Files { config: config.into(), credentials: credentials.into() };
+        let connected = environment(&[("HOME", "a\nb"), ("AWS_ACCESS_KEY_ID", "k"), ("AWS_REGION", "x")]);
+        // What a command goes by is the same, although another variable changed.
+        let now = environment(&[("HOME", "a\nb"), ("AWS_ACCESS_KEY_ID", "k"), ("AWS_REGION", "y")]);
+        assert!(files.restore(&connected, &now));
+        assert_eq!((files.config.as_str(), files.credentials.as_str()), (config, credentials));
+        // What cannot be given back changes nothing either: the load is refused.
+        assert!(!files.restore(&connected, &environment(&[])));
+        assert_eq!((files.config.as_str(), files.credentials.as_str()), (config, credentials));
     }
 
     #[test]

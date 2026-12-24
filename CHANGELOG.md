@@ -71,6 +71,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `credential_process` or the URL of the container endpoint.
 - **A collection's query reads the partition of the model whose field it is given.** With models whose partition templates differ but read fields of
   one name (`TEAM#{id}`, `PERSON#{id}`), `collection(Team, Person).query(Person.id.eq("1"))` read `TEAM#1`, without an error.
+- **A key given to `batch_get()` more than once is decoded once**, and the list holds the same instance in each of its places. The item was
+  decoded anew for each repetition, so a client whose list of ids reached `batch_get()` could repeat the id of one large item
+  to block the event loop and use up the process's memory. 0.9.1 and earlier have this: there, remove repeated ids first.
 
 ## [0.9.1] - 2026-12-23
 
