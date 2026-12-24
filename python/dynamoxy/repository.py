@@ -4005,7 +4005,7 @@ class Repository[M]:
             raise self._not_found(key, None, "does not exist")
         if settled is not None and own is not None and state is not None and basis is not None:
             earlier, stored = settled
-            self._take(own, basis, stored, "patch", applied=False)
+            self._take(own, self._basis_of_same(basis, earlier), stored, "patch", applied=False)
             await self._end_same(own, state, earlier, puts)
             return own
         left = edit.left if edit.left is not None else edit.item

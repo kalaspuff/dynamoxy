@@ -719,3 +719,16 @@ async def test_a_save_after_a_cut_patch_that_saves_the_whole_item(client: dynamo
     await users.save(user)  # the one that was cut stores that very value
     now = await stored(users)
     assert (now.name, now.city) == ("Mary", "Rome")
+
+
+async def test_the_same_patch_again_holds_what_it_was_made_on(client: dynamoxy.Client, users: Any) -> None:
+    """A cut update replaced what was assigned before it, and the patch that was cut after it was made on its item."""
+    user, cut = await created(users), Cut(client)
+    user.city = "Oslo"
+    await cut.after(users.update(user, type(user).city.set("Rome")))
+    await cut.after(users.patch(user, {"name": "Grace"}, fields=["name"]))
+    await users.patch(user, {"name": "Grace"}, fields=["name"])
+    assert (user.name, user.city) == ("Grace", "Rome")
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city) == ("Grace", "Rome")
