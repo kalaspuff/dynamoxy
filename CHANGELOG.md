@@ -8,14 +8,94 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.10.0] - Unreleased
+
+This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
+and never change who a client is, batch writers write what they were given, and writes that two tasks make with one instance no longer
+undo each other. New are `delete_many()` for models with `unique` fields and models over tables whose items hold values in their keys only.
+It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
+
+### Upgrading to 0.10.0
+
+These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
+No migration is needed: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
+were read by each other, and both can work on one table while you deploy, or roll back.
+
+#### What changes in 0.10.0 without an error
+
+- **A batch writer writes the item as it was at `put()`** (`client.batch_writer()`), not as the instance is when the queue is sent. What you
+  assign to the instance after `put()` is not written (step 2).
+- **A client no longer takes up credentials that your process puts into `os.environ` later** (step 3).
+- **A collection's query may read another partition**, the right one: in `client.collection(Team, Person)` whose partition
+  templates differ, `query(Person.id.eq("1"))` read `TEAM#1` when `Team` has an `id` too, and now reads `PERSON#1`. Remove
+  what you built around it, such as an order of the models that happened to work.
+- **`batch_get()` returns one instance in each place of a key that is given more than once.** They were separate ones: a change made
+  through one now shows in the others.
+
+#### Before the deploy of 0.10.0
+
+**1. Give the key of every read as values of fields.** Plain values and keyword arguments, which 0.9 warned about, raise `TypeError`:
+
+| 0.9, with a `DeprecationWarning` | 0.10.0 |
+| --- | --- |
+| `User.get(client, "u1")`, also `get_or_raise()`, `exists()` | `User.get(client, User.user_id.eq("u1"))` |
+| `Order.query(client, customer_id="c1")`, also `count()` and collections | `Order.query(client, Order.customer_id.eq("c1"))` |
+| `users.batch_get(["u1", "u2"])` | `users.batch_get([User.user_id.eq(i) for i in ("u1", "u2")])` |
+| `User.key("u1")`, `dynamoxy.Get(User, "u1")` | `User.key(User.user_id.eq("u1"))`, `dynamoxy.Get(User, User.user_id.eq("u1"))` |
+| pydantic: `accounts.get("a1")` | `accounts.get(dynamoxy.attr(Account.account_id).eq("a1"))` |
+
+To find them all while you are on 0.9.1, run a type checker, which refuses them, and your tests with `-W error::DeprecationWarning`. The new form
+works in 0.9.1, so this change can be deployed first. Keys given as a `dict`, and keys of writes, stay as they are.
+
+**2. Look at every `batch.put(instance)` of a `client.batch_writer()`.**
+
+- Assign first, then `put()`. This wrote `"done"` when the queue was sent at the end of the block, and now writes `"new"`:
+
+  ```python
+  async with client.batch_writer() as batch:
+      await batch.put(job)  # job.status is "new"
+      job.status = "done"  # stays an unsaved change: put the job again, or assign before put()
+  ```
+
+- `before_save` hooks run in `put()`, and `before_delete` hooks in `delete()`. What they raise comes from there, and the item is not queued; it
+  came from the flush. Handlers around the `async with` block still see it.
+- An `after_save` hook gets an instance of the item that was written, which is another object than the one you put when that was put again or
+  changed its key since.
+
+**3. Check who renews your AWS keys.** An application that writes new keys to `os.environ` (`AWS_ACCESS_KEY_ID`, a session token)
+while it runs creates a new client then: a connected client keeps the environment that it connected in, where 0.9.1 took new keys up within 15 minutes. Keys that a
+tool renews in `~/.aws/credentials`, and roles, container and instance credentials, need no change
+([guide](docs/guides/deployment.md#credentials-in-production)).
+
+**4. Check key templates that read lists, maps or sets**, in fields annotated `Attr[Any]`, `list[...]`, `dict[...]` or `set[...]`. Few
+applications have one. Their text must not hold the template's separators (`#` in `"ENTRY#{value}"`), as text values must not since 0.9.0: `save()`,
+`put()`, `create()` and reads by such a value raise `ValidationError`. `refused_values()` in [0.9.0's notes](CHANGELOG.md#before-the-deploy),
+run with 0.10.0, lists the stored ones, which can still be read by queries, updated and deleted. To go on storing them, name the field, which 0.9.1 knows too:
+`KeyTemplate("ENTRY#{value}", allow_separators=["value"])`.
+
+**5. Change what you catch.**
+
+- A call whose time ran out while it waited for credentials raises `CredentialsError`, not `TransportError`. Its `.retryable` is now true
+  when the source was slow or down: retry on `.retryable` rather than on the class.
+- Refused values raise `ValidationError` where another exception escaped: a `RecursionError` for JSON nested too deep, a `TypeError` for a dict
+  with a member that the nested document does not have, `decimal.InvalidOperation` for `Decimal("sNaN")`, `UnicodeEncodeError` for a lone surrogate
+  given with a cursor. Stored JSON too deep to read is an `ItemDecodeError`.
+- Two tasks that write one instance at the same time get `VersionConflictError`, or `ConditionalCheckFailedError` without a `version()`, in cases
+  where the later write silently undid the other one. `refresh()` the instance, as for any conflict.
+- Texts of `TransportError` and `CredentialsError` changed. Look at the class and `.retryable`, not at the text.
+
+#### During the deploy of 0.10.0
+
+Processes of both versions may read and write the same items, and a rollback needs no steps. Only a field that you change to
+`from_key=True` is no longer stored, and 0.9.1 cannot read an item without it: make that change once no 0.9.1 process is left.
+
+#### After the deploy of 0.10.0
+
+Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls below 300: calls start to fail when it reaches zero
+([guide](docs/guides/deployment.md#credentials-in-production)).
+
 ### Added
 
-- **A model can adopt a table whose items hold values in their keys only.** `field(from_key=True)` (`dynamoxy.FromKey()`
-  in pydantic models) reads a field of a key template from the stored key (`EVT#<time>#<id>`), and writes do not
-  store it, so the layout stays as it is. `field(from_key="if_missing")` stores it, to move a table to stored fields. Templates
-  whose keys could be read in two ways are refused when the class is defined, a key in another form than the model writes
-  is an `ItemDecodeError` naming the key's attribute, and conditions, filters and projections of such a field raise
-  `ValidationError` instead of matching nothing ([guide](docs/guides/single-table-design.md#values-that-only-the-keys-hold), #281).
 - **Many items of a model with `unique` fields can be deleted in one call.** `users.delete_many(instances, keys or a query)`
   deletes them with their guard items, in transactions of up to 100 operations, each item on the conditions of `delete()`: 1,000 items with one
   unique value take 20 requests rather than 1,000, for the same write units. An item that another writer changed does not keep the others:
@@ -23,6 +103,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   same call again is safe, also after a lost answer or a cancellation. `batch_delete()` still refuses such models, and its error
   names the new method ([guide](docs/guides/constraints-and-concurrency.md#unique-values),
   [recipe for an item collection](docs/guides/single-table-design.md#deleting-an-item-collection), #282).
+- **A model can adopt a table whose items hold values in their keys only.** `field(from_key=True)` (`dynamoxy.FromKey()`
+  in pydantic models) reads a field of a key template from the stored key (`EVT#<time>#<id>`), and writes do not
+  store it, so the layout stays as it is. `field(from_key="if_missing")` stores it, to move a table to stored fields. Templates
+  whose keys could be read in two ways are refused when the class is defined, a key in another form than the model writes
+  is an `ItemDecodeError` naming the key's attribute, and conditions, filters and projections of such a field raise
+  `ValidationError` instead of matching nothing ([guide](docs/guides/single-table-design.md#values-that-only-the-keys-hold), #281).
 - **An event says that the AWS credentials cannot be renewed, before calls fail.** `credentials.renewal_failed` (a warning, with
   the source, what happened and the seconds until the expiry) comes with the first failure and then at most once a minute, and
   `credentials.recovered` when the source is back ([guide](docs/guides/deployment.md#credentials-in-production), #478).
@@ -30,25 +116,33 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Changed
 
 - **Breaking:** reads by key take values of fields only (`users.get(User.user_id.eq("u1"))`). Plain values and keyword arguments
-  (`users.get("u1")`, `orders.query(customer_id="c1")`), deprecated in 0.9, raise a `TypeError` that names the key's fields.
-  Stored keys (dicts) and the keys of writes stay as they are ([ADR 0047](docs/adr/0047-typed-key-values.md)).
-- **Breaking:** a list, map or set in a field that a key template reads (`Attr[Any]`) must not hold the template's separators in its
-  text, as a text value must not: writes raise `ValidationError`. Applications that store such values name the field in
-  `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
-- **A batch writer writes the item as it was at `put()`**, not as the instance is at the flush. `put()` runs the `before_save` hooks and encodes the
-  item once, which nearly halves the CPU of an item (53 to 30 µs for one of five fields). One instance can be put for several items; what is assigned
-  after `put()` stays an unsaved change; `before_delete` hooks run in `delete()`. A queued put is left out when the same instance was
-  saved, updated or deleted since ([guide](docs/guides/writing-data.md#batches), [ADR 0064](docs/adr/0064-a-batch-writer-writes-what-was-put.md), #485).
-- A call whose time runs out while it waits for credentials raises a `CredentialsError` that names their source and is
-  `.retryable`; it was a `TransportError`. `CredentialsError.retryable` is now true when the source was slow or down.
+  (`users.get("u1")`, `orders.query(customer_id="c1")`), deprecated in 0.9, raise a `TypeError` that names the key's fields
+  ([ADR 0047](docs/adr/0047-typed-key-values.md)).
+- **Breaking:** a batch writer writes the item as it was at `put()`, which runs the `before_save` hooks and encodes the item once. That takes
+  a third less CPU per item, and one instance can be put for several items. A queued put is left out when the
+  same instance was saved, updated or deleted since ([guide](docs/guides/writing-data.md#batches),
+  [ADR 0064](docs/adr/0064-a-batch-writer-writes-what-was-put.md), #485).
+- **Breaking:** a list, map or set in a field that a key template reads must not hold the template's separators in its
+  text, as a text value must not: such a value could render another item's key ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **Breaking:** a client keeps the identity that it connected with. A renewal takes new keys and tokens from the files and services that it
+  started with, and never the credentials of another profile, role or account, so two clients of a process cannot
+  become each other when `os.environ` or a profile changes ([ADR 0063](docs/adr/0063-credentials-are-renewed-ahead-by-no-call.md)).
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
-- **A client keeps the identity that it connected with** ([guide](docs/guides/deployment.md#credentials-in-production)). It no longer takes up
-  keys, a role or a container's URI that are set in `os.environ` later, as 0.9.1 did within 15 minutes, so two clients of a process cannot
-  become each other. An application that renews its keys by changing `os.environ` creates a new client instead.
+- `update()` of an instance takes about 6% less CPU.
 
 ### Fixed
 
+- **Calls go on while the source of the AWS credentials is slow or down.** They were renewed in the calls themselves, seconds
+  before they expired, so a container endpoint, STS or metadata service that hung or failed stalled and failed every call, although
+  the credentials were still valid. They are now renewed 15 minutes ahead (halfway for shorter lifetimes) without holding up
+  any call, and a failure reaches calls only once they have expired ([guide](docs/guides/deployment.md#credentials-in-production)).
+- Credentials that DynamoDB refuses (a revoked session, rotated keys) are loaded again and the request is sent once more. They
+  were used until they expired.
+- `CredentialsError` says which source failed and what to do, in a sentence, and is `.retryable` when the source was slow or down. It was a dump of the
+  SDK's error, which could hold the output of a `credential_process` or the URL of the container endpoint.
+- With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
+  once and never renewed. Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
 - **A cut write is no longer forgotten when another task that shares its instance is answered.** Of two `update()` calls of one instance at
   once, the one that was cancelled after it was applied was applied again when it was made again. The answer of a `refresh()` or `update()` that comes after another task's `save()`
   of a versioned instance no longer passes the values from before that save off as the version it stored: the next write
@@ -57,37 +151,25 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   instance held the older item, and `save()` stored it. When both changed the same attribute, `save()` raises `ConditionalCheckFailedError` until a
   `refresh()`, as nothing tells which value is the later one (#484).
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
-  each time, and items were missing without an error when the writes were in different requests.
-- Lists and maps in an item given to `put_item()` of a batch writer are written as they were then, also when they change before the flush.
+  each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
+  `put_item()` are written as they were then, too.
 - A write that was planned again because another writer changed a unique value, and whose `after_*` hook then failed, stayed
   pending although its caller was told that it was made: a later `create()` or `delete()` of the instance succeeded where it should have been refused.
-- **Errors and logs leave out values that DynamoDB quotes in more of its messages**: a refused idempotency token, the elements of a
-  set with duplicates, a text that is no number, and the request that a signature was calculated for, which holds the session
-  token. A stored number that is no number, and the digits of a `Decimal("NaN123")`, are left out too.
-- Values that raised something else than `ValidationError` raise it: a `JsonValue` or JSON value nested thousands of
-  levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
-  with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`).
-- A dict that another thread changes while it is converted is written as it was when its conversion began. The call raised a
-  `PanicException`, which `except Exception` does not catch.
-- JSON text stored too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a
-  `RecursionError`.
-- A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
-- **Calls go on while the source of the AWS credentials is slow or down.** They were renewed in the calls themselves, seconds
-  before they expired, so a container endpoint, STS or metadata service that hung or failed stalled and failed every call, although
-  the credentials were still valid. They are now renewed 15 minutes ahead (halfway for shorter lifetimes) without holding up
-  any call, and a failure reaches calls only once they have expired ([guide](docs/guides/deployment.md#credentials-in-production)).
-- Credentials that DynamoDB refuses (a revoked session, rotated keys) are loaded again and the request is sent once more. They
-  were used until they expired. When others cannot be loaded, the refused call raises `CredentialsError`, and the other calls go on.
-- With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
-  once and never renewed.
-- Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
-- `CredentialsError` says what failed and what to do, in a sentence. It was a dump of the SDK's error, which could hold the output of a
-  `credential_process` or the URL of the container endpoint.
 - **A collection's query reads the partition of the model whose field it is given.** With models whose partition templates differ but read fields of
   one name (`TEAM#{id}`, `PERSON#{id}`), `collection(Team, Person).query(Person.id.eq("1"))` read `TEAM#1`, without an error.
 - **A key given to `batch_get()` more than once is decoded once**, and the list holds the same instance in each of its places. The item was
   decoded anew for each repetition, so a client whose list of ids reached `batch_get()` could repeat the id of one large item
   to block the event loop and use up the process's memory. 0.9.1 and earlier have this: there, remove repeated ids first.
+- **Errors and logs leave out values that DynamoDB quotes in more of its messages**: a refused idempotency token, the elements of a
+  set with duplicates, a text that is no number, and the request that a signature was calculated for, which holds the session
+  token. A stored number that is no number, and the digits of a `Decimal("NaN123")`, are left out too.
+- Values that raised something else than `ValidationError` raise it: a `JsonValue` or JSON value nested thousands of
+  levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
+  with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`). JSON text stored
+  too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
+- A dict that another thread changes while it is converted is written as it was when its conversion began. Members
+  could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
+- A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
   failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.
 
