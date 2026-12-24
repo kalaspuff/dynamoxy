@@ -1393,7 +1393,8 @@ fn check_index_attributes(
 /// `partition IN [...]`, also beside an `OR` of others (captured by dynoxide-rs in eu-west-2 and
 /// us-east-1, 2026-10-23).
 fn keys_partition(condition: &Condition, partition: &str) -> bool {
-    let is_partition = |operand: &Operand| matches!(operand, Operand::Path(path) if path.is_top_level() && path.root() == partition);
+    let is_partition =
+        |operand: &Operand| matches!(operand, Operand::Path(path) if path.is_top_level() && path.root() == partition);
     match condition {
         Condition::And(left, right) => keys_partition(left, partition) || keys_partition(right, partition),
         Condition::Compare(left, Comparator::Eq, right) => is_partition(left) || is_partition(right),

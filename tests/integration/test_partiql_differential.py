@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import uuid
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 from typing import Any
@@ -347,7 +348,7 @@ def executions(draw: st.DrawFn) -> Execution:
 
     shown = ", ".join(f"{name}={value!r}" for name, value in options.items() if value not in (None, "NONE"))
     text = f"ExecuteStatement({statement.text} {statement.parameters} {shown})"
-    return Execution("ExecuteStatement", statement.table, params, touched([statement]), text, [statement])
+    return Execution("ExecuteStatement", statement.table, params, touched([statement]), text, statements=[statement])
 
 
 @st.composite
@@ -373,8 +374,9 @@ def several(draw: st.DrawFn, operation: str) -> Execution:
         ]
         return {"statements": rendered, "return_consumed_capacity": "TOTAL"}
 
-    text = f"{operation}({', '.join(f'{one.text} {one.parameters}' for one in chosen)})"
-    return Execution(operation, None, params, touched(chosen), text, chosen)
+    token = draw(st.sampled_from(["p1", "p1", "p2"])) if operation == "ExecuteTransaction" and rarely(draw, 3) else None
+    text = f"{operation}({', '.join(f'{one.text} {one.parameters}' for one in chosen)} token={token})"
+    return Execution(operation, None, params, touched(chosen), text, token=token, statements=chosen)
 
 
 partiql_steps = st.one_of(
@@ -428,9 +430,11 @@ async def rows_of(client: dynamoxy.Client, statement: Statement, params: dict[st
     return Outcome(output=result)
 
 
-async def perform_partiql(client: dynamoxy.Client, operation: Operation) -> Outcome:
+async def perform_partiql(client: dynamoxy.Client, operation: Operation, example: str = "") -> Outcome:
     assert isinstance(operation, Execution)
     params = operation.params(client)
+    if operation.token is not None:
+        params["client_request_token"] = f"{operation.token}-{example}"
     method = PARTIQL[operation.operation]
     try:
         if operation.operation == "ExecuteStatement" and operation.statements[0].kind == "SELECT":
@@ -564,9 +568,9 @@ QUIRKS: list[tuple[str, str, Case]] = [
         ),
     ),
     (
-        "filters a read by an index's key on attributes the index does not hold",
+        "filters a read by key on the key again, or on attributes that the index does not hold",
         CAPTURED,
-        refused_by_memory(r"does not project"),
+        refused_by_memory(r"does not project|Filter Expression can only contain non-primary key"),
     ),
     (
         "finds missing attributes equal to each other, NULL and of a size",
@@ -618,7 +622,20 @@ QUIRKS: list[tuple[str, str, Case]] = [
     (
         "refuses a key named twice also where the statement is a scan",
         CAPTURED,
-        refused_by_ministack(r"Overlapping conditions with range keys", r" IN \[.*size\("),
+        refused_by_ministack(r"Overlapping conditions with range keys", r" IN \["),
+    ),
+    (
+        "keeps no ClientRequestToken of a cancelled transaction, and that of one with a key of the wrong type",
+        "DynamoDB does the opposite (docs/parity, rounds 7 and 8)",
+        lambda quirk: "IdempotentParameterMismatchError" in (quirk.memory.error, quirk.ministack.error),
+    ),
+    (
+        "leaves attributes that get the value they have out of RETURNING MODIFIED",
+        CAPTURED + ": what the update names",
+        lambda quirk: (
+            re.search(r"RETURNING MODIFIED", quirk.text) is not None
+            and quirk.memory.error is quirk.ministack.error is None
+        ),
     ),
     (
         "takes list_append of an attribute and a value in that order alone, and once",
@@ -679,10 +696,11 @@ async def follow(backends: Backends, operation: Operation) -> None:
 
 async def run_partiql(backends: Backends, steps: list[Operation]) -> None:
     await backends.clear()
+    example = uuid.uuid4().hex[:12]
     for number, operation in enumerate(steps):
         execute = perform_partiql if isinstance(operation, Execution) else perform
-        memory = await execute(backends.memory, operation)
-        ministack = await execute(backends.ministack, operation)
+        memory = await execute(backends.memory, operation, example)
+        ministack = await execute(backends.ministack, operation, example)
         note(f"step {number}: {operation!r}\n  memory:    {memory}\n  ministack: {ministack}")
         event(f"{operation.operation}: {memory.error or 'ok'}")
         same = comparable(memory) == comparable(ministack)

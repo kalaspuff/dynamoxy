@@ -14,7 +14,7 @@ MiniStack is not DynamoDB: where it answers otherwise and the DynamoDB documenta
 measurements of docs/parity or DynamoDB Local show the in-memory backend is right, ``QUIRKS``
 names the case, with its source, and the example goes on after a read, or ends after a write
 (MiniStack's table no longer follows DynamoDB's). docs/parity/README.md lists them, and the
-questions nothing settles yet, which round 6 of scripts/probe_dynamodb.sh asks DynamoDB.
+questions nothing settles yet, which the next run of scripts/probe_backends.py asks DynamoDB.
 
 The normal suite runs ``EXAMPLES`` examples, derandomized: the same ones every run, so that it
 cannot fail an unrelated pull request at random. ``HYPOTHESIS_PROFILE=long`` (tests/conftest.py)
@@ -980,7 +980,7 @@ async def perform(client: dynamoxy.Client, operation: Operation, example: str = 
             for part in [{}] if parts is None else [{"segment": n, "total_segments": parts} for n in range(parts)]:
                 start = None
                 for _ in range(30):
-                    page = params | part | {"exclusive_start_key": start}
+                    page: dict[str, Any] = params | part | {"exclusive_start_key": start}
                     output = await client.call(method, operation.operation, table=None, **page)
                     pages.append(output)
                     start = output["last_evaluated_key"]
@@ -1908,6 +1908,42 @@ def fixed(operation: str, table: str | None, touches: list[tuple[str, dict[str, 
 
 #: Examples that failed CI runs once (each a MiniStack difference the quirks missed at first).
 EXAMPLES_FOUND = [
+    # size() of a stored NULL (#506).
+    [
+        fixed("PutItem", MAIN, [(MAIN, {"pk": "p1", "sk": 1})], item={"pk": "p1", "sk": 1, "a": None}),
+        fixed(
+            "PutItem",
+            MAIN,
+            [(MAIN, {"pk": "p1", "sk": 1})],
+            item={"pk": "p1", "sk": 1},
+            condition_expression="size(#n0) = :v0",
+            expression_attribute_names={"#n0": "a"},
+            expression_attribute_values={":v0": 0},
+        ),
+    ],
+    # An item over 400 KB and redundant parentheses in one request (#506).
+    [
+        fixed(
+            "PutItem",
+            MAIN,
+            [(MAIN, {"pk": "p1", "sk": 1})],
+            item={"pk": "p1", "sk": 1, "z": "z" * 409_700},
+            condition_expression="((#n0 = :v0))",
+            expression_attribute_names={"#n0": "a"},
+            expression_attribute_values={":v0": 0},
+        )
+    ],
+    # A transaction that makes an item with a local index entry smaller (#506).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p1", "sk": 1})],
+            transact_items=[{"kind": "put", "table": MAIN, "item": {"pk": "p1", "sk": 1, "ls": "g0"} | extra}],
+            return_consumed_capacity="TOTAL",
+        )
+        for extra in ({"z": "z" * 204_700}, {})
+    ],
     # A transaction updating an index key to "" with a failing condition: refused as a whole, by
     # DynamoDB (round 6, tx-index-key-empty-condition) and by both backends.
     [
