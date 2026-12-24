@@ -851,3 +851,46 @@ async def test_a_change_does_not_follow_from_an_item_that_a_repeated_token_finds
     with pytest.raises(dynamoxy.VersionConflictError, match="name was changed in the instance"):
         await users.save(user)
     assert (await stored(users)).name == "Grace"
+
+
+@pytest.mark.parametrize("model", [Profile, RuledProfile])
+@pytest.mark.parametrize("write", ["save", "put"])
+async def test_a_put_after_a_cut_update_does_not_undo_what_another_writer_changed(
+    client: dynamoxy.Client, model: type[Profile], write: str
+) -> None:
+    """The put is made on the item of the cut update, which another writer changed since: it tells what that one did."""
+    await client.create_tables(model)
+    users = client.model(model)
+    user = await created(users, name="Ada", city="Lund")
+    cut = Cut(client)
+    await cut.after(users.update(user, model.logins.add(1)))
+    user.name = "Grace"
+    # An update that is not dynamoxy's leaves the write id of the cut one in the item.
+    await client.execute(f'UPDATE "{users.table_name}" SET "name" = ? WHERE user_id = ?', "Joan", "u1")
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="this would undo that write"):
+        await getattr(users, write)(user)
+    assert ((await stored(users)).name, user.name) == ("Joan", "Grace")
+    await users.refresh(user)
+    user.city = "Malmö"
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city, now.logins) == ("Joan", "Malmö", 1)
+
+
+async def test_a_cut_save_on_the_item_of_a_cut_update_does_not_make_what_it_found_there_its_own(
+    client: dynamoxy.Client,
+) -> None:
+    """The save() stores what another writer changed with the rest of the item. The application never saw that value."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users, name="Ada")
+    await users.update(Profile.user_id.eq("u1"), Profile.name.set("Joan"))
+    cut = Cut(client)
+    await cut.after(users.update(user, Profile.logins.add(1)))
+    await cut.after(users.save(user))
+    user.name = "Grace"
+    await users.update(user, Profile.city.set("Lund"))
+    assert (user.name, user.city, user.logins) == ("Grace", "Lund", 1)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="this would undo that write"):
+        await users.save(user)
+    assert (await stored(users)).name == "Joan"

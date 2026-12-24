@@ -1260,17 +1260,21 @@ class Repository[M]:
         """Whether some of the writes ``own``, made on ``base`` one after another, store what ``item`` holds there.
 
         Also when nothing is known of the attribute: the instance was never read, and none of them stores it whole.
+        A put on the item that an earlier write left (:class:`_View`) stores another writer's values with it, which the
+        instance did not hold.
         """
-        held = [base] if base is not None else []
+        held, known = [base] if base is not None else [], base is not None
         for one in own:
             if one.stores is None:
-                held.append(one.item or {})
+                known = True
+                if one.values is None or not self.schema.unsaved(one.values, one.item, only=(attribute,)):
+                    held.append(one.item or {})
             elif attribute in one.stores:
                 actions = [action for action in one.actions if str(action.path.elements[0]) == attribute]
                 for before in held[:_OWN_VALUES] or ([{}] if one.stores[attribute] else []):
                     with contextlib.suppress(DynamoxyError):  # it does not apply to this one
                         held.append(self._evaluate(before, actions))
-        return not held or any(_same_stored(one, item, attribute) for one in held)
+        return any(_same_stored(one, item, attribute) for one in held) or not (held or known)
 
     def _kept(self, instance: M, basis: _Basis, *, address: bool = True) -> dict[str, Any]:
         """The application's changes that a write did not store, by field: they go on top of the item that it left.
