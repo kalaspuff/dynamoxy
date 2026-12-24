@@ -198,6 +198,52 @@ that does not fit its model, typed JSON that is not valid, a record that is not 
 Streams record (records of Kinesis Data Streams for DynamoDB are not supported), or a key that
 fits several models.
 
+### A record that never decodes
+
+An item that this version of a model cannot read (an older shape, or one that a newer version of the service stored) fails in
+the stream as well, also as the old image of a `MODIFY` that repaired it, as a `rewrite()` with `on_decode_error` does. Retrying does not help then: by default
+Lambda retries the record until it leaves the stream after 24 hours, and the shard's later records wait for it. A limit
+of the retries (`MaximumRetryAttempts` of the event source mapping) is no way out by itself: Lambda then gives up that record and the rest
+of its batch, which the handler never reached, and an SQS or SNS on-failure destination is told where they are in the stream, not what they hold.
+Put such a record aside yourself and go on. The iterator of `changes()` ends with the error, so give it one record at a time:
+
+<!-- example: setup
+from collections.abc import Mapping
+
+
+class Queue:
+    async def put(self, record: Mapping[str, Any]) -> None: ...
+
+
+dead_letters = Queue()
+-->
+
+```python
+async def handle_what_decodes(event: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, str]]]:
+    for record in event["Records"]:
+        try:
+            for change in streams.changes(record, Order, client=client):  # one change, or none
+                if change.event_name == "INSERT" and change.new is not None:
+                    await count(change.new)
+        except dynamoxy.StreamRecordError as error:
+            logger.error("record %s does not decode", error.sequence_number)
+            await dead_letters.put(record)  # keep it: the write it tells of is not handled
+        except dynamoxy.DynamoxyError:  # try again from this record on, not from those put aside before it
+            sequence_number = record["dynamodb"]["SequenceNumber"]
+            logger.exception("record %s failed", sequence_number)
+            return {"batchItemFailures": [{"itemIdentifier": sequence_number}]}
+    return {"batchItemFailures": []}
+```
+
+<!-- example: setup
+undecodable = stream_event(client.table_name("app"), {**Order(customer_id="c1", order_id="o2").to_item(), "counted_at": {"no": "time"}})
+placed = stream_event(client.table_name("app"), (await Order.create(client, customer_id="c1", order_id="o3")).to_item())
+assert await handle_what_decodes({"Records": [*undecodable["Records"], *placed["Records"]]}) == {"batchItemFailures": []}
+assert (await client.model(Customer).get_or_raise(Customer.customer_id.eq("c1"))).orders == 2
+-->
+
+Before a version that stores a new shape goes live, deploy stream handlers that read both.
+
 ## One item at a time
 
 To decode one image yourself:

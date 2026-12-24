@@ -1109,6 +1109,39 @@ async fn a_wait_for_a_table_with_a_zero_timeout_checks_once() {
     assert!(error.to_string().contains("did not become ACTIVE within 0 seconds"), "{error}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_outage_does_not_end_the_wait_for_a_table_once_dynamodb_answered() {
+    let outage = |after, times| Fault {
+        operation: Some("DescribeTable".into()),
+        table: None,
+        kind: FaultKind::Error { code: "InternalServerError".into(), message: "down".into() },
+        times,
+        after,
+    };
+    let client = client_with_table(config()).await;
+    let memory = client.memory_backend().unwrap();
+
+    // The table is not there yet, then two describes fail after their three attempts, then it is created.
+    memory.inject_fault(outage(1, Some(6))).unwrap();
+    let (waited, ()) = tokio::join!(client.wait_for_table("later", true, Duration::from_secs(60)), async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        create_table(&client, "later").await;
+    });
+    assert_eq!(waited.unwrap().unwrap().table_status, crate::types::TableStatus::Active);
+    assert!(memory.pending_faults().is_empty());
+
+    // Without an answer before it, an outage or a wrong endpoint is reported at once.
+    memory.inject_fault(outage(0, Some(3))).unwrap();
+    let error = client.wait_for_table("items", true, Duration::from_secs(60)).await.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Internal), "{error}");
+
+    // One that lasts to the end is in the error.
+    memory.inject_fault(outage(1, None)).unwrap();
+    let error = client.wait_for_table("missing", true, Duration::from_secs(5)).await.unwrap_err();
+    assert!(error.to_string().contains("within 5 seconds (the last look at it failed: "), "{error}");
+    assert!(error.to_string().contains("down"), "{error}");
+}
+
 #[test]
 fn invalid_config_is_rejected_before_any_io() {
     let error = Client::memory(ClientConfig { event_capacity: 0, ..ClientConfig::default() }, None).unwrap_err();

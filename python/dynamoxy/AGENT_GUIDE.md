@@ -1144,7 +1144,8 @@ fine. Local indexes can only be created with the table. DynamoDB allows one chan
 TTL an hour (`ValidationError` otherwise, in tests too), `delete_table()` waits for an index
 being created first, `enable_point_in_time_recovery()` and `create_backup()` wait up to five minutes
 until DynamoDB has backups of a new table, and `restore_to()` without `at` restores the table as it was about five
-minutes ago (the latest restorable time). In production, prefer
+minutes ago (the latest restorable time). A restore takes minutes to hours: `restore_backup()` and `restore_to()` wait up to an hour
+(`timeout=`) and then raise `TransportError` while DynamoDB goes on: `wait_until_active(timeout=...)`, don't restore again. In production, prefer
 infrastructure as code for tables and call `ensure_tables()` only in development and tests.
 
 `Client(table_prefix="dev-")` separates environments sharing an account (`users` →
@@ -1240,6 +1241,9 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
 - One image: `client.model(User).from_item(dynamoxy.from_wire(image))` (bound) or
   `User.from_item(...)` (unbound); both refuse guard items and other models' items
   (`ItemDecodeError`).
+- `changes()` ends with the first record that does not decode (its old image counts too), and Lambda retries that record
+  until it expires, with the shard's later ones waiting; `MaximumRetryAttempts` alone gives up the rest of its batch with it. Call
+  `changes(record, ...)` for each record, put aside what raises `StreamRecordError`, and report the first other failure by its sequence number.
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
   marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},
@@ -1750,6 +1754,8 @@ reasons and the table or index each names), `credentials.renewal_failed` (alert 
 have no such field. It comes at once, then at most once a minute: count down yourself. It comes only while calls are made: read
 something on a timer), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
+A hook is not called for the `operation.*` events of its own calls (an audit write that fails); one of `request.*` or `batch.*` is
+called for its own calls' retries: don't call DynamoDB there.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
 write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.
 
@@ -1761,7 +1767,7 @@ conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.
 `aws.dynamodb.*`), and metrics are recorded: `db.client.operation.duration`,
 `db.client.response.returned_rows`, `dynamoxy.consumed_capacity`, `dynamoxy.request.attempts`,
 `dynamoxy.request.throttles`; a span of a call that failed with `ThrottlingError` has
-`dynamoxy.throttling_reasons`. Configure with `dynamoxy.Telemetry(...)` (providers, and
+`dynamoxy.throttling_reasons`, and one of a cancelled call names `asyncio.CancelledError` in `error.type`. Configure with `dynamoxy.Telemetry(...)` (providers, and
 `record_expressions=True` to add expressions, never values, to spans).
 
 ### On demand

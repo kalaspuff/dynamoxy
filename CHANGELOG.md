@@ -8,6 +8,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Fixed
+
+- **An event hook is no longer called for its own calls.** An async `operation.failed` hook that writes to DynamoDB, as an audit does, was called
+  again when that write failed, and so on without end: one failed call became thousands a second, and `close()` never returned.
+- A sync event hook that raises `asyncio.CancelledError` no longer fails the call it is told of, which may have been applied.
+- A cancelled call shows in OpenTelemetry's metrics and in `dynamoxy.collect()`, and its span has the `error.type` `CancelledError`: it was left out
+  of the first two, and its span read as a success.
+- **Restores and changes of a table are waited for up to an hour**: `restore_backup()` and `restore_to()`, which take a `timeout=` now, `add_index()`,
+  `delete_index()`, `update_settings()`, `ensure_tables()`, and `delete_table()` while a change is in progress. They gave up after 300 seconds with a
+  retryable error, while DynamoDB went on: it took up to 506 seconds to add an index to a table of one item. A restore made again was refused then, as the table exists.
+- Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
+- `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
+  how to go on after a record that never decodes, which holds up its shard for a day by default.
+
 ### Performance
 
 - Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).

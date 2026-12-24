@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._tokens import UsedUpTokens
-from dynamoxy._utils import LoopLocal, count, report_failure, request_identity, seconds
+from dynamoxy._utils import LoopLocal, count, report_failure, request_identity, seconds, was_unneeded
 from dynamoxy.errors import (
     AccessDeniedError,
     DynamoxyError,
@@ -842,6 +842,10 @@ class Client:
                     self._name_missing_table(error, operation, table, model, params)
                 self._failed(core, operation, table, model, started, error)
                 raise
+            except asyncio.CancelledError as error:
+                if not was_unneeded(error):
+                    self._record(functools.partial(_failure_record, operation, table, model, started, error))
+                raise
             self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
             self._succeeded(core, operation, table, model, params, output, stats, incomplete)
@@ -873,6 +877,11 @@ class Client:
                         span, None, functools.partial(_failure_record, operation, table, model, started, error), error
                     )
                     self._failed(core, operation, table, model, started, error)
+                    raise
+                except asyncio.CancelledError as error:
+                    if not was_unneeded(error):
+                        self._recorder.cancel_span(span, error)
+                        self._record(functools.partial(_failure_record, operation, table, model, started, error))
                     raise
                 self._name_batch_error(output, operation, table, model, params)
                 incomplete = _incomplete(method, output, stats)
@@ -989,19 +998,7 @@ class Client:
 
         The record is only built when one of them wants it.
         """
-        entry: OperationRecord | None = None
-        try:
-            if self._recorder.recording_metrics():
-                entry = build()
-                self._recorder.record_metrics(entry, returns_rows=returns_rows)
-            collectors = active_collectors()
-            if collectors:
-                if entry is None:
-                    entry = build()
-                for collector in collectors:
-                    collector.records.append(entry)
-        except Exception as failure:  # noqa: BLE001 - see above
-            report_failure("record a call", failure)
+        entry = self._record(build, returns_rows=returns_rows)
         try:
             self._dispatch_buffered(core)
             if self.events.wants(EventKind.OPERATION_SUCCEEDED if error is None else EventKind.OPERATION_FAILED):
@@ -1013,6 +1010,26 @@ class Client:
                     self._emit_failed(entry, error)
         except Exception as failure:  # noqa: BLE001 - see above
             report_failure("emit the events of a call", failure)
+
+    def _record(self, build: Callable[[], OperationRecord], *, returns_rows: bool = False) -> OperationRecord | None:
+        """Tells metrics and collectors of a call, and returns its record if one was built.
+
+        All that a cancelled call reports: it emits no ``operation.failed``, as cancelling is no failure of DynamoDB's.
+        """
+        entry: OperationRecord | None = None
+        try:
+            if self._recorder.recording_metrics():
+                entry = build()
+                self._recorder.record_metrics(entry, returns_rows=returns_rows)
+            collectors = active_collectors()
+            if collectors:
+                if entry is None:
+                    entry = build()
+                for collector in collectors:
+                    collector.records.append(entry)
+        except Exception as failure:  # noqa: BLE001 - telling of a call leaves its outcome alone
+            report_failure("record a call", failure)
+        return entry
 
     def _emit_succeeded(self, entry: OperationRecord) -> None:
         self.events.emit(
@@ -1806,20 +1823,27 @@ def _success_record(
 
 
 def _failure_record(
-    operation: str, table: str | None, model: type[Any] | None, started: float, error: DynamoxyError
+    operation: str,
+    table: str | None,
+    model: type[Any] | None,
+    started: float,
+    error: DynamoxyError | asyncio.CancelledError,
 ) -> OperationRecord:
+    """The record of a call that failed, or that was cancelled (whose attempts are unknown: one is assumed)."""
+    failed = error if isinstance(error, DynamoxyError) else None
+    duration = failed.duration if failed is not None else None
     return OperationRecord(
         operation=operation,
         table=table,
         model=model.__name__ if model else None,
-        duration=error.duration if error.duration is not None else time.perf_counter() - started,
-        attempts=error.attempts or 1,
+        duration=duration if duration is not None else time.perf_counter() - started,
+        attempts=(failed.attempts if failed is not None else None) or 1,
         throttles=getattr(error, "throttles", None) or 0,
         requests=getattr(error, "requests", None) or 1,
         read_capacity_units=0.0,
         write_capacity_units=0.0,
         items=0,
-        error=error.code or type(error).__name__,
+        error=(failed.code if failed is not None else None) or type(error).__name__,
         timestamp=time.time(),
     )
 
