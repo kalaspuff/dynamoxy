@@ -307,20 +307,22 @@ class _Before:
         self.state = copy.copy(state)
         self.state.reads, self.state.forgotten = state.reads, state.forgotten
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
-        self.settled: dict[str, Any] = self.values
+        self.settled: tuple[object, dict[str, Any]] | None = None
 
-    def settle(self, instance: Any) -> None:
+    def settle(self, instance: Any, state: ModelState) -> None:
         """Notes the values that ``instance`` was given, before the call's own write is sent."""
-        self.settled = _held_values(self.schema, instance)
+        self.settled = state.reads, _held_values(self.schema, instance)
 
     def restore(self, instance: Any, state: ModelState) -> None:
         """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes.
 
         A field that another task assigned since :meth:`settle` keeps that value: it is stored by the next write.
+        Not once another item was read into the instance: its values are no assignments.
         """
         now = _held_values(self.schema, instance)
+        settled = self.settled[1] if self.settled is not None and self.settled[0] is state.reads else now
         for name in self.schema.fields:
-            if now.get(name, MISSING) is not self.settled.get(name, MISSING):
+            if now.get(name, MISSING) is not settled.get(name, MISSING):
                 continue
             if name in self.values:
                 self.schema.adapter.set(instance, name, self.values[name])
@@ -1747,14 +1749,23 @@ class Repository[M]:
         if self._overtaken(instance, planned_on):
             self._fall_behind(instance)
             return
-        state = self.schema.state(instance)
-        if state is not None and planned_on is not MISSING and state.reads is not planned_on:
-            return  # without a version: it stays on the item that its values are from, or they would count as assigned
         adapter = self.schema.adapter
         for name, value in changes.items():
             adapter.set(instance, name, value)
+        state = self.schema.state(instance)
         if state is not None:
+            last = state.last if planned_on is not MISSING and state.reads is not planned_on else None
+            read = state.made[1] if last is not None and state.made is not None and state.made[0] is last else {}
             state.stored = dict(item) if item is not None else None
+            if last is not None and state.stored is not None:
+                # Without a version. The values that the other task's answer or read gave the instance are no
+                # assignments, though this item holds others.
+                taken = {
+                    name: last.get(name)
+                    for name in last.keys() | state.stored
+                    if not _same_stored(last, state.stored, name)
+                }
+                state.made = (state.stored, taken | read)
             state.forgotten = None
             state.repository = self
             if planned_on is MISSING or (state.reads is planned_on and state.fell is fell):
@@ -2259,7 +2270,7 @@ class Repository[M]:
         _drop_pending(state, [earlier])  # not before: an item that does not load leaves the instance as it was
         for name, value in changes.items():
             self.schema.adapter.set(instance, name, value)
-        before.settle(instance)
+        before.settle(instance, state)
         settled = state.stored
         try:
             if mode == "create":
@@ -2751,7 +2762,7 @@ class Repository[M]:
             await self._end_settled(instance, state, others, earlier, puts)
             return instance
         self._assign_written(instance, item, "update", applied=False)
-        before.settle(instance)
+        before.settle(instance, state)
         settled = state.stored
         _drop_pending(state, [earlier])
         try:
@@ -4391,7 +4402,7 @@ class Repository[M]:
         before = _Before(self.schema, target, state)
         self._assign_written(target, item, "delete", applied=False)  # the delete is yet to be sent
         _drop_pending(state, [earlier])
-        before.settle(target)
+        before.settle(target, state)
         settled = state.stored
         try:
             if token is not None:
