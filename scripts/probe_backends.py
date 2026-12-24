@@ -797,13 +797,13 @@ async def partiql_rules(probe: Probe) -> None:
 
     # Item collections of deletes of missing items, of condition checks, and of several writes of one collection.
     def collections(output: Any) -> Any:
-        found = output["item_collection_metrics"]
-        entries = found if isinstance(found, list) else found.get(name, []) if name in found or not found else [found]
+        found = output["item_collection_metrics"] or {}
+        entries = [found] if "item_collection_key" in found else found.get(name, [])
         return sorted(entry["item_collection_key"]["pk"] for entry in entries)
 
     options = {"return_item_collection_metrics": True}
     missing = probe.call("delete_item", "DeleteItem", table_name=name, key={"pk": "none", "sk": "1"}, **options)
-    await probe.fact("collections_delete_missing", missing, lambda o: collections(o) if any(o.values()) else None)
+    await probe.fact("collections_delete_missing", missing, collections)
     deletes = [("delete", {"pk": pk, "sk": sk}) for pk, sk in (("a", "8"), ("a", "9"), ("none", "1"))]
     batch = probe.call("batch_write_item", "BatchWriteItem", request_items={name: deletes}, **options)
     await probe.fact("collections_batch", batch, collections)
