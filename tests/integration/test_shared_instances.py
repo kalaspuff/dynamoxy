@@ -1451,3 +1451,44 @@ async def test_an_instance_behind_stays_so_when_an_earlier_write_is_answered(
     if "raises" not in earlier:
         await tallies.save(tally)
     assert (tally.views, tally.clicks) == (1, 2)
+
+
+class VersionedName(Model, table="shared-versioned-names"):
+    name_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    views: Attr[int] = field(default=0)
+    clicks: Attr[int] = field(default=0)
+    version: Attr[str] = dynamoxy.version()
+
+
+async def test_a_field_assigned_while_a_put_is_planned_again_is_stored_by_the_next_save(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(VersionedName)
+    names = client.model(VersionedName)
+    held = await names.create(VersionedName(name_id="n1", name="first"))
+    await names.update(VersionedName.name_id.eq("n1"), VersionedName.name.set("second"))  # another application
+    attempts = 0
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal attempts
+        if request.operation not in ("PutItem", "TransactWriteItems"):
+            return await call_next(request)
+        attempts += 1
+        if attempts == 1:
+            try:
+                return await call_next(request)  # refused: the unique value is another one, so it is planned again
+            finally:
+                held.clicks = 2  # another task's
+        await call_next(request)
+        raise asyncio.CancelledError  # applied, and cut
+
+    remove = client.use(middleware)
+    held.views = 1
+    with pytest.raises(asyncio.CancelledError):
+        await names.put(held)
+    remove()
+    assert attempts == 2
+    await names.save(held)
+    stored = await names.get_or_raise(VersionedName.name_id.eq("n1"), consistent=True)
+    assert (stored.views, stored.clicks, stored.name) == (1, 2, "first")

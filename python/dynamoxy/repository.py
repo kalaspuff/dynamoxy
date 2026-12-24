@@ -1919,6 +1919,8 @@ class Repository[M]:
             planned_on, fell = (state.reads, state.fell) if state is not None else (None, None)
         else:
             planned_on, fell = (planned.planned_on, planned.fell) if planned is not None else (MISSING, None)
+            if planned is not None:
+                called = planned.called  # it stores these: what another task assigned since is a change
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
