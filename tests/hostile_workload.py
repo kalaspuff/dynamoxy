@@ -1916,7 +1916,10 @@ class SharedRound:
                     holder.cut.add(write.name)
         for holder in self.holders:
             state = self.repository.schema.state(holder.instance)
-            if state.stored == self.stored[holder.number] and not state.behind:
+            # An item that was stored since the call began, though others wrote it again before the call was cut.
+            since = self.history[holder.number][starts[holder.number] :]
+            became = holder in write.holders and state.stored is not None and state.stored in since
+            if (became or state.stored == self.stored[holder.number]) and not state.behind:
                 self.learn(holder)
             self.coherent(holder, write)
         return outcome
