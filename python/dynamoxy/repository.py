@@ -307,10 +307,21 @@ class _Before:
         self.state = copy.copy(state)
         self.state.reads, self.state.forgotten = state.reads, state.forgotten
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
+        self.settled: dict[str, Any] = self.values
+
+    def settle(self, instance: Any) -> None:
+        """Notes the values that ``instance`` was given, before the call's own write is sent."""
+        self.settled = _held_values(self.schema, instance)
 
     def restore(self, instance: Any, state: ModelState) -> None:
-        """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes."""
+        """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes.
+
+        A field that another task assigned since :meth:`settle` keeps that value: it is stored by the next write.
+        """
+        now = _held_values(self.schema, instance)
         for name in self.schema.fields:
+            if now.get(name, MISSING) is not self.settled.get(name, MISSING):
+                continue
             if name in self.values:
                 self.schema.adapter.set(instance, name, self.values[name])
             else:
@@ -1736,10 +1747,12 @@ class Repository[M]:
         if self._overtaken(instance, planned_on):
             self._fall_behind(instance)
             return
+        state = self.schema.state(instance)
+        if state is not None and planned_on is not MISSING and state.reads is not planned_on:
+            return  # without a version: it stays on the item that its values are from, or they would count as assigned
         adapter = self.schema.adapter
         for name, value in changes.items():
             adapter.set(instance, name, value)
-        state = self.schema.state(instance)
         if state is not None:
             state.stored = dict(item) if item is not None else None
             state.forgotten = None
@@ -2246,6 +2259,7 @@ class Repository[M]:
         _drop_pending(state, [earlier])  # not before: an item that does not load leaves the instance as it was
         for name, value in changes.items():
             self.schema.adapter.set(instance, name, value)
+        before.settle(instance)
         settled = state.stored
         try:
             if mode == "create":
@@ -2469,6 +2483,8 @@ class Repository[M]:
         before.restore(instance, state)
         rewrites = [write for write in state.pending or () if write not in pending]
         for rewrite in rewrites:
+            if any(write is rewrite for write, _ in before.snapshots):
+                continue  # another task's, cut before this call settled anything
             copies = {name: _copied(value) for name, value in before.values.items()}
             values = _Snapshot(copies, before.state.last, before.state.made)
             rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
@@ -2735,6 +2751,7 @@ class Repository[M]:
             await self._end_settled(instance, state, others, earlier, puts)
             return instance
         self._assign_written(instance, item, "update", applied=False)
+        before.settle(instance)
         settled = state.stored
         _drop_pending(state, [earlier])
         try:
@@ -4040,6 +4057,8 @@ class Repository[M]:
             if attributes is not None and own is not None:
                 await write.apply(attributes)  # no read: it returns at once
                 write.applied = True
+                if self.schema.version_field is not None:  # with it, a save() would undo what others wrote since
+                    self._fall_behind(own)
             raise cancelled
         if attributes is None:
             raise ItemNotFoundError(
@@ -4372,6 +4391,7 @@ class Repository[M]:
         before = _Before(self.schema, target, state)
         self._assign_written(target, item, "delete", applied=False)  # the delete is yet to be sent
         _drop_pending(state, [earlier])
+        before.settle(target)
         settled = state.stored
         try:
             if token is not None:

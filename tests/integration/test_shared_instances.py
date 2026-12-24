@@ -1544,3 +1544,126 @@ async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_th
         5 if between.startswith("save") else 9,
         7 if between == "update" else 0,
     )
+
+
+async def test_a_save_answered_after_a_later_update_leaves_that_updates_values_as_stored(
+    client: dynamoxy.Client, tables: None
+) -> None:
+    """They were taken for assignments then, and written over what a cut update of the instance had stored since."""
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    applied, answer, cut = asyncio.Event(), asyncio.Event(), False
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "PutItem" and not applied.is_set():
+            applied.set()
+            await answer.wait()
+        if cut and request.operation == "UpdateItem":
+            raise asyncio.CancelledError
+        return response
+
+    client.use(middleware)
+    tally.views = 1
+    saving = asyncio.ensure_future(tallies.save(tally))
+    await asyncio.wait_for(applied.wait(), 10)
+    await tallies.update(tally, Tally.clicks.add(1))
+    answer.set()
+    await saving
+    cut = True
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.clicks.add(1))
+    cut = False
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 2)
+
+
+@pytest.mark.parametrize("model", [Tally, VersionedTally])
+@pytest.mark.parametrize("lands", [False, True])
+@pytest.mark.parametrize("second", ["save", "put", "update"])
+async def test_a_field_assigned_while_a_cut_write_is_settled_outlives_that_the_settling_is_cut(
+    client: dynamoxy.Client, tables: None, model: Any, lands: bool, second: str
+) -> None:
+    tallies = client.model(model)
+    tally = await tallies.create(model(tally_id="t1"))
+    writes = 0
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal writes
+        if request.operation not in ("PutItem", "UpdateItem"):
+            return await call_next(request)
+        writes += 1
+        if writes == 3:  # the call finds the update of before (its first request), and writes again
+            tally.views = 9  # another task's
+        if writes == 3 and not lands:
+            raise asyncio.CancelledError
+        response = await call_next(request)
+        if writes in (1, 3):
+            raise asyncio.CancelledError
+        return response
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, model.clicks.add(5))
+    settling = tallies.update(tally, model.clicks.add(1)) if second == "update" else getattr(tallies, second)(tally)
+    with pytest.raises(asyncio.CancelledError):
+        await settling
+    remove()
+    assert (writes, tally.views) == (3, 9)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (9, 6 if second == "update" and lands else 5)
+
+
+async def test_a_field_assigned_after_a_cut_save_is_stored_though_another_cut_call_settled_in_between(
+    client: dynamoxy.Client, tables: None
+) -> None:
+    """The cut save is still under way as another call settles an earlier update: it keeps what it was called with."""
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    reading, read = asyncio.Event(), asyncio.Event()
+    late: list[Callable[[], Awaitable[Any]]] = []
+    step = "update"
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal step
+        if step == "update" and request.operation == "UpdateItem":
+            await call_next(request)
+            raise asyncio.CancelledError  # applied, and cut
+        if step == "token" and request.operation == "GetItem" and not reading.is_set():
+            reading.set()
+            await read.wait()
+        if step == "save" and request.operation == "PutItem":
+            try:
+                return await call_next(request)
+            except dynamoxy.ConditionalCheckFailedError:
+                step = "save again"  # it found the update, settles it and writes again
+                raise
+        if step == "save again" and request.operation == "PutItem":
+            late.append(lambda: call_next(request))
+            raise asyncio.CancelledError  # cut on its way: it arrives later
+        if step == "settle" and request.operation == "TransactWriteItems":
+            raise asyncio.CancelledError
+        return await call_next(request)
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.clicks.add(5))
+    step = "token"
+    with_token = asyncio.ensure_future(tallies.update(tally, VersionedTally.clicks.add(1), token=str(uuid.uuid4())))
+    await asyncio.wait_for(reading.wait(), 10)
+    step = "save"
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.save(tally)
+    tally.views = 21
+    step = "settle"
+    read.set()
+    with pytest.raises(asyncio.CancelledError):
+        await with_token
+    assert tally.views == 21
+    remove()
+    await late[0]()
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (21, 5)
