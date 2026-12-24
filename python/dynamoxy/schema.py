@@ -1352,13 +1352,16 @@ class ModelSchema:
         # Number keys may hold floats where stored keys hold Decimals: a raw key a caller gives
         # ({"n": 0.1}) is the item DynamoDB returns as Decimal("0.1"). See _number_key also for
         # numbers chosen to collide.
-        if len(attributes) == 2 and all(spec.codec.key_type() == "N" for spec in self._key_specs):
+        numbers = [spec.codec.key_type() == "N" for spec in self._key_specs]
+        if any(numbers) and len(attributes) == 1:
+            (only,) = attributes
+            self._key_identity = lambda key: (_number_key(key[only]),)
+        elif any(numbers):
             # The hash of a tuple has no random key either: pairs of plain ints can be chosen to
             # collide, unless something in front of the second one is unknown to who chooses them.
             partition, sort = attributes
-            self._key_identity = lambda key: (_number_key(key[partition], plain=False), _number_key(key[sort]))
-        elif any(spec.codec.key_type() == "N" for spec in self._key_specs):
-            self._key_identity = lambda key: tuple(_number_key(key[attribute]) for attribute in attributes)
+            mixed = not all(numbers)
+            self._key_identity = lambda key: (_number_key(key[partition], plain=mixed), _number_key(key[sort]))
         self._immutable: tuple[FieldSpec, ...] = tuple(
             spec for spec in fields if spec.immutable and spec.role is None and spec.template is None
         )
@@ -2681,6 +2684,8 @@ def _number_key(value: Any, *, plain: bool = True) -> Any:
     unless ``plain`` is off.
     """
     kind = type(value)
+    if kind is str:
+        return value  # the other part of a key that holds a number
     if plain and kind is int and -_HASH_MODULUS < value < _HASH_MODULUS:
         return value  # the common case
     if kind is bool or not isinstance(value, (int, float, Decimal)):
