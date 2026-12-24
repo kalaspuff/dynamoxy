@@ -73,7 +73,11 @@ def _markers(annotation: Any, seen: set[int]) -> Iterator[Any]:
     if isinstance(annotation, typing.TypeAliasType):
         if id(annotation) not in seen:  # an alias may name itself (JsonValue)
             seen.add(id(annotation))
-            yield from _markers(annotation.__value__, seen)
+            try:
+                value = annotation.__value__
+            except NameError:  # it names a class declared later: the schema, built on first use, checks again
+                return
+            yield from _markers(value, seen)
         return
     origin = typing.get_origin(annotation)
     if origin is Literal:

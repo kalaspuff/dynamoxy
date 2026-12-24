@@ -3223,10 +3223,11 @@ def _ttl_codec(codec: Codec[Any], where: str, *, chosen: bool) -> Codec[Any]:
     optional = isinstance(codec, OptionalCodec)
     inner = codec.inner if optional else codec
     if chosen:
-        if (isinstance(inner, DateTimeCodec) and inner.format != "epoch") or inner.dynamo_type not in ("N", None):
+        if (isinstance(inner, DateTimeCodec) and inner.format != "epoch") or inner.dynamo_type != "N":
             raise TypeError(
                 f"{where}: DynamoDB expires items by epoch seconds only, which the codec of this TTL field does not "
-                'store: remove it (a datetime is stored as epoch seconds), or use DateTimeCodec("epoch")'
+                'store: remove it (a datetime is stored as epoch seconds), or use DateTimeCodec("epoch"). A codec of '
+                'your own that stores them says dynamo_type = "N"'
             )
         return codec
     if isinstance(inner, DateTimeCodec):

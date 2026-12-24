@@ -31,10 +31,12 @@ were read by each other, and both can work on one table while you deploy, or rol
   what you built around it, such as an order of the models that happened to work.
 - **`batch_get()` returns one instance in each place of a key that is given more than once.** They were separate ones: a change made
   through one now shows in the others.
-- **`created_at()` and `updated_at()` of a `dynamoxy.Model` are stored by the codec that their annotation names**, as in
-  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format`. Search for `UseCodec` on such fields:
+- **`created_at()` and `updated_at()` are stored by the codec that their annotation names**, as in
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format`; in a `PydanticModel` only
+  where it stands inside `| None` or a `type` alias. Search for `UseCodec` on such fields:
   remove it to go on as before. A `DateTimeCodec` reads what is stored so far; a codec of your own must read it too, or take it off.
-  0.9.1 reads ISO text of the new writes, but no numbers. An index sorted by the field holds both forms until all items are written again.
+  0.9.1 reads ISO text of the new writes, but no numbers. Remove it where the field is the key of an index and the codec
+  makes text of what was a number, or the reverse: DynamoDB refuses such writes. An index of two text forms holds both until all items are written again.
 
 #### Before the deploy of 0.10.0
 
@@ -101,7 +103,7 @@ never done: check the stored items before you turn it on, as `unique` needs guar
   `codec=` and `UseCodec`);
 - `unique`, `immutable`, `created_at()`, `updated_at()`, `version()`, `ttl()` and keys in a `Document` or a pydantic model that is nested in an item;
 - `min_length`, `max_length` and `pattern` of a number or time, and constraints, `validators` and `immutable` of a field with a `template`;
-- a codec of a `ttl()` field that does not store epoch seconds, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`.
+- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`.
 
 #### During the deploy of 0.10.0
 

@@ -172,6 +172,11 @@ def test_a_ttl_keeps_a_codec_that_stores_epoch_seconds() -> None:
     class Days(dynamoxy.codecs.Codec[timedelta]):
         dynamo_type = "N"
 
+    class Unsaid(dynamoxy.codecs.Codec[datetime]):
+        """Does not say what it stores: it may be text."""
+
+    with pytest.raises(TypeError, match=r'dynamo_type = "N"'):
+        native(Annotated[datetime, UseCodec(Unsaid())], dynamoxy.ttl())
     days = Days()
     assert native(Annotated[datetime, UseCodec(EPOCH)], dynamoxy.ttl()).codec is EPOCH
     assert native(Annotated[timedelta, UseCodec(days)], dynamoxy.ttl()).codec is days
@@ -294,3 +299,37 @@ def test_a_document_may_give_a_model_its_fields() -> None:
         note_id: Attr[str] = partition_key()
 
     assert schema_of(Note).created_at_field is not None
+
+
+type Children = list[Node]
+type Later = Annotated[Declared, dynamoxy.Unique()]
+
+
+class Node(PydanticModel, table="nodes"):
+    node_id: Annotated[str, dynamoxy.PartitionKey()]
+    children: Children = pydantic.Field(default_factory=list)
+
+
+class Early(PydanticModel, table="earlies"):
+    early_id: Annotated[str, dynamoxy.PartitionKey()]
+    later: Later
+
+
+class NativeNode(Model, table="nodes"):
+    node_id: Attr[str] = partition_key()
+    child: Attr[NativeChild | None] = field(default=None)
+
+
+type NativeChild = Annotated[Declared, dynamoxy.Unique()]
+
+
+class Declared(pydantic.BaseModel):
+    name: str
+
+
+def test_an_alias_may_name_a_class_declared_later() -> None:
+    assert "children" in schema_of(Node).fields
+    with pytest.raises(TypeError, match=r"Early\.later: Unique\(\) has no effect inside"):
+        schema_of(Early)  # once the names of its annotations are known
+    with pytest.raises(TypeError, match=r"NativeNode\.child: Unique\(\) is a marker"):
+        schema_of(NativeNode)
