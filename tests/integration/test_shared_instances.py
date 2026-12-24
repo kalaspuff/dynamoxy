@@ -1,4 +1,4 @@
-"""Several tasks that write one instance at once: what one task's answer says is not another's (ADR 0046)."""
+"""Several tasks that write one instance at once: what one task's answer says is not another's (ADR 0066)."""
 
 from __future__ import annotations
 

@@ -834,12 +834,12 @@ class ModelState:
             work as by this key.
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
-            or a write answers with its item (ADR 0046).
+            or a write answers with its item (ADR 0066).
         fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
-            tells by it that another task's answer changed what it was made from (ADR 0046).
+            tells by it that another task's answer changed what it was made from (ADR 0066).
         sets: An object for each attribute that an answered update of the instance set, a new one each time. For
-            models without a version, whose updates tell by it what others set since they were planned (ADR 0046).
+            models without a version, whose updates tell by it what others set since they were planned (ADR 0066).
         puts: How many times a batch writer queued a put of the instance.
         newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
             (the key of one it deleted). A flush would undo it with one of those puts.

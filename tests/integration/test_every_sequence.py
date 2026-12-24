@@ -196,6 +196,7 @@ class Sequence:
         except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError) as error:
             refusal = str(error)
             self.refused += 1
+            self.last = None  # it was not cut
             assert await self.stored() == self.item, f"{step} was refused, and changed the item"
             if self.is_mixed(kind):
                 assert "was not sent" in refusal, refusal

@@ -1838,7 +1838,7 @@ class Repository[M]:
 
         When another task's answer gave the instance another item since the call, it keeps those values. With a
         version they belong together: with this write's version, a later write would pass the check and undo this one
-        (ADR 0046). Without one, what they differ in from this item is no change of the application's.
+        (ADR 0066). Without one, what they differ in from this item is no change of the application's.
         """
         schema = self.schema
         state = schema.state(instance)
@@ -2425,7 +2425,7 @@ class Repository[M]:
 
         That is right while the instance holds an item that ``earlier`` was made on, or that very one, with the
         application's changes. What another task's answer gave it since may be older than what ``earlier`` replaced,
-        which writing it would take back: as if ``earlier`` were not the instance's own (ADR 0046).
+        which writing it would take back: as if ``earlier`` were not the instance's own (ADR 0066).
 
         Raises:
             VersionConflictError: It holds another item.
