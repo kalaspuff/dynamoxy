@@ -574,13 +574,17 @@ async def sizes(probe: Probe) -> None:
     ):
         await probe.fact(f"batch_{label}", probe.call("batch_write_item", "BatchWriteItem", request_items=requests))
     # The AWS SDK sends the tables in a random order: every answer that twelve requests get.
-    answers = set()
-    for _ in range(12):
-        try:
-            await probe.call("batch_write_item", "BatchWriteItem", request_items={lsi: large, big: twice})
-        except dynamoxy.DynamoxyError as error:
-            answers.add(json.dumps(probe.error(error), sort_keys=True))
-    probe.note("batch_too_large_and_twice_in_two_tables", [json.loads(answer) for answer in sorted(answers)])
+    for label, requests in (
+        ("twice_in_big_too_large_in_lsi", {big: twice, lsi: large}),
+        ("twice_in_lsi_too_large_in_big", {lsi: twice, big: large}),
+    ):
+        answers = set()
+        for _ in range(12):
+            try:
+                await probe.call("batch_write_item", "BatchWriteItem", request_items=requests)
+            except dynamoxy.DynamoxyError as error:
+                answers.add(json.dumps(probe.error(error), sort_keys=True))
+        probe.note(f"batch_{label}", [json.loads(answer) for answer in sorted(answers)])
 
 
 async def tables(probe: Probe) -> None:
