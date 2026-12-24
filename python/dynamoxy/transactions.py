@@ -494,9 +494,11 @@ class Transaction:
             except Exception as error:  # noqa: BLE001 - raised once every instance is final
                 errors.append(error)
                 if plan.owner is not None and plan.mode == "update":
+                    # The update was made, and the instance is not what it left.
                     if plan.basis is not None:
-                        plan.repository._end_changes(plan.owner, plan.basis)
-                    plan.repository._fall_behind(plan.owner)  # the update was made, and it is not what it left
+                        plan.repository._leave_unread(plan.owner, plan.basis)
+                    else:
+                        plan.repository._fall_behind(plan.owner)
             else:
                 applied.append(plan)
             if owner_state is not None:

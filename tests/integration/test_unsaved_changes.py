@@ -1014,3 +1014,25 @@ async def test_an_update_that_was_not_read_back_replaced_what_was_assigned_befor
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.tags) == ("Grace", {"a", "c"})
+
+
+async def test_what_an_update_stored_whose_item_did_not_load_is_the_instances_own(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users)
+    failing = True
+
+    @client.hook("after_load", Profile)
+    def refuse(loaded: Profile, _: dynamoxy.HookContext) -> None:
+        if failing and loaded.name == "Ada":
+            raise RuntimeError("not today")
+
+    with pytest.raises(RuntimeError, match="not today"):
+        async with client.transaction() as tx:
+            tx.update(user, Profile.name.set("Ada"))
+    failing = False
+    user.name = "Grace"
+    await users.update(user, Profile.logins.add(1))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.logins) == ("Grace", 1)
