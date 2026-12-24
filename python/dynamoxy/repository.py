@@ -271,6 +271,9 @@ class _Snapshot(dict[str, Any]):
 
     __slots__ = ("made", "stored")
 
+    stored: dict[str, Any] | None
+    made: dict[str, Any]
+
     def __init__(self, values: Mapping[str, Any], stored: dict[str, Any] | None, made: Any) -> None:
         super().__init__(values)
         self.stored = stored
