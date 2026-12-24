@@ -495,11 +495,9 @@ impl Cache {
             let exchange = running.load.exchange.clone();
             let outcome = tokio::time::timeout(LOAD_TIMEOUT, source.load(&exchange, worked)).await;
             running.end(outcome.unwrap_or_else(|_| {
-                // What it waited for may be told with why the load before failed, and that with its quotes.
-                let late = format!("not loaded within {} seconds", LOAD_TIMEOUT.as_secs());
-                Err(LoadFailure::new(format!("{late}: {}", exchange.awaited()), true).without_quotes(
-                    exchange.unanswered().map_or_else(|| late.clone(), |waiting| format!("{late}: {waiting}")),
-                ))
+                let late = |waiting: String| format!("not loaded within {} seconds: {waiting}", LOAD_TIMEOUT.as_secs());
+                let failure = LoadFailure::new(late(exchange.awaited()), true);
+                Err(failure.without_quotes(late(exchange.awaited_unquoted())))
             }));
         });
         let _ = load.task.set(task.abort_handle());

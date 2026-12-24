@@ -171,21 +171,22 @@ impl Exchange {
         trail.refresh = away.map(|asked| Asked { renews: true, ..asked.clone() });
     }
 
-    /// Which service the load is waiting for, if it is one.
-    pub fn unanswered(&self) -> Option<String> {
-        let trail = self.0.lock();
-        let asked = trail.asked.as_ref()?;
-        let Answer::Awaited(since) = asked.answer else { return None };
-        Some(format!("{} has not answered for {:.1} seconds", asked.describe(), since.elapsed().as_secs_f64()))
-    }
-
     /// Says what the load is waiting for, or why it is needed: may quote the failure before.
     pub fn awaited(&self) -> String {
-        if let Some(waiting) = self.unanswered() {
-            return waiting;
-        }
+        self.waiting(true)
+    }
+
+    /// The same without the failure before, for events.
+    pub fn awaited_unquoted(&self) -> String {
+        self.waiting(false)
+    }
+
+    fn waiting(&self, quoting: bool) -> String {
         let trail = self.0.lock();
-        match (&trail.asked, &trail.earlier) {
+        match (&trail.asked, trail.earlier.as_ref().filter(|_| quoting)) {
+            (Some(asked @ Asked { answer: Answer::Awaited(since), .. }), _) => {
+                format!("{} has not answered for {:.1} seconds", asked.describe(), since.elapsed().as_secs_f64())
+            }
             (_, Some(earlier)) => format!("they are loaded again after a failure ({earlier})"),
             (Some(Asked { answer: Answer::Status(200..=299), .. }), None) | (None, None) => {
                 "the source of the credentials (a file, or a profile's credential_process) has not answered".to_owned()

@@ -751,5 +751,5 @@ async fn a_load_that_hangs_after_a_failure_reports_no_quote_of_that() {
     use_for(&cache, 5 * MINUTE).await;
     let said = events(&cache);
     assert!(said[0].1.ends_with(": STS answered 403"), "{said:?}");
-    assert!(said.len() > 2 && said[1].1.ends_with(": not loaded within 30 seconds"), "{said:?}");
+    assert!(said.len() > 2 && said[1].1.contains(": not loaded within 30 seconds: the source of"), "{said:?}");
 }
