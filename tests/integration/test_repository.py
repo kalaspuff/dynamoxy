@@ -31,7 +31,7 @@ from dynamoxy import (
     updated_at,
     version,
 )
-from dynamoxy.repository import _WritePlan
+from dynamoxy.repository import _copied, _WritePlan
 from dynamoxy.schema import schema_of
 from tests.conftest import ClientFactory
 from tests.helpers import at, record_consistent_reads, wait_for
@@ -2405,6 +2405,25 @@ async def test_planned_writes_are_freed_without_the_garbage_collector() -> None:
         finally:
             gc.enable()
     assert left == []
+
+
+def test_the_values_kept_of_a_write_are_copies_of_what_can_change() -> None:
+    # What the application changes in place after a write was cut must not change what the write was made with.
+    class Tagged(str):
+        tags: list[str]
+
+    tagged = Tagged("a")
+    tagged.tags = ["x"]
+    values: list[Any] = [[1], {1}, {"a": [1]}, bytearray(b"a"), ([1],), tagged, Spot(name="a")]
+    for value in values:
+        copied = _copied(value)
+        assert copied == value
+        assert copied is not value
+    assert _copied(values[2])["a"] is not values[2]["a"]
+    assert _copied(values[4])[0] is not values[4][0]
+    assert _copied(tagged).tags is not tagged.tags
+    for value in ("a", 1, 1.5, True, None, b"a", Decimal("1.5"), datetime.now(UTC)):
+        assert _copied(value) is value
 
 
 class WholeSeconds(dynamoxy.codecs.DateTimeCodec):
