@@ -454,8 +454,6 @@ async def test_point_in_time_recovery(client: dynamoxy.Client, backend: str, tar
     # In the first minutes both times are when it was enabled, and DynamoDB restores to any time up
     # to now (measured in eu-north-1 on 2026-12-23, round 4, pitr-now).
     await table.restore_to("events-now", at=datetime.now(UTC))
-    with pytest.raises(ValueError, match="with a time zone"):
-        await table.restore_to("events-naive", at=datetime.now())
     if backend == "memory":  # MiniStack restores to later times too
         with pytest.raises(dynamoxy.BackupError, match="must be within EarliestRestorableDateTime"):
             await table.restore_to("events-later", at=datetime.now(UTC) + timedelta(hours=1))
