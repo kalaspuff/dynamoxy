@@ -111,6 +111,16 @@ never done: check the stored items before you turn it on, as `unique` needs guar
 - an `Enum` with two members that are stored alike (`0.1` and `Decimal("0.1")`): give them values that differ. A member whose value is `None` is
   refused in a field `Kind | None` as it is written.
 
+**7. Declare each table once, if your application creates its tables** (`client.create_tables()`, `ensure_tables()`, `table.create()`). They raise
+`TypeError` where models of one table contradict each other, which can stop a service that calls `ensure_tables()` as it starts. The message names the
+index or the attribute:
+
+- two models give one index different `throughput=`, also with on-demand billing, where it has no effect: give the same in both, or leave it out of one;
+- two keys use one attribute with different types (`Attr[str]` in one model, `Attr[int]` in another): the table can hold only one of them, so
+  change the model whose items it refuses.
+
+A time given to `table.restore_to(at=...)` or `testing.purge_expired(at=...)` needs a time zone: `datetime.now(UTC)`, not `datetime.now()`.
+
 #### During the deploy of 0.10.0
 
 Processes of both versions may read and write the same items, and a rollback needs no steps. Only a field that you change to
@@ -159,6 +169,11 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   [ADR 0065](docs/adr/0065-an-option-works-or-raises.md)).
 - **Breaking:** an `Enum` whose members DynamoDB stores alike (`0.1` and `Decimal("0.1")`, `(1, 2)` and `[1, 2]`) raises `TypeError` when the model is first
   used, since one member read back as the other. A field `Kind | None` refuses a member whose value is `None`, which read back as no member.
+- **Breaking:** `create_tables()`, `ensure_tables()` and `table.create()` raise `TypeError`, before they send anything, when two keys (of indexes that
+  models of one table declare, say) use one attribute with different types, or when two models give one index different `throughput=`. The last one
+  won: the table was created with its type, and refused the items of the other model ([what to change](CHANGELOG.md#before-the-deploy-of-0100)).
+- **Breaking:** `table.restore_to(at=...)` raises `ValueError` for a datetime without a time zone. It was taken for the process's local time, so a restore
+  could be hours off without an error. `testing.purge_expired(at=...)` refuses one too, as `testing.set_time()` does.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
 - `update()` of an instance takes about 6% less CPU.
@@ -240,6 +255,8 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.
+- An index that several models of one table declare keeps the `throughput=` that one of them gives, in whatever order they come. It was lost when a
+  model without one came last.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
   failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.
