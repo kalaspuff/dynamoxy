@@ -1451,3 +1451,137 @@ async def test_an_instance_behind_stays_so_when_an_earlier_write_is_answered(
     if "raises" not in earlier:
         await tallies.save(tally)
     assert (tally.views, tally.clicks) == (1, 2)
+
+
+class Waiting(Model, table="shared-waiting"):
+    note_id: Attr[str] = partition_key()
+    mark: Attr[int] = field(default=0)
+    seen: Attr[list[str]] = field(default_factory=list)
+    log: Attr[list[str]] = field(default_factory=list)
+
+
+class VersionedWaiting(Waiting, table="shared-versioned-waiting"):
+    version: Attr[str] = dynamoxy.version()
+
+
+async def saved_meanwhile(
+    client: dynamoxy.Client,
+    model: Any,
+    how: str,
+    assign: Callable[[Any], None],
+    other: Callable[[Tallies, Any], Awaitable[Any]],
+    hook: Callable[[Any], None] = lambda _: None,
+) -> tuple[Tallies, Any, Callable[[], Awaitable[None]]]:
+    """A write ``how`` of a note that waits in a ``before_save`` hook while ``other`` is answered, and its outcome."""
+    await client.create_tables(model)
+    notes = dynamoxy.Repository(client, model)
+    first, note = await notes.create(model(note_id="a")), await notes.create(model(note_id="b"))
+    waiting, answered = asyncio.Event(), asyncio.Event()
+
+    async def wait(instance: Any, _context: Any) -> None:
+        if instance is (first if how.startswith("later step") else note):
+            waiting.set()
+            await answered.wait()
+            hook(note)
+
+    client.hook("before_save", model)(wait)
+
+    async def write() -> None:
+        if how in ("save", "put"):
+            await getattr(notes, how)(note)
+            return
+        transaction = client.transaction()
+        if how.startswith("later step"):
+            transaction.save(first)
+        await getattr(transaction, how.split()[-1])(note).commit()
+
+    assign(note)
+    writing = asyncio.ensure_future(write())
+    await asyncio.wait_for(waiting.wait(), 10)
+    await other(notes, note)
+    answered.set()
+    await asyncio.wait([writing])
+
+    async def outcome() -> None:
+        await writing
+
+    return notes, note, outcome
+
+
+async def another_update(notes: Tallies, note: Any) -> None:
+    await notes.update(note, type(note).log.append(["x"]))
+
+
+def assign_mark(note: Any) -> None:
+    note.mark = 8
+
+
+HOW = ["save", "put", "transaction save", "transaction put", "later step save", "later step put"]
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("model", [Waiting, VersionedWaiting])
+async def test_a_save_whose_assignment_an_answer_replaced_as_it_waited_is_refused(
+    client: dynamoxy.Client, model: Any, how: str
+) -> None:
+    def assign(note: Any) -> None:
+        note.mark = 8
+        note.seen.append("me")  # in place
+
+    notes, note, outcome = await saved_meanwhile(client, model, how, assign, another_update)
+    versioned = model is VersionedWaiting
+    refused = dynamoxy.VersionConflictError if versioned else dynamoxy.ConditionalCheckFailedError
+    with pytest.raises(refused, match=r"replaced what was assigned to mark, seen.*refresh\(\)"):
+        await outcome()
+    with pytest.raises(refused):  # made again it would be answered, and store nothing of it
+        await notes.save(note)
+    stored = await notes.get_or_raise(model.note_id.eq("b"))
+    assert (stored.mark, stored.seen, stored.log) == (0, [], ["x"])
+    await notes.refresh(note)
+    assign(note)
+    await notes.save(note)
+    stored = await notes.get_or_raise(model.note_id.eq("b"))
+    assert (stored.mark, stored.seen, stored.log) == (8, ["me"], ["x"])
+
+
+@pytest.mark.parametrize("model", [Waiting, VersionedWaiting])
+async def test_a_refresh_that_replaces_what_a_waiting_save_was_called_with_refuses_it_too(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    _, _, outcome = await saved_meanwhile(client, model, "save", assign_mark, lambda notes, note: notes.refresh(note))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="replaced what was assigned to mark"):
+        await outcome()
+
+
+async def both_updates(notes: Tallies, note: Any) -> None:
+    await notes.update(note, type(note).mark.set(8), type(note).log.append(["x"]))
+
+
+async def assigned_again(notes: Tallies, note: Any) -> None:
+    await another_update(notes, note)
+    note.mark = 8
+
+
+def change_nothing(_note: Any) -> None:
+    pass
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("model", [Waiting, VersionedWaiting])
+@pytest.mark.parametrize(
+    ("assign", "other", "hook", "mark"),
+    [
+        pytest.param(change_nothing, another_update, change_nothing, 0, id="nothing assigned"),
+        pytest.param(assign_mark, both_updates, change_nothing, 8, id="the same value stored"),
+        pytest.param(assign_mark, assigned_again, change_nothing, 8, id="assigned again"),
+        pytest.param(change_nothing, another_update, assign_mark, 8, id="assigned by the hook"),
+        pytest.param(assign_mark, another_update, assign_mark, 8, id="assigned by the hook as well"),
+    ],
+)
+async def test_a_save_that_waited_and_lost_nothing_is_made(
+    client: dynamoxy.Client, model: Any, how: str, assign: Any, other: Any, hook: Any, mark: int
+) -> None:
+    notes, _, outcome = await saved_meanwhile(client, model, how, assign, other, hook)
+    await outcome()
+    stored = await notes.get_or_raise(model.note_id.eq("b"))
+    assert (stored.mark, stored.log) == (mark, ["x"])

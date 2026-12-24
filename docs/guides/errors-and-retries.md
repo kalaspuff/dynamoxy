@@ -433,6 +433,10 @@ that was stored last can be recognized: when both of two `update()` calls were c
 when it is made again. Give each a `token=`, write by key, or put both into one `update()`. An `update()`
 or `refresh()` of one task replaces what another assigned to the instance and did not save yet, and may be answered after that other task's `save()`.
 The next write of an instance with a `version()` is then refused with `VersionConflictError`.
+A `save()`, `put()` or `create()` that was called already, alone or in a transaction, and still waits for a `before_save` hook or for
+the steps before it, is refused then, as it would store nothing of what was replaced: `ConditionalCheckFailedError`, or
+`VersionConflictError` with a `version()`, before anything is sent. The instance refuses to be saved until a `refresh()`: make the change
+again after it. Batch puts do not check this.
 
 Without a version, updates of different attributes at once are safe: `asyncio.gather()` of two `update()` calls and then a `save()` undoes neither,
 in whatever order the answers come. When two updates change the same attribute at once, nothing tells which value is the later one,
