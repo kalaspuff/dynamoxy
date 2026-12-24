@@ -1750,13 +1750,14 @@ class Repository[M]:
         condition: Condition | None,
         *,
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
+        planned_on: Any = MISSING,
         standalone: bool = False,
         version_seed: str | None = None,
         write_seed: str | None = None,
         repeat_guard: bool = False,
         hooked: bool = False,
     ) -> _WritePlan:
-        """Plans a put; ``prepared`` (a plan's) plans it again with the item as stored now.
+        """Plans a put; ``prepared`` (and ``planned_on``, a plan's) plans it again with the item as stored now.
 
         A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
         transaction stores the id its ``write_seed`` derives from the transaction's token, so that
@@ -1779,6 +1780,7 @@ class Repository[M]:
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
+            planned_on = state.reads if state is not None else 0  # before any other await: with the values it stores
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
             write.owner, write.call = instance, ((), condition, False)
@@ -1846,7 +1848,6 @@ class Repository[M]:
         )
         if schema.unique_fields:
             self._plan_guards(plan, old, item, key, schema.unique_fields)
-        planned_on = state.reads if state is not None else 0
 
         async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
             self._apply(instance, changes, item, planned_on=planned_on)
@@ -1939,7 +1940,9 @@ class Repository[M]:
         try:
             await self._execute_replanning(
                 sent,
-                lambda: self._plan_put(instance, mode, condition, prepared=prepared, standalone=True),
+                lambda: self._plan_put(
+                    instance, mode, condition, prepared=prepared, planned_on=write.planned_on, standalone=True
+                ),
                 settled=lambda item: self._own_pending(pending, item) is not None,
             )
         except (ConditionalCheckFailedError, TransactionCanceledError) as error:

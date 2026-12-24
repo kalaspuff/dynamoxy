@@ -279,6 +279,35 @@ async def test_puts_that_overlap_leave_an_instance_that_can_be_saved(
     assert (stored.clicks, stored.views) == (2, 1)
 
 
+async def test_a_put_planned_again_after_a_refresh_does_not_give_its_version_to_what_was_read() -> None:
+    class Named(VersionedTally, table="shared-named-tallies"):
+        name: Attr[str] = field(unique=True)
+
+    async with testing.memory_client(tables=(Named,)) as client:
+        tallies = client.model(Named)
+        tally = await tallies.create(Named(tally_id="t1", name="Ada"))
+        other = await tallies.get_or_raise(Named.tally_id.eq("t1"))
+        sent = 0
+
+        async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            nonlocal sent
+            sent += request.operation == "TransactWriteItems"
+            if sent == 1 and request.operation == "TransactWriteItems":
+                sent += 1
+                await tallies.update(other, Named.name.set("Grace"))  # another writer: the put is planned again
+                await tallies.refresh(tally)  # and another task reads the instance before that
+            return await call_next(request)
+
+        client.use(middleware)
+        tally.clicks, tally.name = 1, "Joan"
+        await tallies.put(tally)
+        tally.views = 1
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await tallies.save(tally)
+        await tallies.refresh(tally)
+        assert (tally.clicks, tally.name) == (1, "Joan")
+
+
 @pytest.mark.parametrize("block", range(4))
 async def test_no_answered_write_of_a_shared_versioned_instance_is_undone(block: int) -> None:
     """Two tasks count on fields of their own of one instance, while calls are cut before and after they were sent."""
