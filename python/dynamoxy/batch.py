@@ -27,6 +27,7 @@ attributes cannot be written in batches.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 from typing import TYPE_CHECKING, Any, Self, overload
 
@@ -187,7 +188,7 @@ class BatchWriter:
     ) -> None:
         requests: list[tuple[str, str, dict[str, Any]]] = []
         slots: list[tuple[str, Any]] = []  # the slot of each request
-        # (repository, instance, changes, stored item, hook, the request, its slot, the item the instance held)
+        # (repository, instance, changes, stored item, hook, the request, its slot, the instance's reads)
         finalizers: list[
             tuple[Repository[Any], Any, dict[str, Any], dict[str, Any] | None, HookPoint, Any, tuple[str, Any], Any]
         ] = []
@@ -200,28 +201,29 @@ class BatchWriter:
                     model = type(instance)
                     repository = self._repository(model, instance)
                     if kind == "put":
-                        # It would take the place of the item it was queued as, without a word. (No key: a hook
-                        # that was cut may have made another one.)
-                        if item and self._identity(repository._write_key(instance)) != self._identity(item):
+                        # It would take the place of the item it was queued as, without a word.
+                        if self._identity(repository._write_key(instance)) != self._identity(item):
                             raise validation_error(  # noqa: TRY301 - handled as any write refused before the request
                                 f"the key of an instance of {model.__name__} changed after put() queued it, "
                                 "and a flush writes it as it is then: put() a new instance, or a copy(), for each item"
                             )
                         if hooks.has("before_save", model):
-                            pending[slot] = (table, kind, {}, instance)
-                            await hooks.run("before_save", instance, repository._context("batch_put"))
-                            # A flush that fails queues it again, with the key that its hook may have made.
-                            pending[slot] = (table, kind, repository._write_key(instance), instance)
+                            try:
+                                await hooks.run("before_save", instance, repository._context("batch_put"))
+                            finally:
+                                # A flush that fails or is cut queues it again, with the key its hook may have made.
+                                with contextlib.suppress(Exception):  # a key it cannot have is refused below
+                                    pending[slot] = (table, kind, repository._write_key(instance), instance)
                         item, changes, _ = repository._prepare(instance, "batch")
                         request = (table, kind, item)
                         state = repository.schema.state(instance)
-                        held = state.stored if state is not None else None
-                        finalizers.append((repository, instance, changes, item, "after_save", request, slot, held))
+                        reads = state.reads if state is not None else 0
+                        finalizers.append((repository, instance, changes, item, "after_save", request, slot, reads))
                     else:
                         if hooks.has("before_delete", model):
                             await hooks.run("before_delete", instance, repository._context("batch_delete"))
                         finalizers.append(
-                            (repository, instance, {}, None, "after_delete", (table, kind, item), slot, None)
+                            (repository, instance, {}, None, "after_delete", (table, kind, item), slot, MISSING)
                         )
                 requests.append((table, kind, item))
                 slots.append(slot)
@@ -273,8 +275,8 @@ class BatchWriter:
         self.written += len(requests) - len(unprocessed)
         left = {(table, kind, stored_identity(item)) for table, kind, item in unprocessed}
         done = [entry for entry in finalizers if (entry[5][0], entry[5][1], stored_identity(entry[5][2])) not in left]
-        for repository, instance, changes, item, _, _, _, held in done:
-            repository._apply(instance, changes, item, planned_on=held if item is not None else MISSING)
+        for repository, instance, changes, item, _, _, _, reads in done:
+            repository._apply(instance, changes, item, planned_on=reads)
         errors: list[BaseException] = []
         for repository, instance, _, _, hook, *_ in done:
             if hooks.has(hook, type(instance)):  # every instance is final before the first hook runs

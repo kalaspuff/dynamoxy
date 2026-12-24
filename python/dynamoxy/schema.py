@@ -830,6 +830,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
+        reads: How many times ``refresh()`` read the instance: a write in flight tells by it that the values
+            may be older than what it stores (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
@@ -840,6 +842,7 @@ class ModelState:
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
+    reads: int = 0  # copies and pickles start over
 
     @property
     def loaded(self) -> bool:

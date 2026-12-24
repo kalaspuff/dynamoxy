@@ -306,7 +306,8 @@ async def test_a_key_that_a_hook_makes_is_written_by_a_flush_made_again() -> Non
         assert [item["seq"] for item in testing.items(client, Event)] == [7]
 
 
-async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write() -> None:
+@pytest.mark.parametrize("reused", [False, True])
+async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write(reused: bool) -> None:
     async with testing.memory_client(tables=(Event,)) as client:
         slow = True
 
@@ -317,10 +318,16 @@ async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write() -> None:
 
         client.hooks.add("before_save", number, Event)
         batch = client.batch_writer()
-        await batch.put(Event(stream="s", seq=0, kind="k"))
+        event = Event(stream="s", seq=0, kind="k")
+        await batch.put(event)
         with pytest.raises(asyncio.CancelledError):
             await batch.flush()
         slow = False
+        if reused:  # for another item, which would take the place of the first one
+            event.seq = 8
+            with pytest.raises(dynamoxy.ValidationError, match="changed after put"):
+                await batch.flush()
+            return
         await batch.flush()
         assert [item["seq"] for item in testing.items(client, Event)] == [7]
 

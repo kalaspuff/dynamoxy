@@ -236,3 +236,43 @@ async def test_an_update_cut_while_a_transaction_reads_its_item_back_is_not_made
         await tallies.update(tally, Tally.clicks.add(10))
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (stored.views, stored.clicks) == (1, clicks)
+
+
+async def put(client: dynamoxy.Client, tally: Any) -> None:
+    await client.model(VersionedTally).put(tally)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("write", [put, put_in_a_batch, put_by_a_writer])
+async def test_puts_that_overlap_leave_an_instance_that_can_be_saved(
+    client: dynamoxy.Client, write: Callable[[dynamoxy.Client, Any], Awaitable[None]]
+) -> None:
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    sent = asyncio.Event()
+    waiting = [asyncio.Event(), asyncio.Event()]
+    turns = iter(waiting)
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        mine = next(turns, None)
+        response = await call_next(request)
+        sent.set()
+        if mine is not None:
+            await mine.wait()
+        return response
+
+    remove = client.use(middleware)
+    writes = []
+    for clicks in (1, 2):
+        sent.clear()
+        tally.clicks = clicks
+        writes.append(asyncio.ensure_future(write(client, tally)))
+        await sent.wait()
+    for turn, writing in zip(waiting, writes, strict=True):  # answered in the order they were made
+        turn.set()
+        await writing
+    remove()
+    tally.views = 1
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.clicks, stored.views) == (2, 1)

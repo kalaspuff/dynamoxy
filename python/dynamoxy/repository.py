@@ -433,7 +433,7 @@ class _WritePlan:
         # guard conditions require still, as read or loaded: a failure that returns an item with
         # others, or none, means that another writer changed or deleted the item since.
         self.guarded = guarded
-        # The item that the instance of a put or save held when it was planned (Repository._overtaken).
+        # How often the instance of a put or save had been read when it was planned (Repository._overtaken).
         self.planned_on: Any = MISSING
         # The writes that were pending on its instance when a transaction planned it.
         self.known: list[_WritePlan] = []
@@ -994,6 +994,8 @@ class Repository[M]:
         state = self.schema.state(instance)  # its first read gives an instance one
         behind = state is not None and state.behind
         self._assign(instance, self._load(item), item)
+        if state is not None:
+            state.reads += 1
         if state is not None and consistent:
             # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
             # an eventually consistent read may predate them, and so may this one a write cut since.
@@ -1595,7 +1597,7 @@ class Repository[M]:
     def _apply(
         self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None, *, planned_on: Any = MISSING
     ) -> None:
-        """Makes ``instance`` what a write of it left. ``planned_on``: its stored item as a put or save was planned."""
+        """Makes ``instance`` what a write of it left. ``planned_on``: its ``state.reads`` as a put was planned."""
         adapter = self.schema.adapter
         overtaken = self._overtaken(instance, planned_on)
         for name, value in changes.items():
@@ -1607,7 +1609,7 @@ class Repository[M]:
             state.behind = overtaken
 
     def _overtaken(self, instance: M, planned_on: Any) -> bool:
-        """Whether another task read a versioned instance again since a put or save was planned on ``planned_on``.
+        """Whether another task read a versioned instance again since a put or save was planned (``planned_on``).
 
         What it read may be older than that write. It must not pass the check of the version that the write
         stores, so the instance is behind its item (ADR 0046).
@@ -1617,7 +1619,7 @@ class Repository[M]:
             planned_on is not MISSING
             and self.schema.version_field is not None
             and state is not None
-            and state.stored is not planned_on
+            and state.reads != planned_on
         )
 
     @staticmethod
@@ -1844,7 +1846,7 @@ class Repository[M]:
         )
         if schema.unique_fields:
             self._plan_guards(plan, old, item, key, schema.unique_fields)
-        planned_on = state.stored if state is not None else None
+        planned_on = state.reads if state is not None else 0
 
         async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
             self._apply(instance, changes, item, planned_on=planned_on)
@@ -4526,7 +4528,7 @@ class Repository[M]:
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
-            prepared[identity] = (instance, item, changes, state.stored if state is not None else None)
+            prepared[identity] = (instance, item, changes, state.reads if state is not None else 0)
         if not prepared:
             return
         left, output = await self._batch_write([("put", item) for _, item, _, _ in prepared.values()])
