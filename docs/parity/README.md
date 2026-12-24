@@ -540,7 +540,7 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 | operands of the wrong type, `BETWEEN` bounds reversed or of two types, overlapping paths, an attribute selected twice | refused before anything is read | the condition fails first, or accepted |
 | `pk IN ['a', 'a']`, `sk = 1 OR sk < 5` of one partition, a key compared with a value of another type | refused in a read by key | accepted |
 | the same `IN` in a scan (`... AND size(pk) > 0`) | runs | refused |
-| `pk = ? AND (a = 1 OR sk <> ?)` of a `SELECT` | runs (`NOT sk = ?` there is refused) | refused, as `NOT sk = ?` is |
+| `pk = ? AND (a = 1 OR sk <> ?)` of a `SELECT`, and a scan with that or `NOT sk = ?` in an `OR` (`size(pk) > 0 AND (...)`) | runs (only `NOT sk = ?` beside `pk = ?` is refused) | refused |
 | `ORDER BY pk, sk` | sorts by both | refused: takes one key |
 | `ORDER BY` without a `WHERE` clause that names the partition key, or by another attribute | refused | sorts |
 | `ORDER BY pk` alone | each partition in descending order of the sort key | ascending |
@@ -586,6 +586,8 @@ either answer until then:
   (`units_scan`, `units_keys`, `units_partitions`);
 - the order of `ORDER BY pk`, which only dynoxide-rs's captures show (`order_by_*`), and whether a `NextToken` can be given to another statement
   (`token_*`);
+- whether `pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')` runs, as in the in-memory backend and dynoxide-rs, or is refused, as beside `pk = 'a'` and
+  in MiniStack (`negated_key_*`);
 - which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`).
 
 ### What no probe settles
