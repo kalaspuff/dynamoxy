@@ -71,8 +71,8 @@ the important rules:
   reads back as `None` there: declare `set[X]` unless `None` means something else.
 - `X | None` fields (and `Literal["a", None]`) store nothing for `None`, also with a codec of
   their own, and a missing attribute reads back as `None`; `REMOVE` and `None` are the same.
-- Enums store their value; `Literal["a", "b"]` restricts strings (or numbers). A `str`, `int`
-  or `Literal` field holds a plain `str` or `int`: a member of a `(str, Enum)` or `(int, Enum)`
+- Enums store their value, which must differ between members once stored (`0.1` and
+  `Decimal("0.1")` do not). `Literal["a", "b"]` restricts strings (or numbers). A `str`, `int` or `Literal` field holds a plain `str` or `int`: a member of a `(str, Enum)` or `(int, Enum)`
   becomes its value, so keys, templates and unique values render what DynamoDB stores. A
   member of a plain `Enum` in a `Literal` (`Literal[Color.RED]`) is stored as its value and
   reads back as the member, as in an `Enum` field.
