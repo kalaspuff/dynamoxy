@@ -32,6 +32,10 @@ A failure prints the shrunk sequence of steps. Write it as a regular test first 
 fix the library; when the failure is DynamoDB's own behaviour, adjust the invariant in
 `tests/invariants.py` or the machine, with a comment that says why.
 
+`tests/integration/test_every_sequence.py` tries every sequence of calls on one instance, cut ones included, against
+a plain model of the item: those of two in every run, and those of three with `HYPOTHESIS_PROFILE=long`, as one job of
+the CI workflow does. The state machines leave to it which of two values is right after several cut writes.
+
 `tests/integration/test_backend_differential.py` generates sequences of DynamoDB requests at the
 native level (conditions, updates, return values, queries and scans of every index projection,
 batches, transactions, numbers, sizes and nesting at DynamoDB's limits), runs each on the

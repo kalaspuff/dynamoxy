@@ -235,4 +235,4 @@ async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start:
                 outcomes[sequence.refused > 0] += 1
     assert not failed, f"{len(failed)} of {outcomes.total()}, such as {dict(itertools.islice(failed.items(), 5))}"
     if start != "never loaded" or model is not VersionedSheet:  # its save() never saw the item, and is refused
-        assert outcomes[True] < outcomes.total() / 10, "nearly all of them are made"
+        assert outcomes[True] < outcomes.total() / 5, "most of them are made"

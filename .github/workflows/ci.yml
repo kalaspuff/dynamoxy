@@ -84,6 +84,11 @@ jobs:
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # pytest-timeout's limit is a signal: it ends no test that took the signal over, or that is stuck in native code.
+      # This watchdog is a thread. It prints the stack of every thread and ends the worker, whose test pytest-xdist names.
+      PYTEST_ADDOPTS: "-o faulthandler_timeout=400 -o faulthandler_exit_on_timeout=true"
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +113,11 @@ jobs:
         shell: bash
       - name: Tests (unit, integration on the in-memory backend and MiniStack, e2e)
         run: uv run pytest -n auto --dist worksteal --durations=15 --cov=dynamoxy --cov-report=term --cov-report=xml
+      - name: Every sequence of three calls on one instance, against a plain model of the item
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        run: uv run pytest -n auto tests/integration/test_every_sequence.py
+        env:
+          HYPOTHESIS_PROFILE: long
       - name: The runtime tests and the integration suite (in-memory backend and MiniStack) under uvloop
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
         run: uv run pytest -n auto --dist worksteal tests/unit/test_runtime.py tests/integration
@@ -122,6 +132,11 @@ jobs:
   other-platforms:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # pytest-timeout's limit is a signal: it ends no test that took the signal over, or that is stuck in native code.
+      # This watchdog is a thread. It prints the stack of every thread and ends the worker, whose test pytest-xdist names.
+      PYTEST_ADDOPTS: "-o faulthandler_timeout=400 -o faulthandler_exit_on_timeout=true"
     strategy:
       fail-fast: false
       matrix:
