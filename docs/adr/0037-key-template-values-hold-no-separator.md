@@ -45,7 +45,8 @@ from it when the template has one field. Rendering would give positional values 
   `field(template="USER#{user_id}")`) addresses its item by its own value: keys of reads and
   writes by key take a value with a separator, so stored items stay reachable, while writes of
   the whole item refuse it. Values with a format spec are checked before
-  formatting; other types (numbers, datetimes, UUIDs, enums) are not checked.
+  formatting; other types (numbers, datetimes, UUIDs, enums) are not checked. (Since 0.10, lists, maps
+  and sets of a field such as `Attr[Any]` are: they render as their text, with the text inside them.)
 - A layout whose values must hold a separator names their fields in
   `KeyTemplate("FILE#{path}", allow_separators=["path"])`, passed as `template=`, and takes on
   telling its values apart.

@@ -65,12 +65,20 @@ def check_token(token: str | None) -> str | None:
     """Validates an idempotency token: 1 to 36 characters (DynamoDB's ``ClientRequestToken``).
 
     Raises:
-        ValueError: The token is empty or too long.
+        TypeError: The token is not a ``str``.
+        ValueError: The token is empty, too long or not valid Unicode text.
     """
+    if token is not None and not isinstance(token, str):
+        raise TypeError(f"an idempotency token is a str, got {type(token).__name__}")
     if token is not None and not 1 <= len(token) <= 36:
         raise ValueError(
             f"an idempotency token has 1 to 36 characters (a UUID fits), got {len(token)}: use a shorter, unique id"
         )
+    if token is not None and not token.isascii():
+        try:
+            token.encode()
+        except UnicodeEncodeError:  # its text and the error's hold the token
+            raise ValueError("an idempotency token must be valid Unicode text (it holds a lone surrogate)") from None
     return token
 
 

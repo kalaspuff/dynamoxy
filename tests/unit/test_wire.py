@@ -74,7 +74,7 @@ def test_numbers_read_back_as_int_or_decimal() -> None:
         (float("inf"), "cannot be NaN or infinite"),
         (Decimal("NaN"), "cannot be NaN"),
         (Decimal("-sNaN"), r"cannot be NaN or infinite, got Decimal\(-sNaN\)"),
-        (Decimal("NaN12"), r"got Decimal\(NaN12\)"),
+        (Decimal("NaN12"), r"got Decimal\(NaN\)$"),
         (Decimal("-Infinity"), r"cannot be NaN or infinite, got Decimal\(-Infinity\)"),
         (2**127 + 7, "38 significant digits"),
         (10**40 + 1, "38 significant digits"),

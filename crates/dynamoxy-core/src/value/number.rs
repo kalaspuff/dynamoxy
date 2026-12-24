@@ -22,8 +22,8 @@ pub const MIN_ADJUSTED_EXPONENT: i64 = -130;
 /// Why a text or an arithmetic result is not a valid DynamoDB number.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NumberError {
-    /// The text is not a decimal number.
-    #[error("The parameter cannot be converted to a numeric value: {0}")]
+    /// The text is not a decimal number. The message leaves the text out: it may be a stored value.
+    #[error("The parameter cannot be converted to a numeric value")]
     Invalid(String),
     /// More than 38 significant digits.
     #[error("Attempting to store more than 38 significant digits in a Number")]

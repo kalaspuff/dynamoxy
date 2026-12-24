@@ -600,6 +600,10 @@ _SHARED_DEFAULTS: frozenset[type[Any]] = frozenset(
 )
 
 
+#: Values whose text in a key may be anything a client sent (numbers, dates, ... have texts of their own).
+_RENDERED_TEXT = (str, list, tuple, dict, set, frozenset)
+
+
 @dataclass(eq=False)
 class FieldSpec:
     """One field of a model, resolved.
@@ -751,9 +755,11 @@ class FieldSpec:
             raise ValueError(problem)
         for validator in self.validators:
             value = validator(value)
-        if self.separators and isinstance(value, str) and not isinstance(value, enum.Enum):
+        if self.separators and isinstance(value, _RENDERED_TEXT) and not isinstance(value, enum.Enum):
+            # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
+            rendered = value if isinstance(value, str) else str(self.codec.encode(value))
             for characters, template in self.separators:
-                found = [char for char in characters if char in value]
+                found = [char for char in characters if char in rendered]
                 if found:
                     # The message names the separator, not the value (values may be personal data).
                     raise ValueError(

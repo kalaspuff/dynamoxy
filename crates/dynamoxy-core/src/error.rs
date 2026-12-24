@@ -317,19 +317,100 @@ pub struct ServiceError {
     pub credentials_renewable: bool,
 }
 
+/// Members of a request whose refused value a message may quote: numbers, names and settings of the
+/// application's code. Values of any other member may come from its users.
+const QUOTED_MEMBERS: [&str; 21] = [
+    "attributeDefinitions",
+    "backupArn",
+    "backupName",
+    "billingMode",
+    "globalSecondaryIndexUpdates",
+    "globalSecondaryIndexes",
+    "indexName",
+    "keySchema",
+    "limit",
+    "localSecondaryIndexes",
+    "onDemandThroughput",
+    "pointInTimeRecoverySpecification",
+    "provisionedThroughput",
+    "resourceArn",
+    "segment",
+    "select",
+    "sourceTableName",
+    "tableName",
+    "targetTableName",
+    "timeToLiveSpecification",
+    "totalSegments",
+];
+
+/// Whether a message may name `value`, which was refused at `member` (`globalSecondaryIndexes.1.member.indexName`).
+fn may_quote(value: &str, member: &str) -> bool {
+    let whole_list = matches!(value, "" | "[]" | "{}");
+    let short = value.len() <= 255 && !value.contains(['\'', '\n']);
+    let first = member.split('.').next().unwrap_or(member);
+    whole_list || (short && QUOTED_MEMBERS.contains(&first))
+}
+
+/// `message` without the values of `Value '...' at 'member' failed to satisfy constraint: ...`,
+/// except those of [`QUOTED_MEMBERS`].
+fn without_refused_members(message: &str) -> String {
+    const VALUE: &str = "Value '";
+    const AT: &str = "' at '";
+    let mut kept = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find(VALUE) {
+        let quoted = &rest[start + VALUE.len()..];
+        kept.push_str(&rest[..start]);
+        let member_of = |text: &str| text.split('\'').next().unwrap_or_default().to_owned();
+        if let Some((value, after)) = quoted.split_once(AT)
+            && may_quote(value, &member_of(after))
+            && !after[..after.find(VALUE).unwrap_or(after.len())].contains(AT)
+        {
+            kept.push_str(&rest[start..start + VALUE.len() + value.len() + AT.len()]);
+            rest = after;
+            continue;
+        }
+        // The value may hold anything, also what reads like the end of it: the last member is a real one.
+        kept.push_str("(value left out)");
+        if let Some((_, after)) = quoted.rsplit_once(AT) {
+            kept.push_str(" at '");
+            kept.push_str(after);
+        }
+        return kept;
+    }
+    kept.push_str(rest);
+    kept
+}
+
 /// A service message without the values DynamoDB quotes in it.
 ///
 /// DynamoDB names some refused operands with their values (`The BETWEEN operator requires upper
 /// bound to be greater than or equal to lower bound; lower bound operand: AttributeValue:
-/// {S:...}, ...`): such values come from items and requests (key values, personal data), and
-/// messages end up in logs, traces and exception texts. Everything from the first
-/// `AttributeValue:` on is left out, as a value may hold any character.
+/// {S:...}, ...`), the elements of a set (`Input collection [a, a] contains duplicates.`), a text that
+/// is no number, a refused idempotency token (`Value '...' at 'clientRequestToken' failed ...`), and,
+/// when a signature does not match, the request it expected, session token included. Such values
+/// come from items, requests and credentials (key values, personal data, secrets), and messages
+/// end up in logs, traces and exception texts. Everything from the first of them on is left out, as a
+/// value may hold any character.
 #[must_use]
 pub fn without_values(message: String) -> String {
-    match message.find("AttributeValue:") {
-        Some(at) => format!("{}(values left out)", &message[..at]),
-        None => message,
+    const QUOTES: [&str; 5] = [
+        "AttributeValue:",
+        "Input collection [",
+        "converted to a numeric value:",
+        "The Canonical String for this request",
+        "The String-to-Sign",
+    ];
+    if let Some(at) = QUOTES.iter().filter_map(|quote| message.find(quote)).min() {
+        let (before, quoted) = message.split_at(at);
+        let before = without_refused_members(before);
+        if quoted.starts_with("Input collection [") {
+            return format!("{before}Input collection (values left out) contains duplicates.");
+        }
+        let what = if quoted.starts_with("converted") { "converted to a numeric value " } else { "" };
+        return format!("{before}{what}(values left out)");
     }
+    if message.contains("Value '") { without_refused_members(&message) } else { message }
 }
 
 impl ServiceError {
@@ -638,6 +719,45 @@ mod tests {
         assert!(!error.message.contains("ada@example.com"));
         assert!(error.message.ends_with("lower bound operand: (values left out)"), "{}", error.message);
         assert_eq!(ServiceError::validation("no values here").message, "no values here");
+    }
+
+    #[test]
+    fn messages_leave_out_the_values_they_quote() {
+        const FAILED: &str = "failed to satisfy constraint: Member must have length less than or equal to 36";
+        let cases = [
+            (
+                format!("1 validation error detected: Value 'secret' at 'clientRequestToken' {FAILED}"),
+                format!("1 validation error detected: (value left out) at 'clientRequestToken' {FAILED}"),
+            ),
+            (
+                // Settings of the application's code stay, which say what to fix.
+                format!("Value '0' at 'limit' {FAILED}; Value 'secret' at 'nextToken' {FAILED}"),
+                format!("Value '0' at 'limit' {FAILED}; (value left out) at 'nextToken' {FAILED}"),
+            ),
+            (
+                // A value that reads like the end of one.
+                format!("Value 'x' at 'limit' secret' at 'clientRequestToken' {FAILED}"),
+                format!("(value left out) at 'clientRequestToken' {FAILED}"),
+            ),
+            (format!("Value '{{}}' at 'requestItems' {FAILED}"), format!("Value '{{}}' at 'requestItems' {FAILED}")),
+            ("Value 'secret".to_owned(), "(value left out)".to_owned()),
+            (
+                "Input collection [secret, secret] contains duplicates.".to_owned(),
+                "Input collection (values left out) contains duplicates.".to_owned(),
+            ),
+            (
+                "The parameter cannot be converted to a numeric value: secret".to_owned(),
+                "The parameter cannot be converted to a numeric value (values left out)".to_owned(),
+            ),
+            (
+                "It does not match. The Canonical String for this request should have been 'secret'".to_owned(),
+                "It does not match. (values left out)".to_owned(),
+            ),
+            ("The parameter is invalid".to_owned(), "The parameter is invalid".to_owned()),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(without_values(message), expected);
+        }
     }
 
     #[test]

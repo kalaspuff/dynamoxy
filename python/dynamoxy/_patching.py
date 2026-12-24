@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from dynamoxy._core import from_wire, to_wire
-from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy._utils import MISSING, shown_name, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.models import _current_client
@@ -69,9 +69,6 @@ ALL_FIELDS: Final[Literal[AllFields.ALL_FIELDS]] = AllFields.ALL_FIELDS
 #: ``update()`` refuses such a call from anyone else: ``user.name = "Ada"; await user.update()``
 #: would lose the change. Not an argument, which overrides of ``update()`` would have to know.
 EMPTY_PATCH: ContextVar[bool] = ContextVar("dynamoxy_empty_patch", default=False)
-
-#: How much of a name that is no field's error messages show: it comes from the request.
-_SHOWN_NAME = 64
 
 #: How much of one problem, and how many problems, the message of an error shows. ``.errors`` has them all.
 _SHOWN_PROBLEM = 300
@@ -131,13 +128,6 @@ def _allowed(schema: ModelSchema, fields: Fields) -> set[str]:
             raise ValueError(f"fields={shown!r} is not a field of {schema.model.__name__}")
         names.add(spec.name)
     return names
-
-
-def _shown_name(key: object) -> str:
-    """A key of the data as messages name it: names that are no identifiers are quoted, and long ones cut."""
-    text = key if isinstance(key, str) else f"<{type(key).__name__}>"
-    short = text if len(text) <= _SHOWN_NAME else f"{text[:_SHOWN_NAME]}..."
-    return short if text.isidentifier() or not isinstance(key, str) else repr(short)
 
 
 def read_back(
@@ -279,7 +269,7 @@ def patch_actions(
     given: dict[str, Given] = {}
     named: dict[str, str] = {}  # by field: the key that named it, also of values that are refused
     for key, value in values.items():
-        shown = _shown_name(key)
+        shown = shown_name(key)
         names = {key} & schema.fields.keys() if isinstance(key, str) else set()
         names.update(aliases.get(key, ()) if isinstance(key, str) else ())
         if len(names) != 1:

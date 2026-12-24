@@ -33,6 +33,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- **Errors and logs leave out values that DynamoDB quotes in more of its messages**: a refused idempotency token, the elements of a
+  set with duplicates, a text that is no number, and the request that a signature was calculated for, which holds the session
+  token. A stored number that is no number, and the digits of a `Decimal("NaN123")`, are left out too.
+- Values that raised something else than `ValidationError` raise it: a `JsonValue` or JSON value nested thousands of
+  levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
+  with a member that is no field (`TypeError`), a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`), and a dict
+  that another thread changes while it is converted (a `PanicException`, which `except Exception` does not catch).
+- JSON text stored too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a
+  `RecursionError`.
+- A list, map or set in a field that a key template reads must not hold the template's separators in its text, as a
+  text value must not ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
 - **Calls go on while the source of the AWS credentials is slow or down.** They were renewed in the calls themselves, seconds
   before they expired, so a container endpoint, STS or metadata service that hung or failed stalled and failed every call, although
   the credentials were still valid. They are now renewed 15 minutes ahead (halfway for shorter lifetimes) without holding up

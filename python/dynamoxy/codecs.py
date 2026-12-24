@@ -54,7 +54,7 @@ from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
-from dynamoxy._utils import number_out_of_range
+from dynamoxy._utils import number_out_of_range, shown_name
 from dynamoxy.errors import ValidationError, validation_error
 
 if TYPE_CHECKING:
@@ -330,7 +330,8 @@ class DecimalCodec(Codec[Decimal]):
         else:
             raise _type_error("Decimal", value)
         if not result.is_finite():
-            raise ValueError(f"DynamoDB cannot store {result}")
+            # Not the value: a NaN may carry digits (NaN123).
+            raise ValueError(f"DynamoDB cannot store {'NaN' if result.is_nan() else 'Infinity'}")
         problem = number_out_of_range(result)
         if problem is not None:
             raise ValueError(problem)
@@ -880,6 +881,10 @@ class JsonValueCodec(AnyCodec):
         return "JsonValue"
 
 
+#: How many levels of lists and maps DynamoDB stores.
+MAX_DEPTH = 32
+
+
 def map_member(position: int) -> str:
     """How error messages name a member of a map: by its position (``.<key 2>``), not its key.
 
@@ -889,7 +894,7 @@ def map_member(position: int) -> str:
     return f".<key {position}>"
 
 
-def _json_value(value: Any, where: str) -> Any:
+def _json_value(value: Any, where: str, depth: int = 1) -> Any:
     """``value`` as a plain JSON value (tuples as lists, ``str``/``int`` subclasses as plain values).
 
     Raises:
@@ -904,15 +909,17 @@ def _json_value(value: Any, where: str) -> Any:
         if value != value or value in (float("inf"), float("-inf")):
             raise ValueError(f"{prefix}DynamoDB numbers cannot be NaN or infinite")
         return value
+    if depth > MAX_DEPTH and isinstance(value, (list, tuple, Mapping)):  # not where: 32 levels of it
+        raise ValueError(f"is nested too deeply (DynamoDB stores at most {MAX_DEPTH} levels)")
     if isinstance(value, (list, tuple)):
-        return [_json_value(element, f"{where}[{index}]") for index, element in enumerate(value)]
+        return [_json_value(element, f"{where}[{index}]", depth + 1) for index, element in enumerate(value)]
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for position, (key, element) in enumerate(value.items()):
             if not isinstance(key, str):
                 raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
             # The member by position: map keys are data (user ids, emails), and messages end up in logs.
-            result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}")
+            result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}", depth + 1)
         return result
     raise ValueError(
         f"{prefix}a value of type {type(value).__name__} is not a JSON value "
@@ -1211,24 +1218,32 @@ class JsonCodec(Codec[Any]):
 
     @override
     def validate(self, value: Any) -> Any:
+        self._text(value)
+        return value
+
+    def _text(self, value: Any) -> str:
         try:
-            self._dumps(value)
+            return self._dumps(value)
         except (TypeError, ValueError) as error:
             raise ValueError(f"not JSON-serializable: {error}") from None
-        return value
+        except RecursionError:
+            raise ValueError("not JSON-serializable: nested too deeply") from None
 
     @override
     def encode(self, value: Any) -> str:
         try:
-            return self._dumps(value)
-        except (TypeError, ValueError) as error:  # a value validate() has not seen, see _validated()
-            raise validation_error(f"not JSON-serializable: {error}") from None
+            return self._text(value)
+        except ValueError as error:  # a value validate() has not seen, see _validated()
+            raise validation_error(str(error)) from None
 
     @override
     def decode(self, value: Any) -> Any:
         if not isinstance(value, str):
             raise _type_error("JSON text", value)
-        return self._loads(value)
+        try:
+            return self._loads(value)
+        except RecursionError:  # whoever wrote the item chose its depth
+            raise ValueError("JSON nested too deeply to read") from None
 
     @override
     def describe(self) -> str:
@@ -1278,8 +1293,19 @@ class DocumentCodec(Codec[Any]):
                 raise self._subclass_error(value)
             return value
         if isinstance(value, Mapping):
-            return schema.adapter.create(dict(value))
+            values = dict(value)
+            if self._exact:
+                self._check_members(schema, values)
+            return schema.adapter.create(values)
         raise _type_error(self.model.__name__, value)
+
+    def _check_members(self, schema: Any, values: dict[Any, Any]) -> None:
+        """Refuses members that are no fields: a mistake of the data here, not of the code (a ``TypeError``)."""
+        for name in values:
+            if name not in schema._settable:
+                known = isinstance(name, str) and name in schema.fields
+                problem = "is set automatically" if known else f"is not a field of {self.model.__name__}"
+                raise ValueError(f"{shown_name(name)} {problem}")
 
     def _subclass_error(self, value: Any) -> ValueError:
         name, other = self.model.__name__, type(value).__name__
