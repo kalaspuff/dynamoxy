@@ -217,10 +217,13 @@ async def test_batches_that_leave_items_unprocessed_are_failures(otel: Telemetry
 
 async def test_a_cancelled_call_does_not_read_as_a_success(otel: Telemetry) -> None:
     testing.inject_fault(otel.client, operation="GetItem", latency=30)
-    with testing.capture_events(otel.client, "operation.*") as events, dynamoxy.collect() as usage:
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.02):
-                await otel.client.model(User).get(User.user_id.eq("u1"))
+    with (
+        testing.capture_events(otel.client, "operation.*") as events,
+        dynamoxy.collect() as usage,
+        pytest.raises(TimeoutError),
+    ):
+        async with asyncio.timeout(0.02):
+            await otel.client.model(User).get(User.user_id.eq("u1"))
     (span,) = otel.finished()
     assert span.attributes is not None
     assert span.attributes["error.type"] == "CancelledError"
