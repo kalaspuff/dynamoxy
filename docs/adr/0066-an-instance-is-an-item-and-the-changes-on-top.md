@@ -44,7 +44,8 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   instance the other, and a `save()` would undo the update. The error says to `save()` first, or to `refresh()`. It is not refused when the
   instance holds just what the update makes of its item, as code does that changes both alike.
 * **An instance that was never read nor written** has no item, so that nothing tells a change from what the constructor was given. To an
-  `update()` it is an address: the answer replaces all of it. A put stores all of it.
+  `update()` it is an address: the answer replaces all of it. A put stores all of it. So while a cut put of it may be stored, what was assigned since that put
+  is a change, and an action that changes a part of such a value is refused.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it.
@@ -68,7 +69,7 @@ What tells that values belong together, when tasks share an instance:
   to drop changes, and for an update that sets the same field, while the save waits for a hook or for earlier steps of its transaction. An update of
   other fields no longer drops anything.
 
-`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, and those of five that follow cut calls, with a plain model of this rule,
+`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, those of five that follow cut calls and longer ones drawn at random with a plain model of this rule,
 `tests/invariants.py` predicts by it, and `run_shared()` in `tests/hostile_workload.py` judges tasks that share instances by their journal.
 
 ## Alternatives
@@ -89,7 +90,9 @@ What tells that values belong together, when tasks share an instance:
 * Two kinds of code store wrong data without an error, and nothing can tell them from code that is right: values put on an instance that were not checked, of which an
   update stores the allowed ones, and a field masked for display. A later `save()` of the instance stores them. The upgrade notes name both.
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
-  maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, @COST@
+  maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, an `update()`
+  takes 10 to 15% longer than before (54 instead of 47 µs, with a `version()` and times 68 instead of 62), up to 20% beside an unsaved change, and a
+  `patch()` 10 to 13%. `put()`, `save()` and reads take as long as before, and a transaction 1 to 9% less.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
