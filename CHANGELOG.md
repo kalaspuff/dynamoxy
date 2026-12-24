@@ -19,6 +19,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `delete_index()`, `update_settings()`, `ensure_tables()`, and `delete_table()` while a change is in progress. They gave up after 300 seconds with a
   retryable error, while DynamoDB went on: it took up to 506 seconds to add an index to a table of one item. A restore made again was refused then, as the table exists.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
+- `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
+  how to go on after a record that never decodes, which holds up its shard for a day by default.
 
 ### Performance
 
