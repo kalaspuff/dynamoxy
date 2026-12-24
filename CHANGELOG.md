@@ -32,6 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **Breaking:** a list, map or set in a field that a key template reads (`Attr[Any]`) must not hold the template's separators in its
   text, as a text value must not: writes raise `ValidationError`. Applications that store such values name the field in
   `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **A batch writer writes the item as it was at `put()`**, not as the instance is at the flush. `put()` runs the `before_save` hooks and encodes the
+  item once, which nearly halves the CPU of an item (53 to 30 µs for one of five fields). One instance can be put for several items; what is assigned
+  after `put()` stays an unsaved change; `before_delete` hooks run in `delete()`. A queued put is left out when the same instance was
+  saved, updated or deleted since ([guide](docs/guides/writing-data.md#batches), [ADR 0064](docs/adr/0064-a-batch-writer-writes-what-was-put.md), #485).
 - A call whose time runs out while it waits for credentials raises a `CredentialsError` that names their source and is
   `.retryable`; it was a `TransportError`. `CredentialsError.retryable` is now true when the source was slow or down.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
@@ -46,8 +50,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   once, the one that was cancelled after it was applied was applied again when it was made again. The answer of a `refresh()` or `update()` that comes after another task's `save()`
   of a versioned instance no longer passes the values from before that save off as the version it stored: the next write
   raises `VersionConflictError` instead of undoing it. `refresh()` reads the item again when another task wrote the instance meanwhile.
-- **`client.batch_writer()` refuses an instance whose key changed since it was queued**, with a `ValidationError`. An instance reused for
-  several items was written under its last key each time, and an item was missing without an error when the writes were in different requests.
+- **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
+  each time, and items were missing without an error when the writes were in different requests.
+- Lists and maps in an item given to `put_item()` of a batch writer are written as they were then, also when they change before the flush.
 - A write that was planned again because another writer changed a unique value, and whose `after_*` hook then failed, stayed
   pending although its caller was told that it was made: a later `create()` or `delete()` of the instance succeeded where it should have been refused.
 - **Errors and logs leave out values that DynamoDB quotes in more of its messages**: a refused idempotency token, the elements of a

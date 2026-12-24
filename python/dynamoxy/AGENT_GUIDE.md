@@ -811,14 +811,16 @@ async with client.batch_writer() as batch:  # buffers and flushes every 100 oper
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
-in one request: the last one is kept. `batch.put()` a new instance for each item, never one that is reused with another key. They are
+in one request: the last one is kept. A batch writer writes the item as it was at
+`batch.put()`, which runs `before_save` hooks, so one instance can be put for many items (`event.seq = n; await batch.put(event)`);
+what you assign afterwards is an unsaved change. A queued put is left out if the same instance was saved, updated or deleted since. Batches are
 refused for models with unique attributes (guard items need transactions; `delete_many()` deletes many, section 6). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
 them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
 key), and `.error` holds the request's error; only the writes that were made update their
-instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
-validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
+instances and run `after_*` hooks. An instance that `batch.put()` refuses (a hook or
+validation raised) is not queued, and the others stay; what a flush's `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
 queue afterwards); `await batch.flush()` writes what is still queued. After the
 `AfterHookError` of a flush, that flush was written and the rest was not; writing the whole block again is
@@ -1684,7 +1686,7 @@ DynamoxyError
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values, query mistakes such as `where()` on a non-key field); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422), or the query the message names |
-| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries). Model writes, transactions and batches refuse a whole item over it before any request (a batch writer in `put()` for models without a `before_save` hook, else at the flush); updates and local index entries are DynamoDB's to refuse (in transactions, in `CancellationReason.error`) | Store large values elsewhere (S3) and keep a reference |
+| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries). Model writes, transactions and batches refuse a whole item over it before any request (a batch writer in `put()`); updates and local index entries are DynamoDB's to refuse (in transactions, in `CancellationReason.error`) | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |

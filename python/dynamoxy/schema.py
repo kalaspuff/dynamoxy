@@ -832,6 +832,10 @@ class ModelState:
             or a write answers with its item (ADR 0046).
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
+        puts: How many times a batch writer queued a put of the instance.
+        newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
+            (the key of one it deleted). A flush would undo it with one of those puts.
+        flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
     stored: dict[str, Any] | None = None
@@ -843,11 +847,19 @@ class ModelState:
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
     reads: object = None  # copies and pickles start over
+    puts: int = 0  # as reads, and so are the two below
+    newest: tuple[int, dict[str, Any]] | None = None
+    flushed: Any = None
 
     @property
     def loaded(self) -> bool:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
+
+    def note_write(self, item: dict[str, Any], puts: int) -> None:
+        """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""
+        if puts and (self.newest is None or puts >= self.newest[0]):
+            self.newest = (puts, item)
 
     def __copy__(self) -> ModelState:
         return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)
@@ -1401,6 +1413,14 @@ class ModelSchema:
         self._timestamps = self.created_at_field is not None or self.updated_at_field is not None
         # Fields dynamoxy sets on writes (empty in new instances and copies).
         self._automatic: tuple[str, ...] = tuple(spec.name for spec in fields if spec.set_on_writes)
+        #: Fields that a write may set on its instance and the application may assign too: ``created_at``, and epoch
+        #: datetimes, which are stored in whole units.
+        self._assignable: tuple[str, ...] = tuple(
+            spec.name
+            for spec in fields
+            if spec is self.created_at_field
+            or (not spec.set_on_writes and any(spec.name == name for name, _ in self._epoch_fields))
+        )
         self._settable: frozenset[str] = frozenset(spec.name for spec in fields if spec.settable_in_init)
         self._dict_backed: bool = bool(getattr(self.adapter, "dict_backed", False))
         self._paths: dict[str, Path[Any]] = {}

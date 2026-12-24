@@ -807,10 +807,10 @@ async def test_failed_flushes_keep_the_other_writes() -> None:
         batch = client.batch_writer(flush_size=3)
         a, c = Note(note_id="a"), Note(note_id="c")
         await batch.put(a)
-        await batch.put(Note(note_id="b", text="refused"))
         with pytest.raises(ValueError, match="refused by before_save"):
-            await batch.put(c)  # the third write flushes
-        assert len(batch) == 2, "a and c stay queued; b is reported by the exception"
+            await batch.put(Note(note_id="b", text="refused"))
+        await batch.put(c)
+        assert len(batch) == 2, "a and c are queued; b was refused"
         # The request fails in every round: its writes are reported, as unprocessed ones are.
         testing.inject_fault(client, operation="BatchWriteItem", error="internal", times=1000)
         with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
