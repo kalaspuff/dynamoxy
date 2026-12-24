@@ -453,6 +453,8 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   request fails before anything was sent, puts its writes back too, except those of keys
   written again since (by another task's `put()` and flush of the same writer): the newer write
   replaced them.
+  A flush writes an instance as it is then, so `put()` a new instance, or a `copy()`, for each item: one whose key
+  changed since it was queued raises `ValidationError`.
   Several tasks can share one writer, and the last write of a key queued still wins: a flush
   waits for an earlier flush that is still sending the same key (resending unprocessed items
   after a backoff, or retrying its request), and leaves out the writes that newer ones replaced

@@ -263,3 +263,74 @@ async def test_unprocessed_writes_are_reported_also_when_a_hook_fails() -> None:
             await batch.flush()
         assert [kind for kind, _ in caught.value.unprocessed] == ["put"]
         assert isinstance(caught.value.__cause__, RuntimeError), "the hook's error is the cause"
+
+
+@pytest.mark.parametrize("hooked", [False, True])
+async def test_an_instance_whose_key_changed_since_it_was_queued_replaces_no_item(
+    client: dynamoxy.Client, hooked: bool
+) -> None:
+    """An instance reused in a loop: the first item was missing, and counted as written."""
+    await client.create_tables(Event)
+    events = client.model(Event)
+    if hooked:
+        client.hooks.add("before_save", lambda _, __: None, Event)
+    reused = Event(stream="reused", seq=0, kind="k")
+    batch = client.batch_writer()
+    await batch.put(reused)
+    for seq in range(100, 130):  # more than a request takes: DynamoDB does not see the key twice
+        await batch.put(Event(stream="reused", seq=seq, kind="k"))
+    reused.seq = 1
+    await batch.put(reused)
+    with pytest.raises(dynamoxy.ValidationError, match="changed after put"):
+        await batch.flush()
+    assert batch.written == 0
+    await batch.flush()  # the others stayed queued
+    assert batch.written == 31
+    assert await events.query(Event.stream.eq("reused")).count() == 31
+
+
+async def test_a_key_that_a_hook_makes_is_written_by_a_flush_made_again() -> None:
+    async with testing.memory_client(tables=(Event,)) as client:
+
+        def number(event: Event, _: dynamoxy.HookContext) -> None:
+            event.seq = event.seq or 7
+
+        client.hooks.add("before_save", number, Event)
+        batch = client.batch_writer()
+        await batch.put(Event(stream="s", seq=0, kind="k"))
+        remove = client.use(_cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            await batch.flush()
+        remove()
+        await batch.flush()
+        assert [item["seq"] for item in testing.items(client, Event)] == [7]
+
+
+@pytest.mark.parametrize("reused", [False, True])
+async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write(reused: bool) -> None:
+    async with testing.memory_client(tables=(Event,)) as client:
+        slow = True
+
+        async def number(event: Event, _: dynamoxy.HookContext) -> None:
+            event.seq = event.seq or 7
+            if slow:
+                raise asyncio.CancelledError
+
+        client.hooks.add("before_save", number, Event)
+        batch = client.batch_writer()
+        event = Event(stream="s", seq=0, kind="k")
+        await batch.put(event)
+        with pytest.raises(asyncio.CancelledError):
+            await batch.flush()
+        slow = False
+        if reused:  # for another item, which would take the place of the first one
+            event.seq = 8
+            with pytest.raises(dynamoxy.ValidationError, match="changed after put"):
+                await batch.flush()
+            return
+        await batch.flush()
+        assert [item["seq"] for item in testing.items(client, Event)] == [7]
+
+
+async def _cancelled(_: dynamoxy.Request, __: dynamoxy.CallNext) -> dynamoxy.Response:
+    raise asyncio.CancelledError

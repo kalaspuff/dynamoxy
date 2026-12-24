@@ -830,6 +830,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
+        reads: Which item of a read or an update the instance became last, a new object each time: a write
+            tells by it that another task's answer changed what it was made from (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
@@ -840,6 +842,7 @@ class ModelState:
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
+    reads: object = None  # copies and pickles start over
 
     @property
     def loaded(self) -> bool:

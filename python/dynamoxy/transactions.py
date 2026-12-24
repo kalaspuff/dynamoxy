@@ -458,6 +458,7 @@ class Transaction:
         for position, plan in enumerate(plans):
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
             kept: list[_WritePlan] = []
+            since: list[_WritePlan] = []  # cut while this commit ran, by another task that shares the instance
             if owner_state is not None:
                 if self.token is not None and plan.write_id is not None:
                     # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
@@ -468,7 +469,13 @@ class Transaction:
                         for write in owner_state.pending or ()
                         if write.write_id != plan.write_id and write.mode != "delete"
                     ]
-                owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
+                since = [
+                    write
+                    for write in owner_state.pending or ()
+                    if not any(write is one for one in (*plan.known, *kept)) and not write.is_same(plan)
+                ]
+                # Its write is applied: what else it was planned with is settled or not stored.
+                owner_state.pending = since or None
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -485,8 +492,8 @@ class Transaction:
                 applied.append(plan)
                 if kept:
                     plan.repository._stand_on(plan.owner, kept)
-            if kept and owner_state is not None:
-                owner_state.pending = kept
+            if kept and owner_state is not None:  # beside those cut meanwhile
+                owner_state.pending = [*kept, *(owner_state.pending or ())]
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).
@@ -527,6 +534,8 @@ class Transaction:
             # A plan may have no operations (a delete of an item that is not stored, unique
             # guards): it is only finalized.
             plans.append(planned)
+            state = planned.repository.schema.state(planned.owner) if planned.owner is not None else None
+            planned.known = list(state.pending or ()) if state is not None else []
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))

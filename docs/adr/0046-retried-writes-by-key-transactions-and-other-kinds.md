@@ -147,6 +147,14 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
   write on top, and a hook that counts or appends stored its change twice).
+* Tasks may share an instance. The answer of a write ends the pending writes that it was planned with, and
+  not one that was cut meanwhile: that one stays pending, or its call made again would apply it twice. (The first
+  version forgot it.) An answer that comes late may give the instance an older item. For a model with a version, values and version therefore stay together: a
+  put or save that is answered after another task's read or update leaves the instance as that made it, and behind its item. A write is made
+  on top of an earlier cut one only while the instance holds what it held when that one was made, or that one's own
+  item; otherwise it is a version conflict. The same call made again still settles. A `refresh()` reads again
+  (up to 10 times) when another task wrote the instance meanwhile, and what is assigned after it is compared with what it read. Of two updates
+  that were both cut and applied, only the later one can be recognized by the item: a token is for that.
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
   values it was called with (cheap) and copies, as its call ends, the value it was called with

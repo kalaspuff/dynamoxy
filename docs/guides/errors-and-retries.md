@@ -427,6 +427,12 @@ it will, so three things can happen without an error. A `version()` prevents the
   nothing about which state of the item you meant. Say that with a `condition=`, or delete an instance of a model
   with a `version()`.
 
+**Two tasks that write one instance at once** are two writers. Each write that was cut stays pending, but only the one
+that was stored last can be recognized: when both of two `update()` calls were cut and applied, the earlier one counts twice
+when it is made again. Give each a `token=`, write by key, or put both into one `update()`. An `update()`
+or `refresh()` of one task replaces what another assigned to the instance and did not save yet, and may be answered after that other task's `save()`.
+The next write of an instance with a `version()` is then refused with `VersionConflictError`; without a version it can store the older values again.
+
 A model whose items have several writers, or whose instances are written again after a timeout, should have a
 [`version()`](constraints-and-concurrency.md#optimistic-locking).
 
