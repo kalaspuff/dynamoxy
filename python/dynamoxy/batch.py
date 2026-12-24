@@ -217,7 +217,7 @@ class BatchWriter:
                         item, changes, _ = repository._prepare(instance, "batch")
                         request = (table, kind, item)
                         state = repository.schema.state(instance)
-                        reads = state.reads if state is not None else 0
+                        reads = state.reads if state is not None else None
                         finalizers.append((repository, instance, changes, item, "after_save", request, slot, reads))
                     else:
                         if hooks.has("before_delete", model):

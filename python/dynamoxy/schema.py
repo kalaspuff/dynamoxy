@@ -15,7 +15,6 @@ import copy
 import dataclasses
 import enum
 import functools
-import itertools
 import operator
 import os
 import re
@@ -807,10 +806,6 @@ class IndexSpec:
     throughput: Throughput | None = None
 
 
-#: Numbers the items that instances become by a read or an update (:attr:`ModelState.reads`).
-READS = itertools.count(1)
-
-
 @dataclass(slots=True)
 class ModelState:
     """What dynamoxy knows about an instance's stored copy, and where it is stored.
@@ -835,7 +830,7 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
-        reads: Which item of a read or an update the instance became last, a number of :data:`READS`: a write
+        reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
     """
 
@@ -847,7 +842,7 @@ class ModelState:
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
-    reads: int = 0  # copies and pickles start over
+    reads: object = None  # copies and pickles start over
 
     @property
     def loaded(self) -> bool:

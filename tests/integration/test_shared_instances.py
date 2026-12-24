@@ -397,6 +397,24 @@ async def test_a_save_after_a_refresh_stores_what_was_assigned_when_another_task
     assert (stored.views, stored.clicks) == (1, 1)
 
 
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("changed", [False, True])
+async def test_refreshes_at_once_read_once_each_and_leave_an_instance_that_can_be_saved(
+    client: dynamoxy.Client, changed: bool
+) -> None:
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    if changed:
+        await tallies.update(VersionedTally.tally_id.eq("t1"), VersionedTally.views.add(1))
+    with dynamoxy.collect() as usage:
+        await asyncio.gather(*(tallies.refresh(tally) for _ in range(12)))
+    assert len(usage.records) == 12
+    tally.clicks = 1
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (int(changed), 1)
+
+
 async def test_a_put_planned_again_after_a_refresh_does_not_give_its_version_to_what_was_read() -> None:
     class Named(VersionedTally, table="shared-named-tallies"):
         name: Attr[str] = field(unique=True)

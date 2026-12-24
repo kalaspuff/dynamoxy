@@ -129,7 +129,6 @@ from dynamoxy.query import (
 )
 from dynamoxy.schema import (
     _EMPTY_FACTORIES,
-    READS,
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
     FieldSpec,
@@ -990,11 +989,14 @@ class Repository[M]:
         pending = list(state.pending or ()) if state is not None else []
         reads = 0
         while True:
-            held = (state.stored, state.reads, state.pending) if state is not None else None
+            held = (state.stored, state.pending) if state is not None else (None, None)
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
-            # older, and older values must not replace what the instance holds. It is read again.
-            overtaken = state is not None and held != (state.stored, state.reads, state.pending)
+            # older, and older values must not replace what the instance holds. It is read again, unless the instance
+            # holds just what was read (another refresh()).
+            overtaken = state is not None and (
+                state.pending != held[1] or (state.stored != held[0] and state.stored != item)
+            )
             reads += 1
             if not overtaken or reads >= _REPLANS:
                 break
@@ -1059,7 +1061,7 @@ class Repository[M]:
         state = self.schema.state(instance)
         if state is not None:
             state.stored = dict(item)
-            state.reads = next(READS)
+            state.reads = object()
             state.repository = self
             state.partial, state.behind = None, False
             if self.schema._remade:
@@ -1796,7 +1798,7 @@ class Repository[M]:
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
-            planned_on = state.reads if state is not None else 0  # before any other await: with the values it stores
+            planned_on = state.reads if state is not None else None  # before any other await: with the values it stores
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
             write.owner, write.call = instance, ((), condition, False)
@@ -2148,7 +2150,7 @@ class Repository[M]:
         state = self.schema.state(instance)
         for write in pending:
             write.snapshot = values
-            write.planned_on = state.reads if state is not None else 0
+            write.planned_on = state.reads if state is not None else None
 
     def _copied_values(self, instance: M) -> dict[str, Any]:
         """Deep copies of the instance's field values, by name."""
@@ -2538,7 +2540,7 @@ class Repository[M]:
         if not changing and not standalone:
             raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
-        held_reads = state.reads if state is not None else 0
+        held_reads = state.reads if state is not None else None
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
                 f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
@@ -3413,7 +3415,7 @@ class Repository[M]:
         if own is not None:
             self._refuse_forgetting(own, "patch()")
         pending = list(state.pending or ()) if state is not None else []
-        held_reads = state.reads if state is not None else 0
+        held_reads = state.reads if state is not None else None
         version = schema.version_field
         expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
         called = _held_values(schema, own) if own is not None else {}
@@ -3489,7 +3491,7 @@ class Repository[M]:
         edit: Edit[M],
         called: dict[str, Any],
         call: tuple[dict[str, Any], Condition | None],
-        held_reads: int,
+        held_reads: object,
     ) -> None:
         """What a :meth:`patch` that raised leaves of its write on the instance ``own``.
 
@@ -4584,7 +4586,7 @@ class Repository[M]:
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
-            prepared[identity] = (instance, item, changes, state.reads if state is not None else 0)
+            prepared[identity] = (instance, item, changes, state.reads if state is not None else None)
         if not prepared:
             return
         left, output = await self._batch_write([("put", item) for _, item, _, _ in prepared.values()])
