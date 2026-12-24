@@ -1206,7 +1206,7 @@ class InvariantMachine(RuleBasedStateMachine):
         return "changes" if theirs else ""
 
     def is_own(self, step: Any, name: str, stored: Any) -> bool:
-        """Whether the instance of a step was given the ``stored`` value of a field, or a write of it may have left it."""
+        """Whether a step's instance was given the ``stored`` value of a field, or a write of it may have left it."""
         holding = self.holdings[id(step)]
         values = [holding.was[name]] if holding.base is not None else []
         found = [one for write in step.held.pending for one in (*write.made_on, write)] if step.held is not None else []
@@ -1232,13 +1232,6 @@ class InvariantMachine(RuleBasedStateMachine):
         steps = [step for step in operation.steps if step.instance is not None]
         for step, instance, snapshot in zip(steps, operation.instances, snapshots, strict=True):
             if self.snapshot(instance) == snapshot or (as_dict(instance) == snapshot[0] and not instance.is_loaded):
-                if (
-                    step.kind == "update"
-                    and self.cancel_answered
-                    and step.held is not None
-                    and not is_partial(instance)
-                ):
-                    step.held.behind = step.held.behind or "unread"
                 continue
             if step.kind == "delete":
                 assert not instance.is_loaded, f"{operation!r} cancelled: {instance!r} changed: {snapshot}"
