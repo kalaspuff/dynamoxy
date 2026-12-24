@@ -318,17 +318,14 @@ assert set((await devices.scan().all())[1]) == {"pk", "sk", "celsius"}
   (or as `str`):
 
 ```python
-class Seconds(dynamoxy.codecs.Codec[datetime]):
+class Seconds(dynamoxy.codecs.DateTimeCodec):
     """Times as ``2026-05-01T12:00:00Z``."""
 
+    def validate(self, value: object) -> datetime:
+        return super().validate(value).replace(microsecond=0)  # as a read returns it
+
     def encode(self, value: datetime) -> str:
-        return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def decode(self, value: object) -> datetime:
-        return datetime.fromisoformat(str(value))
-
-    def key_type(self) -> str:
-        return "S"
+        return str(super().encode(value))[:19] + "Z"
 
 
 class Alarm(dynamoxy.Model, table="devices", entity=dynamoxy.SortKeyPrefix("ALARM#"), write_ids=False):

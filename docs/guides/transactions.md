@@ -136,7 +136,7 @@ except dynamoxy.TransactionCanceledError as error:
   `"TransactionConflict"`, `"ValidationError"`, `"ThrottlingError"`, `"DuplicateItem"`, ...
 - `reason.operation` names the operation (`"create Order"`, `"check Coupon"`, `"put events"`).
 - `reason.index` is the position in the request, which holds the guard items of unique values
-  too; `reason.step` is the position of the `tx.*()` call that planned the operation (a guard's
+  too; `reason.step` is the position (from 0) of the `tx.*()` call that planned the operation (a guard's
   is its owner's), so match reasons to your calls by `step`.
 - `reason.item` is the stored item when a condition failed (`None` when no item has the key):
   a dict as DynamoDB holds it (attribute names, numbers as `int` or `Decimal`, timestamps as
