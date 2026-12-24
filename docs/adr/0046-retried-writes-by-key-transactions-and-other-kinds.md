@@ -137,7 +137,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   and tries again handles it, though nothing was sent. `create()`, which replaces nothing, and
   `update()` are not refused. Only a caller that was told that the write was applied leaves an
   instance behind: one that was cut stays pending, which is enough to settle it. An instance that
-  holds only the fields a projection read stays so until a write answers.
+  holds only the fields a projection read stays so until a write answers. The answer of a write that was planned
+  before the instance fell behind (`ModelState.fell`) does not end it: that write may be the older one. An update answered while
+  the instance is behind makes it fall behind anew, so that an older item, of a write or a `refresh()` under way, does not end it either.
   *Alternative*: a `save()` that reads the item first and puts the fields the application changed on
   top. It was built and taken out again: it needs to know what the instance was loaded with, through
   cut writes and hooks, and each case missed is a lost change, for a failure that is rare and whose
@@ -162,6 +164,21 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   different values, their order is unknown, and the instance is behind its item. `updated_at()`, the write id and rendered
   attributes do not count, as every update sets them. The late answer of a `save()` is not compared: without a version, a save and another write at once are
   two writers, of which the last one wins in the table as well.
+* What an update stores is only what it sets, so when a `put()` or `save()` finds a cut update applied, two kinds of values are put on top of the
+  item it left: those assigned since the update was called, and those assigned before it that differ from the item the instance was
+  read as. (The first version compared with the values at the call only: what was assigned before a cut update was dropped, and `save()`
+  answered as if it had stored it.) An update can also change a part of a value that was assigned or changed in place before it (a member of a map, an
+  element, an `add()` to a number): the instance shows one change, the item holds the other, and nothing tells what both make. The `save()` is
+  refused then, with nothing changed, until a `refresh()`. Merging them was not tried: it would need a rule for every action. With a version it is
+  also refused, as a conflict, when the instance was never loaded and holds assigned values: they were not made from the item that the update found. What a read or another task's answer gave the instance since is no change of the application's, and
+  is not put on top: it would take back what the update did. Without a version, nothing tells then whether the instance's values or the
+  item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
+  instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of
+  tasks that share instances, `run_shared` in `tests/hostile_workload.py`, found them.)
+* A cut write carries what the cut updates before it had set (`_WritePlan.settled`): the item shows only the last write, and a `save()`
+  that settles that one must not take the values that the instance still holds from before the others for changes. Whether an update that another
+  task made at the same time came before the last one, nothing tells, unless it was pending already when that one was planned: a `save()` that would
+  store an older value of what it set is refused. `tests/integration/test_every_sequence.py` compares all sequences of calls on one instance with a plain model of the item.
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
   values it was called with (cheap) and copies, as its call ends, the value it was called with

@@ -1031,6 +1031,10 @@ class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
             return True, self.operand.value
         return False, None
 
+    def replaces(self) -> bool:
+        """Whether the attribute's whole value is another one after it, whatever it was before."""
+        return len(self.path.elements) == 1 and (self.kind == "REMOVE" or self.literal()[0])
+
     def __repr__(self) -> str:
         builder = ExpressionBuilder(shows=True)
         return (

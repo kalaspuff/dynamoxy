@@ -709,7 +709,8 @@ Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, 
 nothing for `None` and empty sets). `remove()` of a field with a default stores no attribute, and
 the item reads back the default; fields without one refuse it. Numbers are checked against the field
 (`User.visits.increment(0.5)` raises `ValidationError`). Updates refresh the instance in place
-with the stored result, and re-render templated attributes whose fields change, `updated_at` and
+with the stored result, which replaces what was assigned and not saved (`user.name = "x"` before
+`users.update(user, ...)` is gone without an error: save first, or assign afterwards), and re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
 fields a key template uses. Keys can be stored keys or field values
 (`devices.update({"device_id": uuid}, ...)`).

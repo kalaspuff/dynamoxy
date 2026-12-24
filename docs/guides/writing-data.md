@@ -13,7 +13,8 @@
 | `delete_many(items_or_keys)` | removes each, as `delete()` | reports the items it could not delete (`ItemsNotDeletedError`) | many items of a model with unique fields |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
-and refresh the instance from DynamoDB's response.
+and refresh the instance from DynamoDB's response. An answered `update()` or `patch()` of an instance replaces what you assigned to it and did not save,
+without an error: `save()` first, or assign afterwards.
 
 A write of an instance that was loaded (read or written by dynamoxy) keeps what it was loaded
 with:

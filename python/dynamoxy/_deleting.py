@@ -19,7 +19,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.errors import (
     ConditionalCheckFailedError,
@@ -231,7 +231,9 @@ class DeleteMany:
                     job.error = repository._not_found(job.key, item, "does not exist")
                     continue
             try:
-                job.write = await repository._plan_delete(job.target, None, standalone=True, hooked=True, found=item)
+                # One that was not read, as its instance was loaded, may be so no more: another task wrote it meanwhile.
+                found = item if job.identity in unread else MISSING
+                job.write = await repository._plan_delete(job.target, None, standalone=True, hooked=True, found=found)
             except Exception as error:  # noqa: BLE001 - a hook changed the instance's key, say
                 job.error = error
                 continue
