@@ -53,8 +53,10 @@ uv run python scripts/probe_backends.py iam-policy --account <account-id>  # wha
 ```
 
 A run on AWS takes about 15 minutes and costs cents; its tables are named `dynamoxy-probe-*` and
-deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The runs are
-kept here: DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
+deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The scenarios
+on settled writes, tokens, edits, `delete_many()`, cursors and segments, Time to Live, single tables and
+the open questions below are newer than the runs on AWS: [the next one](#a-workload-that-checks-its-results)
+asks them. The runs are kept here: DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
 [run 2](probe-aws-eu-north-1-2026-10-31-run2.json) and [run 3](probe-aws-eu-north-1-2026-10-31-run3.json)),
 and on 2026-11-01 ([run 4](probe-aws-eu-north-1-2026-11-01.json), dynamoxy 0.4.0),
 [the in-memory backend](probe-memory.json), [MiniStack](probe-ministack-1.5.33.json) and
@@ -78,6 +80,49 @@ LocalStack fact reads differently through dynamoxy: giving an index capacity on 
 still gets an `InternalFailure` from LocalStack, which dynamoxy now settles as applied because the
 index already reads 1/1 (#215). DynamoDB Local lists the types of an `attribute_type` operand
 error in a different order on each start.
+
+The facts of [the in-memory backend](probe-memory.json) are those of today, and four of them read otherwise
+than in run 4 because dynamoxy changed: an item over 400 KB is an `ItemTooLargeError`, and a
+transaction of a model that names an item twice is refused before it is sent. [MiniStack
+1.6.4](probe-ministack-1.6.4.json) answered the new scenarios too.
+
+## A workload that checks its results
+
+Facts say what one call answers. [`scripts/probe_aws.py`](../../scripts/probe_aws.py) runs dynamoxy the way
+applications do and then checks what is stored, with what no emulator gives: transactions that conflict, a table
+that throttles, global indexes that lag, connections through a real network. One command runs all of it, the
+scenarios above included:
+
+```bash
+uv run python scripts/probe_aws.py plan                       # what it creates, and costs at most
+uv run python scripts/probe_aws.py iam-policy --account <account-id>
+AWS_PROFILE=<test-account-profile> uv run python scripts/probe_aws.py run --region eu-north-1
+uv run python scripts/probe_aws.py cleanup --region eu-north-1       # only after a run that was killed
+```
+
+It ends with one archive, `dynamoxy-probe-aws-<time>.tar.gz`, which holds no account ids, credentials or
+request ids:
+
+- `report.json`: the findings (none, if all is well), how the writes ended, retries and throttles by reason, how
+  long indexes lagged, latencies (p50, p99, p99.9) of `get`, `put`, a transaction and a query of 100 items, and how
+  connections ended over ten minutes;
+- `facts.json`: the answers to the scenarios, for `probe_backends.py compare`;
+- `journals/`: every write, from before it was sent to what its caller was told.
+
+Tasks in several processes write versioned, unversioned, unique and single-table items, many of them the same ones,
+items near 400 KB and transactions of 100 operations. Some calls are given up on, some processes reach DynamoDB
+through a proxy that cuts their TLS connections (`HostileTunnel` in `tests/hostile.py`), and others are killed.
+Each write adds its id to the item it writes, so the stored items say which writes they hold:
+[`probe_ledger.py`](../../scripts/probe_ledger.py) reports a write that was lost, applied twice, applied in
+part or reported as something else than it was, a unique value without exactly one owner and one guard, and versions that do
+not fit. A run is held to a budget of requests and bytes ([`probe_budget.py`](../../scripts/probe_budget.py)):
+a call that could exceed it is not sent.
+
+`--target memory` and `--target ministack --endpoint <url>` run the same against the in-memory backend, which gets
+conflicts, throttling and lost answers injected, and MiniStack. `--fast --workload 20 --steady 5` takes half a minute. After
+a change to how writes are planned or settled, undo a part of it and see that the run has findings: it
+does without the condition that names pending writes, without pending writes at all, without the condition on the
+unique values that a write replaces, and without the condition on a new guard.
 
 ## What DynamoDB answered
 
@@ -401,7 +446,8 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 
 ### Open questions
 
-Round 8 answered the questions that were open after round 7. What it left open, for a next round:
+Round 8 answered the questions that were open after round 7. What it left open, `scripts/probe_backends.py` asks
+(`throttled_token`, `tokens`, `tokens_by_the_clock`, `restore` and `batch_get`), in its next run on AWS:
 
 - whether a transaction cancelled for throttling keeps its token (nothing was throttled in round 8), and one
   cancelled with a `ValidationError` reason for something else than the table's key (an index key, an

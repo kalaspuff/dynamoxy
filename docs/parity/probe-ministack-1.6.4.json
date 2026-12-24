@@ -1,0 +1,726 @@
+{
+  "dynamoxy": "0.9.1",
+  "facts": {
+    "batch_get": {
+      "1_mib_and_1_and_a_small_item": {
+        "found_at_least": 5
+      },
+      "1_mib_and_a_small_item": {
+        "found_at_least": 5
+      },
+      "1_mib_less_1_and_a_small_item": {
+        "found_at_least": 5
+      },
+      "60_items_of_300_kb": {
+        "found": 60,
+        "left": 0,
+        "units": 2220.0
+      }
+    },
+    "constraints": {
+      "condition": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "create_existing": {
+        "code": "TransactionCanceledException",
+        "error": "ItemAlreadyExistsError",
+        "message": "Account already exists (see .key)"
+      },
+      "unique": {
+        "code": "TransactionCanceledException",
+        "error": "UniqueConstraintError",
+        "message": "Account.email: the value is already used by another item (see .value)"
+      }
+    },
+    "cursors": {
+      "plain_global": {
+        "found": 50,
+        "once": true
+      },
+      "plain_local": {
+        "found": 25,
+        "once": true
+      },
+      "plain_of_another_partition": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it continues a query of another partition (or of another table or index); give a cursor only to the query whose page returned it"
+      },
+      "plain_of_another_segment": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it continues segment 0 of a parallel scan of 2 segments, not segment 1 of 2; give a cursor only to the segment whose page returned it"
+      },
+      "plain_scan": {
+        "found": 50,
+        "once": true
+      },
+      "plain_segment": {
+        "once": true
+      },
+      "plain_table": {
+        "found": 25,
+        "once": true
+      },
+      "scan_of_5_segments": 50,
+      "scan_of_5_segments_items": 50,
+      "sealed_global": {
+        "found": 50,
+        "once": true
+      },
+      "sealed_local": {
+        "found": 25,
+        "once": true
+      },
+      "sealed_of_another_partition": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, and continue only the query, table, index, partition and scan segment whose page returned them)"
+      },
+      "sealed_of_another_segment": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, and continue only the query, table, index, partition and scan segment whose page returned them)"
+      },
+      "sealed_scan": {
+        "found": 50,
+        "once": true
+      },
+      "sealed_segment": {
+        "once": true
+      },
+      "sealed_table": {
+        "found": 25,
+        "once": true
+      }
+    },
+    "delete_many": {
+      "by_key": {
+        "ok": 2
+      },
+      "items_and_guards_left": 0,
+      "left": {
+        "deleted": 59,
+        "failed": [
+          [
+            "d07",
+            "VersionConflictError"
+          ]
+        ],
+        "stopped": false
+      },
+      "unique": true
+    },
+    "edits": {
+      "changes": {
+        "ok": "Ida"
+      },
+      "changes_keeps_theirs": true,
+      "patch": {
+        "ok": "Eva"
+      },
+      "patch_condition": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "patch_missing": {
+        "error": "ItemNotFoundError",
+        "message": "Player does not exist (see .key)"
+      },
+      "rewrite": {
+        "ok": [
+          30,
+          0
+        ]
+      },
+      "rewritten": [
+        30,
+        30635
+      ]
+    },
+    "expressions": {
+      "attribute_type_path_filter": {
+        "ok": 1
+      },
+      "attribute_type_path_update": {
+        "ok": true
+      },
+      "dash_placeholder_put": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "1 validation error detected: Invalid ConditionExpression: An expression attribute name used in the document path is not defined; attribute name: #a"
+      },
+      "dash_placeholder_unused": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Value provided in ExpressionAttributeNames unused in expressions: keys: {#a-b}"
+      },
+      "dash_placeholder_used": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid ProjectionExpression: An expression attribute name used in the document path is not defined; attribute name: #a"
+      },
+      "get_missing_table": {
+        "code": "ResourceNotFoundException",
+        "error": "ResourceNotFoundError",
+        "message": "Requested resource not found"
+      },
+      "item_name_65535": {
+        "ok": true
+      },
+      "item_name_65536": {
+        "ok": true
+      },
+      "map_key_65536": {
+        "ok": true
+      },
+      "name_placeholder_255": {
+        "ok": true
+      },
+      "name_placeholder_256": {
+        "ok": true
+      },
+      "placeholder_name_65535": {
+        "ok": true
+      },
+      "placeholder_name_65536": {
+        "ok": true
+      },
+      "read_transaction_missing_table": {
+        "code": "ResourceNotFoundException",
+        "error": "ResourceNotFoundError",
+        "message": "Requested resource not found: Table: missing not found"
+      },
+      "reserved_word_get": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid ProjectionExpression: Attribute name is a reserved keyword; reserved keyword: status"
+      },
+      "reserved_word_put": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: status"
+      },
+      "transact_get_missing_table": {
+        "code": "ResourceNotFoundException",
+        "error": "ResourceNotFoundError",
+        "message": "Requested resource not found"
+      }
+    },
+    "index_reads": {
+      "gsi_query_projection": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Global secondary index gsi does not project [note, secret, m]"
+      },
+      "gsi_scan_filter_default": {
+        "ok": 0
+      },
+      "lsi_query_filter_ALL_ATTRIBUTES": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Secondary index lsi does not project one or more filter attributes: [secret]"
+      },
+      "lsi_query_filter_COUNT": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Secondary index lsi does not project one or more filter attributes: [secret]"
+      },
+      "lsi_query_filter_default": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Secondary index lsi does not project one or more filter attributes: [secret]"
+      },
+      "lsi_query_filter_order": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Secondary index lsi does not project one or more filter attributes: [note, m, secret]"
+      },
+      "lsi_query_filter_with_held": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Secondary index lsi does not project one or more filter attributes: [secret]"
+      },
+      "lsi_query_projection": {
+        "ok": [
+          {
+            "pk": "a",
+            "secret": "s"
+          }
+        ]
+      },
+      "lsi_scan_filter_ALL_ATTRIBUTES": {
+        "ok": 1
+      },
+      "lsi_scan_filter_default": {
+        "ok": 0
+      },
+      "lsi_scan_filter_pk_secret": {
+        "ok": 1
+      }
+    },
+    "partiql": {
+      "batch_insert_existing": {
+        "ok": [
+          null,
+          "DuplicateItem"
+        ]
+      },
+      "insert_existing": {
+        "code": "DuplicateItemException",
+        "error": "DuplicateItemError",
+        "message": "Duplicate primary key exists in table"
+      },
+      "select_page": {
+        "ok": {
+          "items": 2,
+          "last": null,
+          "next": true
+        }
+      },
+      "transaction_insert_existing": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [None, DuplicateItemException]",
+        "reasons": [
+          [
+            "None",
+            null
+          ],
+          [
+            "DuplicateItem",
+            "Duplicate primary key exists in table"
+          ]
+        ]
+      }
+    },
+    "restore": {
+      "holds_the_item_from_before": true,
+      "latest_restorable_is_behind": true,
+      "restore_to_now": {
+        "ok": true
+      },
+      "writes_of_two_minutes_missing": []
+    },
+    "settling": {
+      "cut-create_again": {
+        "ok": true
+      },
+      "cut-create_holds": 1,
+      "cut-delete_again": {
+        "ok": true
+      },
+      "cut-delete_holds": null,
+      "cut-save_again": {
+        "ok": true
+      },
+      "cut-save_holds": 2,
+      "cut-transaction_holds": 2,
+      "cut-transaction_then_save": {
+        "ok": true
+      },
+      "cut-update_again": {
+        "ok": true
+      },
+      "cut-update_holds": 2,
+      "cut-update_token_again": {
+        "ok": true
+      },
+      "cut-update_token_holds": 2,
+      "cut_unique_create_again": {
+        "ok": true
+      },
+      "cut_unique_save_then_another": {
+        "ok": true
+      },
+      "lost-create": {
+        "ok": true
+      },
+      "lost-create_holds": 1,
+      "lost-delete": {
+        "error": "WriteOutcomeUnknownError",
+        "message": "the answer was lost"
+      },
+      "lost-delete_holds": null,
+      "lost-save": {
+        "ok": true
+      },
+      "lost-save_holds": 2,
+      "lost-transaction": {
+        "ok": true
+      },
+      "lost-transaction_holds": 2,
+      "lost-update": {
+        "ok": true
+      },
+      "lost-update_holds": 2,
+      "lost-update_token": {
+        "ok": true
+      },
+      "lost-update_token_holds": 2,
+      "unique_after_cut_writes": [
+        true,
+        1,
+        1
+      ]
+    },
+    "single_table": {
+      "collection": [
+        "Invoice",
+        "Invoice",
+        "Invoice",
+        "Tenant"
+      ],
+      "from_the_index": [
+        "001"
+      ],
+      "transact_get": {
+        "ok": [
+          "Tenant",
+          "Invoice"
+        ]
+      },
+      "update": {
+        "ok": "001"
+      }
+    },
+    "sizes": {
+      "local_index_put_204800": {
+        "ok": true
+      },
+      "local_index_put_204801": {
+        "ok": true
+      },
+      "local_index_transaction_put": {
+        "ok": true
+      },
+      "local_index_update": {
+        "ok": true
+      },
+      "payload_puts_11": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_10": {
+        "ok": true
+      },
+      "payload_updates_11": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_and": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_attribute_type": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_begins_with": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_between": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_compare": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_compare_longer_value": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_compare_paths": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_compare_size": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_contains": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_exists_long": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_exists_nested": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_exists_pk": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_in": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_not": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_not_equal": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_condition_or": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_longer_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_plus_check": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_plus_delete": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "payload_updates_plus_put_with_condition": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction request exceeds the 4MB transaction size limit"
+      },
+      "transact_get_10": {
+        "ok": 10
+      },
+      "transact_get_11": {
+        "ok": 11
+      },
+      "update_charge_over_400kb": {
+        "ok": true
+      }
+    },
+    "table_settings": {
+      "capacity_get": 1.0,
+      "capacity_put": 3.0,
+      "metrics_batch": [
+        [
+          0.0,
+          1.0
+        ]
+      ],
+      "metrics_put": [
+        [
+          0.0,
+          1.0
+        ]
+      ],
+      "metrics_transaction": [
+        [
+          0.0,
+          1.0
+        ]
+      ],
+      "ttl_after_created_again": "DISABLED"
+    },
+    "tables": {
+      "index_capacity_on_demand": [
+        0,
+        0
+      ],
+      "index_capacity_on_on_demand": {
+        "ok": true
+      },
+      "index_while_creating": {
+        "ok": true
+      },
+      "index_without_capacity_on_provisioned": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: Both ReadCapacityUnits and WriteCapacityUnits must be specified for index: gsi2"
+      },
+      "on_demand_again": {
+        "ok": true
+      },
+      "provisioned": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The provisioned throughput for the table will not change. The requested value equals the current value."
+      },
+      "provisioned_without_index_capacity": {
+        "ok": true
+      },
+      "second_index_while_creating": {
+        "ok": true
+      },
+      "ttl_while_creating": {
+        "ok": true
+      }
+    },
+    "throttled_token": {},
+    "time_to_live": {
+      "after_ensure_tables": [
+        "ENABLED",
+        "expires_at"
+      ],
+      "disabled_at_once": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "cannot disable TTL of sessions: its TTL was changed less than an hour ago, and DynamoDB allows one change of a table's TTL an hour; try again later (DynamoDB: Time to live has been modified multiple times within a fixed interval)"
+      },
+      "enabled_for_another_attribute": {
+        "error": "ValidationError",
+        "message": "TTL of sessions is enabled on 'expires_at'; disable it before using 'other'"
+      },
+      "ensure_tables_again": {
+        "ok": []
+      },
+      "stored_as_whole_seconds": true
+    },
+    "tokens": {
+      "another_write_after_applied": {
+        "ok": true
+      },
+      "another_write_after_refused": {
+        "ok": true
+      },
+      "balance": 8,
+      "fresh_instance_same_token": {
+        "ok": true
+      },
+      "reason_index_key": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_index_key_then_another": {
+        "ok": true
+      },
+      "reason_index_key_then_the_first": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "reason_operand": {
+        "ok": true
+      },
+      "reason_operand_then_another": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "reason_operand_then_the_first": {
+        "ok": true
+      },
+      "refused": {
+        "code": "TransactionCanceledException",
+        "error": "ConditionalCheckFailedError",
+        "message": "Wallet: the condition of update failed (see .key)"
+      },
+      "stale_instance": {
+        "code": "TransactionCanceledException",
+        "error": "VersionConflictError",
+        "message": "Wallet changed since it was loaded: stored version <token>, expected version <token> (see .key)"
+      }
+    },
+    "tokens_by_the_clock": {
+      "alone_another_at_690s": {
+        "ok": true
+      },
+      "alone_refused_at_0s": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
+        "reasons": [
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ]
+        ]
+      },
+      "asked_another_at_300s": {
+        "ok": true
+      },
+      "asked_another_at_690s": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "asked_refused_at_0s": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
+        "reasons": [
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ]
+        ]
+      }
+    },
+    "transactions": {
+      "one_item_twice": {
+        "error": "ValidationError",
+        "message": "the transaction writes one Wallet item twice (step 1 (update Wallet) and step 2 (check Wallet)), and DynamoDB allows one operation per item in a transaction: write them in separate transactions"
+      },
+      "planned_again_with_token": 10,
+      "reasons": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed, None, ConditionalCheckFailed]",
+        "reasons": [
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ],
+          [
+            "None",
+            null
+          ],
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ]
+        ]
+      }
+    },
+    "versions": {
+      "save_after_delete_and_create": {
+        "code": "ConditionalCheckFailedException",
+        "error": "VersionConflictError",
+        "message": "Player changed since it was loaded: stored version <token>, expected version <token> (see .key)"
+      },
+      "save_after_put": {
+        "code": "ConditionalCheckFailedException",
+        "error": "VersionConflictError",
+        "message": "Player changed since it was loaded: stored version <token>, expected version <token> (see .key)"
+      }
+    }
+  },
+  "target": "ministack"
+}

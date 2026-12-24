@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import importlib
 import importlib.util
 import json
 import os
@@ -239,10 +240,12 @@ def test_benchmark_against_the_emulator(emulator_endpoint: str) -> None:
     assert "Cold start, from the first import to the first item: dynamoxy " in benchmark("cold-start", *options)
 
 
-def test_probe_backends_runs_on_the_memory_backend(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    # Models declared in the script register their tables: load it once per process.
-    probe = sys.modules.get("scripts_probe_backends") or load("probe_backends")
-    sys.modules["scripts_probe_backends"] = probe
+def test_probe_backends_runs_on_the_memory_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # By its own name, which probe_aws.py imports too: a model's table is registered once per process.
+    monkeypatch.syspath_prepend(SCRIPTS)
+    probe = importlib.import_module("probe_backends")
     out = tmp_path / "probe-memory.json"
     assert probe.main(["run", "--target", "memory", "--only", "versions", "index_reads", "--out", str(out)]) == 0
     facts = json.loads(out.read_text())["facts"]
