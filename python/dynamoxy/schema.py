@@ -809,6 +809,10 @@ class IndexSpec:
     throughput: Throughput | None = None
 
 
+#: Of ``ModelState.behind``, and in pickles: an earlier version, which knows ``True`` only, takes it for that.
+ASTRAY = 2
+
+
 @dataclass(slots=True)
 class ModelState:
     """What dynamoxy knows about an instance's stored copy, and where it is stored.
@@ -842,9 +846,8 @@ class ModelState:
             that may have been applied, and updates that were answered, and whose item could not be read.
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
-            or a write answers with its item (ADR 0066).
-        astray: Why it is behind: the item is known, but a change on top was not made from it, and would undo what
-            another writer stored. No write ends that as long as such changes are left.
+            or a write answers with its item (ADR 0066). ``ASTRAY``: the item is known, but a change on top was not made
+            from it, and would undo what another writer stored. No write ends that as long as such changes are left.
         fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0066).
@@ -861,7 +864,7 @@ class ModelState:
     partial: dict[str, Any] | None = None
     pending: list[Any] | None = None  # copies and pickles leave it out
     given: tuple[dict[str, Any], dict[str, Any]] | None = None
-    behind: bool = False
+    behind: bool | int = False
     reads: object = None  # copies and pickles start over
     sets: dict[str, object] | None = None  # as reads
     puts: int = 0  # as reads, and so are the two below
@@ -872,7 +875,6 @@ class ModelState:
     read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
     loose: list[Any] | None = None  # as reads
-    astray: bool = False
 
     @property
     def loaded(self) -> bool:
@@ -881,8 +883,8 @@ class ModelState:
 
     @property
     def is_astray(self) -> bool:
-        """Whether the instance is behind as :attr:`astray` says (of a pickle, ``behind`` says it)."""
-        return self.behind and (self.astray or self.behind is not True)
+        """Whether the instance is :attr:`behind` as its changes were not made from its item."""
+        return self.behind == ASTRAY
 
     def forget(self) -> None:
         """The stored item is no longer the one that was read last, and what it is now is not known."""
@@ -909,7 +911,7 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, given=self.given, behind=self.behind)
-        copied.forgotten, copied.read, copied.astray = self._left_out(), self.read, self.astray
+        copied.forgotten, copied.read = self._left_out(), self.read
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any]] | None:
@@ -925,16 +927,13 @@ class ModelState:
             behind=self.behind,
             forgotten=copy.deepcopy(self._left_out(), memo),
             read=self.read,
-            astray=self.astray,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
         # dynamoxy 0.9 and later read it. Without a stored item, `given` names the last one (`last`).
         last = self.last
         given = self.given if self.stored is not None or last is None else (last, self.gave())
-        # An earlier version, which has no `astray`, reads 2 as behind too.
-        behind = 2 if self.is_astray else self.behind
-        return ModelState, (self.stored, None, self.partial, None, given, behind)
+        return ModelState, (self.stored, None, self.partial, None, given, self.behind)
 
 
 class ModelAdapter(Protocol):

@@ -221,7 +221,7 @@ class Edit[M]:
             return
         mine = self.repository.shares_table(state.repository)
         self.left = state.stored if mine and state.stored is not same.before and not state.behind else None
-        self.written = same.written or self.left is not None or (mine and state.behind)
+        self.written = same.written or self.left is not None or (mine and bool(state.behind))
 
     async def _read_what_save_wrote(self, key: dict[str, Any]) -> None:
         """Reads the item that an overridden ``save()`` left, if it wrote it.

@@ -129,6 +129,7 @@ from dynamoxy.query import (
 )
 from dynamoxy.schema import (
     _EMPTY_FACTORIES,
+    ASTRAY,
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
     FieldSpec,
@@ -2899,12 +2900,11 @@ class Repository[M]:
         Its caller knows that it was applied: one that was cut stays pending, and settles by that.
         Until the instance is read again or a write answers with its item, it refuses the writes of
         the whole of it (:meth:`_refuse_partial`), which would take that write back; one that
-        holds only the fields a projection read refuses them already. ``astray``: ``ModelState.astray``.
+        holds only the fields a projection read refuses them already. ``astray``: ``ASTRAY`` of ``ModelState.behind``.
         """
         state = self.schema.state(instance)
         if state is not None and not state.partial:
-            state.astray = astray or state.is_astray
-            state.behind, state.fell = True, object()
+            state.behind, state.fell = ASTRAY if astray or state.is_astray else True, object()
 
     def _leave_unread(self, instance: M, basis: _Basis) -> None:
         """Notes that the write of ``basis`` was answered, and that its item could not be read or did not load.

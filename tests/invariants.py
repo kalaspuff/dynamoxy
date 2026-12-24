@@ -144,7 +144,7 @@ def is_partial(instance: Any) -> bool:
 def is_behind(instance: Any) -> bool:
     """Whether ``instance`` says that it must be read again before it is saved: :attr:`Held.behind` says why."""
     state = dynamoxy.schema_of(type(instance)).state(instance) if instance is not None else None
-    return state is not None and state.behind
+    return state is not None and bool(state.behind)
 
 
 def loaded_item(instance: Any) -> dict[str, Any] | None:

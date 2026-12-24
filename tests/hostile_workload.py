@@ -1216,7 +1216,7 @@ class JournalActor(Actor):
         self.cuts.call = entry
         cut = any(self.pending[number] for number in entry.items)
         states = [self.repository.schema.state(self.items[number]) for number in entry.items]
-        behind = [state is not None and state.behind for state in states]
+        behind = [state is not None and bool(state.behind) for state in states]
         # Refused before it is sent: a write of the whole of an item whose instance is behind it.
         whole = [saves] + ["a save" not in entry.kind and saves] * (len(behind) - 1)
         refused = any(one and all_of_it for one, all_of_it in zip(behind, whole, strict=True))
@@ -1258,7 +1258,7 @@ class JournalActor(Actor):
                 for number in entry.items:
                     self.pending[number] += 1
                     state = self.repository.schema.state(self.items[number])
-                    self.unread[number] |= made or (state is not None and state.behind)
+                    self.unread[number] |= made or (state is not None and bool(state.behind))
             elif isinstance(outcome, Unknown):
                 self.repeat = entry
                 if entry.token is not None and entry not in self.tokens:
@@ -1282,7 +1282,7 @@ class JournalActor(Actor):
                 if entry.name not in self.logs[number]:
                     self.problem(f"{entry.kind} {entry.name} did not reach item {number} when it was made again")
                 state = self.repository.schema.state(self.items[number])
-                self.unread[number] |= state is not None and state.behind
+                self.unread[number] |= state is not None and bool(state.behind)
             self.repeat = later
             return
         for position, number in enumerate(entry.items):
