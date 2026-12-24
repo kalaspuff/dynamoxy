@@ -545,6 +545,8 @@ class Transaction:
             state = planned.repository.schema.state(planned.owner) if planned.owner is not None else None
             if planned.known is None:  # else as it was planned, before what it read
                 planned.known = list(state.pending or ()) if state is not None else []
+            if self.token is not None and planned.basis is not None:  # DynamoDB may answer for an earlier attempt
+                planned.basis = planned.basis.after(one for one in planned.known if one.is_same(planned))
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))

@@ -301,6 +301,15 @@ class _Basis:
         basis.settled = settled
         return basis
 
+    def after(self, attempts: Iterable[_WritePlan]) -> _Basis:
+        """This basis for a repeat of cut ``attempts`` with its token: what one of them was made on is stored."""
+        settled = list(self.settled)
+        for attempt in attempts:
+            basis = attempt.basis
+            if basis is not None and basis.reads is self.reads:
+                settled += (one for one in basis.settled if not any(one is known for known in settled))
+        return self if len(settled) == len(self.settled) else self.on(tuple(settled))
+
     def keep(self) -> None:
         """Copies :attr:`values`, as the write stays pending: a value that changes in place from now on is a change."""
         if self.values is not None:
