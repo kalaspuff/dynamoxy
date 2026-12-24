@@ -221,8 +221,11 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   an idempotent `UPDATE` with one of them again after a lost answer, where it raised `WriteOutcomeUnknownError`.
 - The in-memory backend refuses `BETWEEN` with bounds of two types in every expression, as DynamoDB does, and reports the item collection of a delete
   that finds no item, and each collection once.
-- A dict that another thread changes while it is converted is written as it was when its conversion began. Members
-  could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
+- The first use of a model by several threads at once no longer fails with `RuntimeError: dictionary changed size during iteration`, on ordinary
+  Python as on free-threaded builds.
+- A dict, set or list given to `client.table()` that another thread changes while it is converted is written as it was at one moment. Members
+  could be left out, repeated or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch. This
+  holds without a GIL too.
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.

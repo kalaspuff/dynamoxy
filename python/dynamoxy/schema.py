@@ -995,6 +995,7 @@ _REGISTRY: dict[tuple[str, str], type[Any]] = {}
 _TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
 #: Guards _REGISTRY, _TYPE_ATTRIBUTES, _PREFIXES and _registrations: models may be declared in one
 #: thread while another reads (free-threaded Python runs them at once). Readers iterate snapshots.
+#: Also decides which schema of a model stays when several threads use the model first at once.
 _REGISTRY_LOCK = threading.Lock()
 #: Counts the registrations of models: what depends on the other models of a table (what they
 #: claim of the items of a model without an entity, see :meth:`ModelSchema.rest_claims`) is
@@ -2991,6 +2992,22 @@ class _KnownValues(dict[str, Any]):
         return super().__contains__(key)
 
 
+def _build_schema(builder: Callable[[], ModelSchema]) -> ModelSchema:
+    """The schema that ``builder`` makes, also when other threads use the model's classes for the first time too.
+
+    A build reads the classes' members, and :func:`typing.get_type_hints` does so without a copy. Without a GIL
+    another thread can store the schema of the model, or of a base, in the middle of that. Each class gets its
+    schema once, so a few more attempts are enough; any other error is raised again by them.
+    """
+    for _ in range(4):
+        try:
+            return builder()
+        except RuntimeError as error:  # "dictionary changed size during iteration"
+            if type(error) is not RuntimeError:  # a RecursionError
+                raise
+    return builder()
+
+
 def schema_of(model: type[Any]) -> ModelSchema:
     """The schema of a model class (built on first use, then cached).
 
@@ -3005,12 +3022,15 @@ def schema_of(model: type[Any]) -> ModelSchema:
         if any(base.__name__ == "BaseModel" and base.__module__.startswith("pydantic") for base in model.__mro__):
             from dynamoxy._pydantic import build_plain_schema
 
-            schema = build_plain_schema(model)
+            builder = functools.partial(build_plain_schema, model)
         else:
             raise TypeError(f"{model!r} is not a dynamoxy model (subclass dynamoxy.Model or dynamoxy.PydanticModel)")
-    else:
-        schema = builder()
-    type.__setattr__(model, "__dynamoxy_schema__", schema)
+    schema = _build_schema(builder)
+    with _REGISTRY_LOCK:  # not held while a schema is built: that runs code of the application (annotations)
+        existing = model.__dict__.get("__dynamoxy_schema__")
+        if existing is not None:
+            return existing  # of another thread, whose first use came at the same time
+        type.__setattr__(model, "__dynamoxy_schema__", schema)
     return schema
 
 
@@ -3269,8 +3289,9 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
     # Every attribute name, base classes first; the most derived definition wins (like lookup).
     # The library's own base classes declare no hooks: only names that models define are looked
     # up (a model that redefines one of their names still has it in its own namespace).
+    # Copies: another thread's first use of the model adds the schema to the class meanwhile.
     names = dict.fromkeys(
-        name for klass in reversed(model.__mro__) if klass not in LIBRARY_BASES for name in vars(klass)
+        name for klass in reversed(model.__mro__) if klass not in LIBRARY_BASES for name in vars(klass).copy()
     )
     for name in names:
         value = inspect.getattr_static(model, name)
