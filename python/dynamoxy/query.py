@@ -1315,6 +1315,7 @@ class _Reader[T]:
         start = self._first_start()
         growth = 1
         ahead = _ReadAhead(self, start, remaining, self._prefetch) if self._prefetch else None
+        cancelled = False
         try:
             while True:
                 request = self._request_limit(remaining, growth)
@@ -1342,9 +1343,12 @@ class _Reader[T]:
                 if len(page.items) < page.scanned_count:
                     growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
                 start = page.last_evaluated_key
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             if ahead is not None:
-                await ahead.close()
+                await ahead.close(cancelled=cancelled)
 
     async def __aiter__(self) -> AsyncGenerator[T]:
         if self._segments is not None:
@@ -1446,6 +1450,7 @@ class _Reader[T]:
         remaining = self._limit
         finished = 0
         complete = False  # the scan reached its limit
+        cancelled = False
         try:
             while finished < workers:
                 kind, value = await queue.get()
@@ -1462,10 +1467,13 @@ class _Reader[T]:
                             return
                         # With a handler, the segments end by themselves (the limit is claimed):
                         # returning would cancel a handler another segment is running.
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             stopping = True
             for task in tasks:
-                cancel_unneeded(task)
+                cancel_unneeded(task, cancelled=cancelled)
             await asyncio.gather(*tasks, return_exceptions=True)
             # The other segments filled the limit after a segment met an error or a cancellation
             # that is not this reader's: raise it rather than drop it, as a read without
@@ -1545,11 +1553,15 @@ class _Reader[T]:
 
             loop = asyncio.get_running_loop()
             counters = [loop.create_task(counter()) for _ in range(min(total_segments, self._concurrency))]
+            cancelled = False
             try:
                 await asyncio.gather(*counters)  # the first error itself, as iterating raises it
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
                 for task in counters:
-                    cancel_unneeded(task)
+                    cancel_unneeded(task, cancelled=cancelled)
                 await asyncio.gather(*counters, return_exceptions=True)
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
@@ -1669,10 +1681,10 @@ class _ReadAhead:
             raise value
         return None
 
-    async def close(self) -> None:
-        """Cancels the requests ahead."""
+    async def close(self, *, cancelled: bool = False) -> None:
+        """Cancels the requests ahead (``cancelled``: as their reader was)."""
         self._closing = True
-        cancel_unneeded(self._task)
+        cancel_unneeded(self._task, cancelled=cancelled)
         await asyncio.gather(self._task, return_exceptions=True)
 
 

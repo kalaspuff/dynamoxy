@@ -269,7 +269,10 @@ async def test_requests_that_a_read_no_longer_needs_are_no_errors(otel: Telemetr
                         await read()
             else:
                 async with asyncio.timeout(5):
-                    await read()
+                    try:
+                        raise asyncio.CancelledError
+                    except asyncio.CancelledError:  # in the cleanup of a cancelled caller, too
+                        await read()
         assert (usage.errors > 0) is cancelled
     assert any("error.type" in (span.attributes or {}) for span in otel.finished()) is cancelled
 

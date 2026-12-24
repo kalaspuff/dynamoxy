@@ -147,12 +147,13 @@ def seconds(
 _NOT_NEEDED = "dynamoxy needs no answer to this request any more"
 
 
-def cancel_unneeded(task: asyncio.Task[Any]) -> None:
-    """Cancels a background request of a read that ends, in its ``finally``.
+def cancel_unneeded(task: asyncio.Task[Any], *, cancelled: bool) -> None:
+    """Cancels a background request of a read that ends.
 
-    When the read ends because its caller was cancelled, so was the request, and it is reported as such.
+    When the read ends because it was ``cancelled`` itself, so was the request, and it is reported as such. The
+    read notes that: ``sys.exception()`` may be one that its caller handles, in a cleanup.
     """
-    task.cancel(None if isinstance(sys.exception(), asyncio.CancelledError) else _NOT_NEEDED)
+    task.cancel(None if cancelled else _NOT_NEEDED)
 
 
 def was_unneeded(error: asyncio.CancelledError) -> bool:
