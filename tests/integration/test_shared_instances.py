@@ -1124,28 +1124,103 @@ async def test_a_repeated_commit_cut_as_it_looks_for_the_first_is_settled_by_the
     assert (stored.name, stored.clicks) == ("Ada L.", 1)
 
 
+@pytest.mark.parametrize("alone", [True, False], ids=["update", "transaction"])
+async def test_a_repeat_with_a_forgotten_token_cut_as_it_looks_is_settled_by_the_next_save(alone: bool) -> None:
+    """DynamoDB forgot the token, and the item that holds its id says that the first was applied."""
+    async with testing.memory_client(tables=(Tally,)) as client:
+        tallies = client.model(Tally)
+        await tallies.create(Tally(tally_id="t1"))
+        tally, other = [await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True) for _ in range(2)]
+
+        async def write(instance: Tally) -> None:
+            if alone:
+                await tallies.update(instance, Tally.clicks.add(1), token="again")
+                return
+            async with client.transaction(token="again") as tx:
+                tx.update(instance, Tally.clicks.add(1))
+
+        async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation in {"GetItem", "BatchGetItem"}:
+                raise asyncio.CancelledError
+            return await call_next(request)
+
+        testing.set_time(client, 1_000_000)
+        await write(other)
+        testing.advance_time(client, 11 * 60)
+        remove = client.use(middleware)
+        with pytest.raises(asyncio.CancelledError):
+            await write(tally)
+        remove()
+        tally.views = 3
+        await tallies.save(tally)
+        stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+        assert (stored.clicks, stored.views) == (1, 3)
+
+
 @pytest.mark.usefixtures("tables")
-async def test_an_instance_behind_stays_so_when_an_earlier_update_is_answered(client: dynamoxy.Client) -> None:
+@pytest.mark.parametrize("whole", ["save", "put"])
+async def test_a_save_after_a_cut_upsert_that_created_the_item_is_made(client: dynamoxy.Client, whole: str) -> None:
+    """The item was made of the values of the new instance: nobody else's are replaced."""
+    tallies = client.model(VersionedTally)
+    tally = VersionedTally(tally_id="t1", clicks=16)
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.views.add(1), upsert=True)
+    remove()
+    await getattr(tallies, whole)(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 16)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("earlier", ["update", "save", "put", "patch", "batch_put", "batch_writer", "transaction"])
+async def test_an_instance_behind_stays_so_when_an_earlier_write_is_answered(
+    client: dynamoxy.Client, earlier: str
+) -> None:
     """The answer holds nothing of the write whose item was not read back: a save() of it undid that write."""
     tallies = client.model(Tally)
     tally = await tallies.create(Tally(tally_id="t1"))
     applied, answer = asyncio.Event(), asyncio.Event()
 
+    async def write() -> None:
+        match earlier:
+            case "update":
+                await tallies.update(tally, Tally.clicks.add(1))
+            case "patch":
+                await tallies.patch(tally, {"clicks": 1}, fields=[Tally.clicks])
+            case "batch_put":
+                await tallies.batch_put([tally])
+            case "batch_writer":
+                async with client.batch_writer() as batch:
+                    await batch.put(tally)
+            case "transaction":
+                async with client.transaction() as tx:
+                    tx.save(tally)
+            case _:
+                await getattr(tallies, earlier)(tally)
+
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        if request.operation == "GetItem":
+        if request.operation == "GetItem" and applied.is_set():
             raise dynamoxy.ThrottlingError("slow down")
         response = await call_next(request)
-        if request.operation == "UpdateItem":
+        if not applied.is_set() and request.operation != "GetItem":
             applied.set()
             await answer.wait()
         return response
 
     remove = client.use(middleware)
-    updating = asyncio.ensure_future(tallies.update(tally, Tally.clicks.add(1)))
-    await applied.wait()
+    if earlier not in {"update", "patch"}:
+        tally.clicks = 1
+    writing = asyncio.ensure_future(write())
+    await asyncio.wait_for(applied.wait(), 10)
     await by_transaction(client, tallies, tally)
     answer.set()
-    await updating
+    await writing
     remove()
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await tallies.save(tally)

@@ -414,7 +414,11 @@ class Transaction:
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
                 # knows: an item still holds the id the token derived for it (ADR 0046).
-                settled = await self._settled_items(error, plans, read=False)
+                try:
+                    settled = await self._settled_items(error, plans, read=False)
+                except BaseException:  # cut or failed as it looked: the earlier one was applied
+                    self._keep_pending(plans)
+                    raise
             except IdempotentParameterMismatchError as error:
                 if self.token is None:
                     raise

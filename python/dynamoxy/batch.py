@@ -58,6 +58,7 @@ class _Write:
     """A queued put or delete, as it will be sent."""
 
     __slots__ = (
+        "fell",
         "held",
         "identity",
         "instance",
@@ -83,6 +84,7 @@ class _Write:
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
         self.reads: Any = None  # ModelState.reads when it was queued
+        self.fell: object = None  # ModelState.fell then
         self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
@@ -91,7 +93,7 @@ class _Write:
         self.repository, self.instance = repository, instance
         if state is not None:
             state.puts += self.kind == "put"
-            self.reads, self.number = state.reads, state.puts
+            self.reads, self.fell, self.number = state.reads, state.fell, state.puts
         return self
 
     @property
@@ -147,7 +149,7 @@ class _Write:
         if state is not None:
             state.note_write(self.item, self.number - (self.kind == "put"))  # the puts before it are older
         if self.kind == "put":
-            repository._apply(instance, values, self.item, planned_on=self.reads)
+            repository._apply(instance, values, self.item, planned_on=self.reads, fell=self.fell)
         else:
             repository._apply(instance, values, None)
         if state is not None:

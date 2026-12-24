@@ -137,7 +137,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   and tries again handles it, though nothing was sent. `create()`, which replaces nothing, and
   `update()` are not refused. Only a caller that was told that the write was applied leaves an
   instance behind: one that was cut stays pending, which is enough to settle it. An instance that
-  holds only the fields a projection read stays so until a write answers.
+  holds only the fields a projection read stays so until a write answers. The answer of a write that was planned
+  before the instance fell behind (`ModelState.fell`) does not end it: that write may be the older one.
   *Alternative*: a `save()` that reads the item first and puts the fields the application changed on
   top. It was built and taken out again: it needs to know what the instance was loaded with, through
   cut writes and hooks, and each case missed is a lost change, for a failure that is rare and whose
