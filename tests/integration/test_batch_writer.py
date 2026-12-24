@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
 import pytest
+from pydantic import Field
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
@@ -72,7 +75,7 @@ async def test_deletes_of_instances_run_their_hooks_and_unload_them(
     calls.clear()
     async with jobs.client.batch_writer() as batch:
         await batch.delete(job)
-        assert calls == [], "the hooks run at the flush"
+        assert calls == [("before_delete", "j1")], "as delete() is called: the instance may be another item's later"
     assert calls == [("before_delete", "j1"), ("after_delete", "j1")]
     assert operations == ["batch_delete"]
     assert not job.is_loaded
@@ -146,7 +149,7 @@ async def test_an_invalid_instance_is_refused_when_queued_also_with_hooks(jobs: 
     assert len(batch) == 0, "one invalid instance does not fail the flush of the others"
 
 
-async def test_a_flush_cancelled_in_a_before_hook_keeps_every_write(jobs: dynamoxy.Repository[Job]) -> None:
+async def test_a_put_cancelled_in_its_before_hook_is_not_queued(jobs: dynamoxy.Repository[Job]) -> None:
     started = asyncio.Event()
 
     async def wait(job: Job, context: dynamoxy.HookContext) -> None:
@@ -156,16 +159,17 @@ async def test_a_flush_cancelled_in_a_before_hook_keeps_every_write(jobs: dynamo
 
     jobs.client.hook("before_save", Job)(wait)
     batch = jobs.client.batch_writer()
-    for job_id in ("j1", "j2", "j3"):
-        await batch.put(Job(job_id=job_id))
-    flush = asyncio.create_task(batch.flush())
+    await batch.put(Job(job_id="j1"))
+    job = Job(job_id="j2")
+    put = asyncio.create_task(batch.put(job))
     await started.wait()
-    flush.cancel()
+    put.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await flush
-    assert (len(batch), await stored_ids(jobs)) == (3, [])
+        await put
+    assert len(batch) == 1
+    await batch.put(job)
     await batch.flush()
-    assert await stored_ids(jobs) == ["j1", "j2", "j3"]
+    assert await stored_ids(jobs) == ["j1", "j2"]
 
 
 async def test_a_flush_cancelled_while_it_waits_for_an_earlier_one_keeps_its_writes(
@@ -265,72 +269,345 @@ async def test_unprocessed_writes_are_reported_also_when_a_hook_fails() -> None:
         assert isinstance(caught.value.__cause__, RuntimeError), "the hook's error is the cause"
 
 
+class Reading(Model, table="batch-writer-readings"):
+    """Everything that a write sets on its instance."""
+
+    sensor: Attr[str] = partition_key()
+    seq: Attr[int] = dynamoxy.sort_key()
+    value: Attr[int] = field(default=0)
+    tags: Attr[list[str]] = field(default_factory=list)
+    label: Attr[str | None] = field(template="{sensor}/{value}")
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default=None)
+    created_at: Attr[datetime | None] = dynamoxy.created_at()
+    updated_at: Attr[datetime | None] = dynamoxy.updated_at()
+    version: Attr[str | None] = dynamoxy.version()
+
+
+class PlainReading(Model, table="batch-writer-plain"):
+    sensor: Attr[str] = partition_key()
+    value: Attr[int] = field(default=0)
+    clicks: Attr[int] = field(default=0)
+
+
+class PydanticReading(dynamoxy.PydanticModel, table="batch-writer-pydantic"):
+    sensor: Annotated[str, dynamoxy.PartitionKey()]
+    seq: Annotated[int, dynamoxy.SortKey()]
+    value: int = 0
+    tags: list[str] = Field(default_factory=list)
+    created_at: Annotated[datetime | None, dynamoxy.CreatedAt()] = None
+    version: Annotated[str | None, dynamoxy.Version()] = None
+
+
+async def raw(client: dynamoxy.Client, model: Any) -> list[dict[str, Any]]:
+    items = await client.model(model).table.scan(consistent=True).all()
+    return sorted(items, key=lambda item: item.get("seq", 0))
+
+
+@pytest.mark.parametrize("flush_size", [1, 7, 100])
 @pytest.mark.parametrize("hooked", [False, True])
-async def test_an_instance_whose_key_changed_since_it_was_queued_replaces_no_item(
-    client: dynamoxy.Client, hooked: bool
+@pytest.mark.parametrize("model", [Reading, PydanticReading])
+async def test_one_instance_is_put_for_several_items(
+    client: dynamoxy.Client, model: Any, hooked: bool, flush_size: int
 ) -> None:
-    """An instance reused in a loop: the first item was missing, and counted as written."""
-    await client.create_tables(Event)
-    events = client.model(Event)
+    """Every item is as it was at its put(), also when flushes in between made the instance a stored one."""
+    await client.create_tables(model)
+    saved: list[tuple[int, int, bool]] = []
     if hooked:
-        client.hooks.add("before_save", lambda _, __: None, Event)
-    reused = Event(stream="reused", seq=0, kind="k")
+        client.hooks.add("before_save", lambda reading, _: setattr(reading, "value", reading.value + 1), model)
+        client.hooks.add("after_save", lambda one, _: saved.append((one.seq, one.value, one.is_loaded)), model)
+    reused = model(sensor="s", seq=0)
+    async with client.batch_writer(flush_size=flush_size) as batch:
+        for seq in range(30):
+            reused.seq, reused.value = seq, seq * 10
+            reused.tags.append(str(seq))
+            await batch.put(reused)
+    items = await raw(client, model)
+    assert batch.written == 30
+    assert [(item["seq"], item["value"]) for item in items] == [(seq, seq * 10 + hooked) for seq in range(30)]
+    assert [len(item["tags"]) for item in items] == list(range(1, 31))
+    assert len({item["version"] for item in items}) == 30
+    assert len({item["created_at"] for item in items}) > 1, "each item has its own"
+    if hooked:
+        assert sorted(saved) == [(seq, seq * 10 + 1, True) for seq in range(30)], "each hook has the item written"
+    reused.value = 5
+    await client.model(model).save(reused)  # it is the last item now, with its version
+    assert (await raw(client, model))[29]["value"] == 5 + hooked
+
+
+async def test_an_instance_that_was_read_is_not_put_under_another_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    reading = await client.model(Reading).create(Reading(sensor="s", seq=1))
     batch = client.batch_writer()
-    await batch.put(reused)
-    for seq in range(100, 130):  # more than a request takes: DynamoDB does not see the key twice
-        await batch.put(Event(stream="reused", seq=seq, kind="k"))
-    reused.seq = 1
-    await batch.put(reused)
-    with pytest.raises(dynamoxy.ValidationError, match="changed after put"):
-        await batch.flush()
-    assert batch.written == 0
-    await batch.flush()  # the others stayed queued
-    assert batch.written == 31
-    assert await events.query(Event.stream.eq("reused")).count() == 31
+    reading.seq = 2
+    with pytest.raises(ValueError, match="cannot change keys"):
+        await batch.put(reading)
+    reading.seq = 1
+    await batch.put(reading)
+    await batch.flush()
+    await client.model(Reading).refresh(reading)
+    reading.seq = 2
+    with pytest.raises(ValueError, match="cannot change keys"):  # read since the flush
+        await batch.put(reading)
 
 
-async def test_a_key_that_a_hook_makes_is_written_by_a_flush_made_again() -> None:
-    async with testing.memory_client(tables=(Event,)) as client:
+async def test_what_changed_since_a_put_is_an_unsaved_change(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    early, late = datetime(2030, 1, 1, tzinfo=UTC), datetime(2031, 1, 1, tzinfo=UTC)
+    reading = Reading(sensor="s", seq=1, value=1, tags=["a"], expires_at=early)
+    batch = client.batch_writer()
+    await batch.put(reading)
+    reading.value, reading.expires_at = 2, late
+    reading.tags.append("b")
+    assert (reading.version, reading.created_at, reading.is_loaded) == (None, None, False), "nothing is written yet"
+    await batch.flush()
 
-        def number(event: Event, _: dynamoxy.HookContext) -> None:
-            event.seq = event.seq or 7
+    (stored,) = await raw(client, Reading)
+    assert (stored["value"], stored["tags"], stored["label"]) == (1, ["a"], "s/1")
+    assert (reading.value, reading.tags, reading.expires_at) == (2, ["a", "b"], late)
+    assert (reading.version, reading.created_at is not None, reading.is_loaded) == (stored["version"], True, True)
+    changed = await readings.update(reading, *dynamoxy.changes(reading))
+    assert (changed.value, changed.tags, changed.expires_at) == (2, ["a", "b"], late)
+    assert changed.label == "s/2"
+    await readings.save(changed)
 
-        client.hooks.add("before_save", number, Event)
+
+async def test_an_instance_moved_on_since_its_put_keeps_what_it_holds(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    reading = Reading(sensor="s", seq=1)
+    batch = client.batch_writer()
+    await batch.put(reading)
+    reading.seq = 2
+    await batch.flush()
+    assert (reading.is_loaded, reading.version) == (False, None)
+    await client.model(Reading).create(reading)
+    assert [item["seq"] for item in await raw(client, Reading)] == [1, 2]
+
+
+async def saved(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    await readings.save(reading)
+
+
+async def updated(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    await readings.update(reading, PlainReading.clicks.add(1))
+
+
+async def committed(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    async with readings.client.transaction() as tx:
+        tx.save(reading)
+
+
+async def deleted(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    await readings.delete(reading)
+
+
+async def batch_deleted(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    await readings.batch_delete([reading])
+
+
+async def flushed_elsewhere(readings: dynamoxy.Repository[PlainReading], reading: PlainReading) -> None:
+    async with readings.client.batch_writer() as other:
+        await other.put(reading)
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("write", [saved, updated, committed, deleted, batch_deleted, flushed_elsewhere])
+async def test_a_queued_put_does_not_undo_a_later_write_of_its_instance(
+    client: dynamoxy.Client, write: Callable[[Any, Any], Awaitable[None]], loaded: bool
+) -> None:
+    await client.create_tables(PlainReading)
+    readings = client.model(PlainReading)
+    reading = PlainReading(sensor="s", value=1)
+    if loaded:
+        await readings.create(reading)
+    elif write is updated:
+        await readings.create(PlainReading(sensor="s", value=1))
+    batch = client.batch_writer()
+    await batch.put(reading)
+    await batch.put(PlainReading(sensor="other"))
+    reading.value = 2
+    await write(readings, reading)
+    left = await readings.get(PlainReading.sensor.eq("s"), consistent=True)
+    await batch.flush()
+    assert await readings.get(PlainReading.sensor.eq("s"), consistent=True) == left
+    assert (batch.written, len(batch), batch._queued) == (1, 0, {})
+    if left is not None:
+        reading.value = 3
+        await readings.save(reading)
+
+
+async def test_a_later_write_of_a_reused_instance_does_not_replace_the_put_of_its_former_item(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(PlainReading)
+    readings = client.model(PlainReading)
+    reading = PlainReading(sensor="one", value=1)
+    batch = client.batch_writer()
+    await batch.put(reading)
+    reading.sensor = "two"
+    await readings.save(reading)
+    await batch.flush()
+    items = await readings.table.scan(consistent=True).all()
+    assert sorted(item["sensor"] for item in items) == ["one", "two"]
+
+
+async def test_a_later_write_to_another_table_does_not_replace_a_put() -> None:
+    async with (
+        testing.memory_client(tables=(PlainReading,)) as client,
+        testing.memory_client(tables=(PlainReading,)) as other,
+    ):
+        reading = PlainReading(sensor="s", value=1)
         batch = client.batch_writer()
-        await batch.put(Event(stream="s", seq=0, kind="k"))
-        remove = client.use(_cancelled)
-        with pytest.raises(asyncio.CancelledError):
-            await batch.flush()
-        remove()
+        await batch.put(reading)
+        await other.model(PlainReading).put(reading)
         await batch.flush()
-        assert [item["seq"] for item in testing.items(client, Event)] == [7]
+        assert [item["value"] for item in testing.items(client, PlainReading)] == [1]
 
 
-@pytest.mark.parametrize("reused", [False, True])
-async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write(reused: bool) -> None:
-    async with testing.memory_client(tables=(Event,)) as client:
-        slow = True
+@pytest.mark.parametrize("last", ["put", "delete"])
+async def test_the_last_of_a_put_and_a_delete_of_one_instance_wins(client: dynamoxy.Client, last: str) -> None:
+    await client.create_tables(PlainReading)
+    readings = client.model(PlainReading)
+    reading = await readings.create(PlainReading(sensor="s", value=1))
+    batch = client.batch_writer()
+    for kind in ("delete", "put") if last == "put" else ("put", "delete"):
+        await (batch.put(reading) if kind == "put" else batch.delete(reading))
+    await batch.flush()
+    assert reading.is_loaded == (last == "put")
+    found = await readings.get(PlainReading.sensor.eq("s"), consistent=True)
+    assert (found is not None) == (last == "put")
 
-        async def number(event: Event, _: dynamoxy.HookContext) -> None:
-            event.seq = event.seq or 7
-            if slow:
-                raise asyncio.CancelledError
 
-        client.hooks.add("before_save", number, Event)
+@pytest.mark.parametrize("first", ["put", "delete"])
+async def test_a_put_queued_while_an_earlier_write_of_its_instance_is_sent_is_written(
+    client: dynamoxy.Client, first: str
+) -> None:
+    await client.create_tables(Reading)
+    sent, answer = asyncio.Event(), asyncio.Event()
+
+    async def held(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if not sent.is_set():
+            sent.set()
+            await answer.wait()
+        return response
+
+    reading = Reading(sensor="s", seq=1, value=1)
+    batch = client.batch_writer()
+    await (batch.put(reading) if first == "put" else batch.delete(reading))
+    remove = client.use(held)
+    flushing = asyncio.create_task(batch.flush())
+    await sent.wait()
+    reading.value = 2
+    await batch.put(reading)
+    reading.value = 3
+    answer.set()
+    await flushing
+    await batch.flush()
+    remove()
+    (stored,) = await raw(client, Reading)
+    assert (stored["value"], reading.value) == (2, 3)
+    assert stored["version"] == reading.version
+    assert Reading.from_item(stored).created_at == reading.created_at
+    await client.model(Reading).save(reading)
+
+
+async def test_a_flush_made_again_sends_the_same_item(client: dynamoxy.Client) -> None:
+    """Also when the first was applied: the version and the write id are the ones that its readers hold."""
+    await client.create_tables(Reading)
+
+    async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    batch = client.batch_writer()
+    reading = Reading(sensor="s", seq=1, value=1)
+    await batch.put(reading)
+    remove = client.use(cut)
+    with pytest.raises(asyncio.CancelledError):
+        await batch.flush()
+    remove()
+    before = await raw(client, Reading)
+    reading.value = 2
+    assert not reading.is_loaded
+    await batch.flush()
+    assert await raw(client, Reading) == before
+    assert reading.version == before[0]["version"]
+
+
+async def test_unprocessed_puts_are_reported_as_they_were_queued() -> None:
+    async with testing.memory_client(tables=(Reading,), batch_max_rounds=1) as client:
+        reading = Reading(sensor="s", seq=1, value=1)
         batch = client.batch_writer()
-        event = Event(stream="s", seq=0, kind="k")
-        await batch.put(event)
-        with pytest.raises(asyncio.CancelledError):
+        await batch.put(reading)
+        reading.value = 2
+        testing.inject_fault(client, operation="BatchWriteItem", unprocessed=True, times=1)
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
             await batch.flush()
-        slow = False
-        if reused:  # for another item, which would take the place of the first one
-            event.seq = 8
-            with pytest.raises(dynamoxy.ValidationError, match="changed after put"):
-                await batch.flush()
-            return
+        ((_, item),) = caught.value.unprocessed
+        assert item["value"] == 1
+        assert (len(batch), reading.is_loaded, reading.version) == (0, False, None)
+        await batch.put(reading)
         await batch.flush()
-        assert [item["seq"] for item in testing.items(client, Event)] == [7]
+        assert (await raw(client, Reading))[0]["value"] == 2
 
 
-async def _cancelled(_: dynamoxy.Request, __: dynamoxy.CallNext) -> dynamoxy.Response:
-    raise asyncio.CancelledError
+async def test_a_put_whose_instance_fell_behind_its_item_is_refused() -> None:
+    async with testing.memory_client(tables=(PlainReading,)) as client:
+        readings = client.model(PlainReading)
+        reading = await readings.create(PlainReading(sensor="s"))
+        batch = client.batch_writer()
+        await batch.put(reading)
+        await batch.put(PlainReading(sensor="other"))
+        testing.inject_fault(client, operation="GetItem", error="access_denied", times=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await readings.update(reading, PlainReading.clicks.add(1), token="t1")
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await batch.flush()
+        assert len(batch) == 1, "the other write stays queued"
+        await batch.flush()
+        assert (await readings.refresh(reading)).clicks == 1
+
+
+async def test_reused_instances_are_deleted_with_hooks_of_each(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    await readings.batch_put([Reading(sensor="s", seq=seq) for seq in range(3)])
+    called: list[tuple[str, int]] = []
+    client.hooks.add("before_delete", lambda one, _: called.append(("before", one.seq)), Reading)
+    client.hooks.add("after_delete", lambda one, _: called.append(("after", one.seq)), Reading)
+    reused = Reading(sensor="s", seq=0)
+    async with client.batch_writer() as batch:
+        for seq in range(3):
+            reused.seq = seq
+            await batch.delete(reused)
+    assert called == [("before", 0), ("before", 1), ("before", 2), ("after", 0), ("after", 1), ("after", 2)]
+    assert await raw(client, Reading) == []
+
+
+async def test_raw_items_are_written_as_they_were_queued(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    item: dict[str, Any] = {"stream": "s", "seq": 0, "kind": "k", "data": {"tags": []}}
+    async with client.batch_writer() as batch:
+        for seq in range(3):
+            item["seq"] = seq
+            item["data"]["tags"].append(seq)
+            await batch.put_item("events", item)
+    items = await client.table("events").scan(consistent=True).all()
+    assert sorted((item["seq"], len(item["data"]["tags"])) for item in items) == [(0, 1), (1, 2), (2, 3)]
+
+
+async def test_a_key_that_a_hook_makes_is_the_items(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+
+    def number(event: Event, _: dynamoxy.HookContext) -> None:
+        event.seq = int(event.kind)
+
+    client.hooks.add("before_save", number, Event)
+    event = Event(stream="s", seq=0, kind="0")
+    async with client.batch_writer(flush_size=2) as batch:
+        for kind in range(5):
+            event.kind = str(kind)
+            await batch.put(event)
+    items = await client.table("events").scan(consistent=True).all()
+    assert sorted((item["seq"], item["kind"]) for item in items) == [(kind, str(kind)) for kind in range(5)]

@@ -237,7 +237,7 @@ class NativeAdapter:
         if state is None:
             attributes[_STATE] = ModelState(stored, repository)
         else:
-            state.stored = stored
+            state.stored = state.wrote = stored
             state.reads = object()
             state.repository = repository
             state.partial, state.behind = None, False

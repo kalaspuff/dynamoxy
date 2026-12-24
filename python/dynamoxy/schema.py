@@ -832,6 +832,8 @@ class ModelState:
             or a write answers with its item (ADR 0046).
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
+        wrote: What the last answered write of the instance left: its item, or the key of one it deleted, or what a
+            batch writer's flush noted. A put that a batch writer queued earlier would undo it.
     """
 
     stored: dict[str, Any] | None = None
@@ -843,6 +845,7 @@ class ModelState:
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
     reads: object = None  # copies and pickles start over
+    wrote: Any = None  # as reads
 
     @property
     def loaded(self) -> bool:
@@ -1401,6 +1404,14 @@ class ModelSchema:
         self._timestamps = self.created_at_field is not None or self.updated_at_field is not None
         # Fields dynamoxy sets on writes (empty in new instances and copies).
         self._automatic: tuple[str, ...] = tuple(spec.name for spec in fields if spec.set_on_writes)
+        #: Fields that a write may set on its instance and the application may assign too: ``created_at``, and epoch
+        #: datetimes, which are stored in whole units.
+        self._assignable: tuple[str, ...] = tuple(
+            spec.name
+            for spec in fields
+            if spec is self.created_at_field
+            or (not spec.set_on_writes and any(spec.name == name for name, _ in self._epoch_fields))
+        )
         self._settable: frozenset[str] = frozenset(spec.name for spec in fields if spec.settable_in_init)
         self._dict_backed: bool = bool(getattr(self.adapter, "dict_backed", False))
         self._paths: dict[str, Path[Any]] = {}

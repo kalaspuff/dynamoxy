@@ -284,7 +284,7 @@ class _Before:
         self.schema = schema
         self.values = _held_values(schema, instance)
         self.state = copy.copy(state)
-        self.state.reads = state.reads
+        self.state.reads, self.state.wrote = state.reads, state.wrote
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
 
     def restore(self, instance: Any, state: ModelState) -> None:
@@ -297,6 +297,7 @@ class _Before:
         before = self.state
         state.stored, state.made, state.repository = before.stored, before.made, before.repository
         state.partial, state.behind, state.reads = before.partial, before.behind, before.reads
+        state.wrote = before.wrote
         for write, snapshot in self.snapshots:
             write.snapshot = snapshot
 
@@ -1049,6 +1050,9 @@ class Repository[M]:
                         schema.remember_made(instance)
                     return
         self._assign(instance, self._load_written(item, operation, applied=applied), item)
+        state = schema.state(instance)
+        if state is not None:
+            state.wrote = state.stored
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1638,7 +1642,12 @@ class Repository[M]:
             adapter.set(instance, name, value)
         state = self.schema.state(instance)
         if state is not None:
-            state.stored = dict(item) if item is not None else None
+            if item is None:  # deleted
+                with contextlib.suppress(Exception):  # its key may have changed since
+                    state.wrote = self._target_key(instance)
+                state.stored = None
+            else:
+                state.stored = state.wrote = dict(item)
             state.repository = self
             state.behind = False
 
@@ -3809,7 +3818,7 @@ class Repository[M]:
             if instance is not None:
                 state = schema.state(instance)
                 if state is not None:
-                    state.stored, state.behind = None, False
+                    state.stored, state.wrote, state.behind = None, key, False
                     state.repository = self  # stays bound
 
         async def after() -> None:

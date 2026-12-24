@@ -381,11 +381,15 @@ class DocActor(Actor):
 
     async def batch_writer(self) -> None:
         docs = [self.doc(number) for number in self.random.sample(range(self.SIZE), 28)]
+        flush_size, reused = self.random.choice([10, 100]), self.random.random() < 0.5
 
         async def write() -> None:
-            async with self.client.batch_writer() as writer:
+            one = Doc(pk=self.pk, sk=0, value=0, text="")
+            async with self.client.batch_writer(flush_size=flush_size) as writer:
                 for doc in docs:
-                    await writer.put(doc)
+                    if reused:
+                        one.sk, one.value, one.text = doc.sk, doc.value, doc.text
+                    await writer.put(one if reused else doc)
 
         outcome = await self.call("batch_writer()", write, write=True)
         self.told_batch("batch_writer()", {doc.sk: doc.value for doc in docs}, outcome)

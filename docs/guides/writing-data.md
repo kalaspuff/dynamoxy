@@ -447,19 +447,26 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   and run `after_save`/`after_delete` hooks.
 - Two writes of the same key in one request are invalid in DynamoDB: `batch_put()`,
   `batch_delete()` and `client.batch_writer()` write each key once (the last write wins). The
-  batch writer flushes every `flush_size` operations; a flush that fails before its request (a
-  `before_save` hook or validation raised) keeps the other writes queued; the writes a flush's
+  batch writer flushes every `flush_size` operations; the writes a flush's
   `UnprocessedItemsError` reports are no longer queued. A flush that is cancelled, or whose
-  request fails before anything was sent, puts its writes back too, except those of keys
+  request fails before anything was sent, puts its writes back, except those of keys
   written again since (by another task's `put()` and flush of the same writer): the newer write
   replaced them.
-  A flush writes an instance as it is then, so `put()` a new instance, or a `copy()`, for each item: one whose key
-  changed since it was queued raises `ValidationError`.
-  Several tasks can share one writer, and the last write of a key queued still wins: a flush
+- **A batch writer writes the item as it was at `put()`.** `put()` runs the `before_save` hooks, sets `updated_at` and the
+  version, and validates and encodes the item; one that is refused is not queued, and the others stay. So one instance
+  can be put for many items (`event.seq = n; await batch.put(event)`), and its `after_save` hooks are given each item as
+  written. What you assign after `put()` is not written: after the flush it is an unsaved change of the
+  instance, which `save()` or `update(event, *dynamoxy.changes(event))` stores. `before_delete` hooks run in `delete()`.
+  An instance that was read, or written other than by a batch writer, keeps its key: for another item, put a `copy()`.
+- A queued put is left out when the same instance was written since, by a `save()`, `put()`, `update()` or `delete()` that was
+  answered: it is older. Writes of the item through another instance or by key do not hold it back: the flush replaces what they did.
+- A full queue holds the encoded items besides your instances: `flush_size` times 400 KB at most (40 MB by default),
+  and usually far less, as texts and binary values are shared with the instances. Lower `flush_size` for many large items.
+- Several tasks can share one writer, and the last write of a key queued still wins: a flush
   waits for an earlier flush that is still sending the same key (resending unprocessed items
   after a backoff, or retrying its request), and leaves out the writes that newer ones replaced
   (their instances stay as they were, without `after_*` hooks).
-  When the `async with` block raises (also with the error of such a flush), the writer writes
+  When the `async with` block raises, the writer writes
   nothing more, as a transaction: what is queued stays in it (`len(batch)`), also what other
   tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
   writes it. After that `flush()`, or entering the writer again with `async with`, it flushes

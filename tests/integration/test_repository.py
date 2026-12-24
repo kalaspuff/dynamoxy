@@ -2269,18 +2269,13 @@ class HookedBlob(Model, table="hooked-blobs"):
         pass
 
 
-async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_at_the_flush(client: dynamoxy.Client) -> None:
+async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_when_it_is_queued(client: dynamoxy.Client) -> None:
     await client.create_tables(HookedBlob)
     batch = client.batch_writer()
     await batch.put(HookedBlob(blob_id="small", data="x"))
-    await batch.put(HookedBlob(blob_id="large", data="x" * 500_000))  # the hook runs at the flush
-    with (
-        dynamoxy.collect() as collected,
-        pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"),
-    ):
-        await batch.flush()
-    assert collected.calls == 0, "nothing was sent"
-    assert len(batch) == 1, "the other write stays queued, the oversized one is dropped"
+    with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"):
+        await batch.put(HookedBlob(blob_id="large", data="x" * 500_000))
+    assert len(batch) == 1, "the other write stays queued"
     await batch.flush()
     assert await client.model(HookedBlob).get(HookedBlob.blob_id.eq("small")) is not None
     assert await client.model(HookedBlob).get(HookedBlob.blob_id.eq("large")) is None

@@ -403,7 +403,7 @@ So does an update whose item does not load: an `after_load` hook that raises, or
 [has to be refreshed](#an-instance-behind-its-item) before it is saved.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
-them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
+the same items again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
 batch put of an instance with a pending write replaces the item whatever that write did, and
 leaves the instance's pending writes as they were. An abandoned `async for` over a
 query or scan, a parallel scan or a prefetching read stops its requests.
