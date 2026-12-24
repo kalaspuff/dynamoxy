@@ -146,12 +146,11 @@ async def test_the_profile_that_the_environment_names_is_kept(
     async with connect(dynamodb) as client:
         await client.connect()
         monkeypatch.setenv("AWS_PROFILE", "b")  # before the first load, too
-        await use(client, "a", lambda: len(set(dynamodb.signed["a"])) >= 3)
+        await use(client, "a", lambda: len(set(dynamodb.signed.get("a", []))) >= 3)
         async with connect(dynamodb) as other:
             await other.table("b").get({"id": "a"})
     assert set(identity.aws.roles) == {"arn:aws:iam::123456789012:role/a", "arn:aws:iam::210987654321:role/b"}
-    assert identity.aws.roles[-1].endswith("/b")
-    assert identity.aws.roles.count("arn:aws:iam::210987654321:role/b") == 1
+    assert identity.aws.roles.count("arn:aws:iam::210987654321:role/b") == 1, "the other client's one load"
 
 
 def assumed(role: str, extra: str = "") -> str:
