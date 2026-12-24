@@ -464,7 +464,7 @@ user = await User.get_or_raise(client, User.user_id.eq("u1"))  # ItemNotFoundErr
 present = await User.exists(client, User.user_id.eq("u1"))
 many = await User.batch_get(
     client, [User.user_id.eq("u1"), User.user_id.eq("u2"), User.user_id.eq("u3")]
-)  # any number of keys; missing ones are skipped
+)  # any number of keys; missing ones are skipped, a key given twice yields the same instance twice
 orders = await Order.query(client, Order.customer_id.eq("c1")).descending().limit(10).all()
 
 users = client.model(User)  # the same repository on every call: every read of the model
