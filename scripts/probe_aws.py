@@ -95,7 +95,7 @@ dynamoxy {dynamoxy.__version__} on {args.target}{f" in {args.region}" if args.re
   costs     at most {most.dollars:.2f} USD, at {WRITE_PRICE:.2f} USD for a million write units
             and {READ_PRICE:.2f} for as many read units (eu-north-1: 0.67 and 0.13):
             {most.writes:,.0f} write units, {most.reads:,.0f} read units, {most.requests:,} requests,
-            {most.received / 1e6:,.0f} MB received; what would go over it is not sent. About half of it is expected
+            {most.received / 1e6:,.0f} MB received; what would go over it is not sent. Less than half of it is expected
 """
 
 
