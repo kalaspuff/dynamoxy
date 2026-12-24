@@ -434,6 +434,50 @@ async def test_backups_and_restores(client: dynamoxy.Client, target: str) -> Non
     assert await table.backups() == []
 
 
+async def test_restores_and_changes_of_a_table_are_waited_for_longer_than_a_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They ended after 300 seconds with a retryable error, while DynamoDB went on (506 s for an index of one item)."""
+    waits: list[Any] = []
+    wait_until_active = dynamoxy.table.Table.wait_until_active
+
+    async def wait(table: dynamoxy.table.Table, *, timeout: float = 300.0) -> dynamoxy.TableDescription:
+        waits.append((table.name, timeout))
+        return await wait_until_active(table, timeout=timeout)
+
+    async with testing.memory_client(tables=(Event,)) as client:
+        table = client.table("events")
+        backup = await table.create_backup("nightly")
+        await table.enable_point_in_time_recovery()
+        monkeypatch.setattr(dynamoxy.table.Table, "wait_until_active", wait)
+        await client.table("copy-1").restore_backup(backup.arn)
+        await table.restore_to("copy-2")
+        await client.table("copy-3").restore_backup(backup.arn, timeout=timedelta(hours=5))
+        assert waits == [("copy-1", 3600.0), ("copy-2", 3600.0), ("copy-3", 18000.0)]
+        waits.clear()
+        by_note = dynamoxy.IndexDefinition(name="by_note", kind="global", partition_key=("note", "S"))
+        await table.add_index(by_note)
+        await table.delete_index("by_note")
+        await table.update_settings(deletion_protection=False)
+        await client.create_tables(Visit)
+        assert waits == [*[("events", 3600.0)] * 3, ("visits", 300.0)]
+        # A wait that ends leaves the restore alone: the same table becomes active.
+        for name, restore in (
+            ("copy-4", client.table("copy-4").restore_backup(backup.arn, timeout=0)),
+            ("copy-5", table.restore_to("copy-5", timeout=0)),
+        ):
+            with pytest.raises(dynamoxy.TransportError, match=f"{name} did not become ACTIVE within 0 seconds"):
+                await restore
+            assert (await client.table(name).wait_until_active()).status == "ACTIVE"
+        for restore in (
+            client.table("copy-6").restore_backup(backup.arn, timeout=-1),
+            table.restore_to("c6", timeout=-1),
+        ):
+            with pytest.raises(ValueError, match="timeout"):
+                await restore
+        assert "copy-6" not in await client.list_tables(), "checked before anything is sent"
+
+
 async def test_point_in_time_recovery(client: dynamoxy.Client, backend: str, target: str) -> None:
     if target == "localstack":
         pytest.skip("LocalStack's free edition has no point-in-time restores (UnknownOperationException)")

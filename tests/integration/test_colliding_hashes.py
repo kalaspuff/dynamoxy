@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, partition_key, sort_key, testing
+from dynamoxy import Attr, field, partition_key, sort_key, testing
 from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
@@ -135,6 +135,33 @@ async def test_pairs_of_number_keys_chosen_to_collide_read_as_fast_as_others() -
 
         usual = await fastest(functools.partial(read, others))
         assert await fastest(functools.partial(read, colliding)) < FACTOR * usual
+
+
+def test_the_identity_of_a_key_with_numbers_has_a_hash_that_nobody_can_choose() -> None:
+    class Named(dynamoxy.Model, table="named-cells"):
+        row: Attr[int] = partition_key()
+        column: Attr[int] = sort_key()
+        name: Attr[str] = field(template="CELL#{row}#{column}")
+
+    class Line(dynamoxy.Model, table="lines"):
+        text: Attr[str] = partition_key()
+        number: Attr[int] = sort_key()
+
+    class Word(dynamoxy.Model, table="words"):
+        number: Attr[int] = partition_key()
+        text: Attr[str] = sort_key()
+
+    for model in (Cell, Named):  # also where a template reads the key fields
+        identity = schema_of(model)._key_identity
+        assert len({hash(identity({"row": row, "column": column})) for row, column in colliding_pairs(100)}) == 100
+    large = 7 * sys.hash_info.modulus
+    for model in (Line, Word):
+        identity = schema_of(model)._key_identity
+        assert len({hash(identity({"text": "a", "number": n * sys.hash_info.modulus})) for n in range(1, 101)}) == 100
+        assert identity({"text": "a", "number": large}) == identity({"text": "a", "number": Decimal(f"{large}.0")})
+        assert identity({"text": "a", "number": 0.1}) == identity({"text": "a", "number": Decimal("0.10")})
+        assert identity({"text": "a", "number": 5}) != identity({"text": "b", "number": 5})
+        assert identity({"text": "5", "number": 5}) != identity({"text": "5", "number": 6})
 
 
 async def test_refused_number_keys_chosen_to_collide_are_refused_as_fast_as_others() -> None:

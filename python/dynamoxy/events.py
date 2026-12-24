@@ -26,6 +26,7 @@ import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -119,6 +120,10 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "tables expected), once for each table of a call: often a wrong table_prefix or table_names.",
     ),
 }
+
+#: The hooks that the current code runs in, outermost first: the calls that a hook makes, also in the tasks it
+#: starts, tell it nothing (see :meth:`EventDispatcher.dispatch_event`).
+_RUNNING_HOOKS: ContextVar[tuple[EventHook, ...]] = ContextVar("dynamoxy_running_hooks", default=())
 
 _LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
 
@@ -355,17 +360,43 @@ class EventDispatcher:
             self.dispatch_event(event, isolated=True)
 
     def dispatch_event(self, event: Event, *, isolated: bool = False) -> None:
-        """Logs ``event`` and calls the hooks that match it (each in an empty context when ``isolated``)."""
+        """Logs ``event`` and calls the hooks that match it (each in an empty context when ``isolated``).
+
+        A hook is not called for what its own calls emit: an ``operation.failed`` hook whose audit write fails
+        would be called for that failure, write again, and so on for as long as writes fail. It gets the error
+        of its call, and the event is logged and reaches the other hooks.
+        """
         self._log(event)
-        for hook in self._route(event.kind).hooks:
+        hooks = self._route(event.kind).hooks
+        if not hooks:
+            return
+        # An isolated event is about another call than the one that delivers it.
+        running = () if isolated else _RUNNING_HOOKS.get()
+        for hook in hooks:
+            if hook in running:
+                continue
             context = contextvars.Context() if isolated else None
             try:
-                result = context.run(hook, event) if context is not None else hook(event)
-            except Exception as error:  # noqa: BLE001 - a failing hook must never break the library
+                self._call(hook, event, context)
+            except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - a failing hook must never break the library
+                # (A CancelledError is the hook's own, of a cancelled task's result(): nothing here awaits.)
                 self._hook_failed(event, hook, error, isolated=isolated)
-                continue
+
+    def _call(self, hook: EventHook, event: Event, context: contextvars.Context | None) -> None:
+        """Calls ``hook``, and starts the task of an async one, as code that this hook runs."""
+        if context is not None:
+            context.run(_RUNNING_HOOKS.set, (hook,))
+            result = context.run(hook, event)
             if isinstance(result, Awaitable):
                 self._schedule(event, hook, result, context)
+            return
+        token = _RUNNING_HOOKS.set((*_RUNNING_HOOKS.get(), hook))
+        try:
+            result = hook(event)
+            if isinstance(result, Awaitable):
+                self._schedule(event, hook, result)
+        finally:
+            _RUNNING_HOOKS.reset(token)
 
     def _schedule(
         self, event: Event, hook: EventHook, result: Awaitable[None], context: contextvars.Context | None = None
@@ -435,14 +466,13 @@ class EventDispatcher:
             level=self.level(EventKind.HOOK_FAILED),
         )
         self._log(failure, exc_info=error)
+        running = () if isolated else _RUNNING_HOOKS.get()  # as in dispatch_event()
         for pattern, other in list(self._hooks):
-            if other is not hook and fnmatch.fnmatchcase(failure.kind.value, pattern):
+            if other != hook and other not in running and fnmatch.fnmatchcase(failure.kind.value, pattern):
                 context = contextvars.Context() if isolated else None  # as the failed hook's event
                 try:
-                    result = context.run(other, failure) if context is not None else other(failure)
-                    if isinstance(result, Awaitable):
-                        self._schedule(failure, other, result, context)
-                except Exception:
+                    self._call(other, failure, context)
+                except (Exception, asyncio.CancelledError):
                     _logger.exception("event hook %r failed for hook.failed", other)
 
     def _log(self, event: Event, exc_info: BaseException | None = None) -> None:

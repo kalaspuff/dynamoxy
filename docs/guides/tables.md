@@ -113,7 +113,14 @@ DynamoDB also refuses to delete a table it is still creating or updating, or one
 is being created or deleted ("Cannot delete table while indexes are being created, updated, or
 deleted"). `delete_table()` and `client.delete_tables()` then wait until the table and its
 indexes are active and delete it, also with `wait=False` (which skips waiting for the deletion
-only); a backfill can take minutes, and the waiter raises `TransportError` after 300 seconds.
+only).
+
+Adding an index takes minutes (DynamoDB took up to 506 seconds for one of a single item) to hours for a large table. The calls that change an existing table wait for up to
+an hour, and those that create one for 300 seconds; then they raise `TransportError`, while DynamoDB goes on: `ensure_tables()` again,
+or `table.wait_until_active(timeout=...)`, waits on.
+
+`wait_until_active(timeout=...)` and the calls that wait go on after an outage of some seconds, once DynamoDB has described the table.
+A table that cannot be described at all, as with a wrong endpoint, is reported at once.
 
 ## Time to Live
 
@@ -155,6 +162,11 @@ DynamoDB has no backups of a new table for a while after it is active, and refus
 minutes or until the end of a `dynamoxy.deadline()` block, and then raise `BackupError`
 (`ContinuousBackupsUnavailableException`): nothing was changed, so call them again later. A
 `total_timeout` limits each of their requests, not the wait.
+
+A restore takes DynamoDB minutes for a small table too, and can take hours for a large one. `restore_backup()` and
+`restore_to()` wait for up to an hour (`timeout=` in seconds, or a `timedelta`) and then raise `TransportError`, while DynamoDB goes on:
+don't restore again, which is refused as the table exists, but wait on with `table.wait_until_active(timeout=...)` of the new
+table. With `wait=False` they return at once.
 
 Restores create new tables; indexes and settings come from the backup, but TTL, tags, streams
 and auto scaling must be configured again. A point-in-time restore reads the table as it was at

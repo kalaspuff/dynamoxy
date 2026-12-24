@@ -46,6 +46,10 @@ __all__ = ["Billing", "IndexDefinition", "Table", "TableDefinition", "definition
 
 type KeyAttribute = tuple[str, Literal["S", "N", "B"]]
 
+#: How long a restore and a change of an existing table are waited for (seconds). DynamoDB took up to 506 s to add an
+#: index to a table of one item (docs/parity, round 4), and a restore of a small table takes minutes, too.
+_CHANGE_TIMEOUT = 3600.0
+
 #: How long calls wait for DynamoDB to prepare the backups of a new table, and between two tries (seconds).
 _BACKUPS_TIMEOUT = 300.0
 _BACKUPS_DELAY = 0.5
@@ -768,7 +772,7 @@ class Table:
             if not ttl.enabled:
                 # Before the indexes, so that it does not wait for their backfills.
                 if description.status != "ACTIVE":
-                    description = await self.wait_until_active()
+                    description = await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
                 await self.enable_time_to_live(definition.ttl_attribute)
                 changed = True
             elif ttl.attribute != definition.ttl_attribute:
@@ -780,7 +784,7 @@ class Table:
         in_progress = not description.active
         for index in missing:
             if in_progress:  # DynamoDB adds one index at a time
-                await self.wait_until_active()
+                await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
             try:
                 await self.add_index(index, billing=billing, wait=wait)
             except (ValidationError, LimitExceededError, ResourceInUseError):
@@ -793,7 +797,7 @@ class Table:
                     raise
                 await self.sync_with(definition, wait=wait)
                 if wait:  # as if this call had added the index
-                    await self.wait_until_active()
+                    await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
                 return True
             in_progress = not wait
             changed = True
@@ -810,7 +814,7 @@ class Table:
         Raises:
             ResourceNotFoundError: The table does not exist (unless ``missing_ok``).
             ResourceInUseError: DynamoDB still refused it after the table was active several times.
-            TransportError: The change in progress did not finish within the waiter's 300 seconds.
+            TransportError: The change in progress did not finish within an hour.
         """
         for attempt in range(_DELETE_ROUNDS):
             try:
@@ -831,12 +835,18 @@ class Table:
                     return  # deleted meanwhile
                 if description.status == "DELETING":  # by another caller
                     break
-                await self.wait_until_active()
+                await self.wait_until_active(timeout=_CHANGE_TIMEOUT)
         if wait:
             await self.wait_until_deleted()
 
     async def wait_until_active(self, *, timeout: float | timedelta = 300.0) -> TableDescription:
-        """Waits until the table and its global indexes are ``ACTIVE`` (``timeout`` in seconds)."""
+        """Waits until the table and its global indexes are ``ACTIVE`` (``timeout`` in seconds).
+
+        Once DynamoDB answered, an outage of its service or network does not end the wait before ``timeout``.
+
+        Raises:
+            TransportError: They are not after ``timeout``.
+        """
         limit = seconds(timeout, "timeout", allow_zero=True)
         # The core client in no local: an error's traceback would keep it (see Client._perform()).
         raw = await (await self.client._core()).wait_for_table(self.physical_name, exists=True, timeout=limit)
@@ -885,15 +895,19 @@ class Table:
         if table_class is not None:
             params["table_class"] = table_class
         output = await self.client.call("update_table", "UpdateTable", table=self.physical_name, **params)
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def add_index(
         self, index: IndexDefinition, *, billing: Billing | None = None, wait: bool = True
     ) -> TableDescription:
-        """Adds a global secondary index (DynamoDB backfills it from existing items).
+        """Adds a global secondary index (DynamoDB backfills it from existing items, in minutes to hours).
 
         Without ``billing``, the index of a provisioned table gets the table's capacity (unless the
         definition gives its own), since DynamoDB refuses an index without capacity there.
+
+        Raises:
+            TransportError: The index was still being added after an hour of waiting. DynamoDB goes on with it:
+                ``await table.wait_until_active(timeout=...)``.
         """
         if index.kind != "global":
             raise ValueError("only global secondary indexes can be added to an existing table")
@@ -914,7 +928,7 @@ class Table:
             attribute_definitions=sorted(attributes.items()),
             global_secondary_index_updates=[{"create": index.native(billing or Billing())}],
         )
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def delete_index(self, name: str, *, wait: bool = True) -> TableDescription:
         """Deletes a global secondary index."""
@@ -925,7 +939,7 @@ class Table:
             table_name=self.physical_name,
             global_secondary_index_updates=[{"delete": name}],
         )
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=_CHANGE_TIMEOUT) if wait else TableDescription.from_core(output)
 
     async def time_to_live(self) -> TimeToLive:
         """The Time to Live state."""
@@ -1127,13 +1141,29 @@ class Table:
         return Backup.from_core(output)
 
     async def restore_backup(
-        self, backup_arn: str, *, billing: Billing | None = None, wait: bool = True
+        self,
+        backup_arn: str,
+        *,
+        billing: Billing | None = None,
+        wait: bool = True,
+        timeout: float | timedelta = _CHANGE_TIMEOUT,
     ) -> TableDescription:
         """Creates this table from a backup (the table must not exist).
 
+        Args:
+            backup_arn: The backup's ``arn``.
+            billing: Billing mode of the new table (default: the backed up table's).
+            wait: Wait until the table is active, which takes DynamoDB minutes for a small table too, and can take
+                hours for a large one.
+            timeout: Seconds to wait at most (an hour by default).
+
         Raises:
             BackupError: The backup does not exist or the table exists.
+            TransportError: The restore was still running after ``timeout``. DynamoDB goes on with it: don't
+                restore again, but ``await table.wait_until_active(timeout=...)``.
+            ValueError: ``timeout`` is negative or NaN; nothing was restored.
         """
+        limit = seconds(timeout, "timeout", allow_zero=True)
         params: dict[str, Any] = {"target_table_name": self.physical_name, "backup_arn": backup_arn}
         if billing is not None:
             params["billing_mode"] = billing.mode
@@ -1142,9 +1172,16 @@ class Table:
         output = await self.client.call(
             "restore_table_from_backup", "RestoreTableFromBackup", table=self.physical_name, **params
         )
-        return await self.wait_until_active() if wait else TableDescription.from_core(output)
+        return await self.wait_until_active(timeout=limit) if wait else TableDescription.from_core(output)
 
-    async def restore_to(self, target: str, *, at: datetime | None = None, wait: bool = True) -> TableDescription:
+    async def restore_to(
+        self,
+        target: str,
+        *,
+        at: datetime | None = None,
+        wait: bool = True,
+        timeout: float | timedelta = _CHANGE_TIMEOUT,
+    ) -> TableDescription:
         """Restores this table into a new table ``target`` (a logical name).
 
         The table is restored as it was at ``at`` (default: the latest restorable time). Needs
@@ -1152,14 +1189,18 @@ class Table:
         current time (``continuous_backups().latest_restorable``), so the writes of the last
         minutes are not restored. ``at`` must lie between the earliest restorable time and the
         current one; DynamoDB takes a time after the latest restorable one, but don't rely on the
-        new table to hold the writes since.
+        new table to hold the writes since. ``wait`` and ``timeout`` are those of :meth:`restore_backup`.
 
         Raises:
             BackupError: Point-in-time recovery is not enabled, ``at`` is before the
                 earliest restorable time or in the future (``InvalidRestoreTimeException``), or the
                 target exists.
-            ValueError: ``at`` has no time zone: the wrong hours could be restored without an error.
+            TransportError: The restore was still running after ``timeout``. DynamoDB goes on with it: don't
+                restore again, but ``await client.table(target).wait_until_active(timeout=...)``.
+            ValueError: ``at`` has no time zone: the wrong hours could be restored without an error. Or ``timeout``
+                is negative or NaN.
         """
+        limit = seconds(timeout, "timeout", allow_zero=True)
         if at is not None and at.utcoffset() is None:
             raise ValueError("restore_to() needs a datetime with a time zone for at=, such as datetime.now(UTC)")
         target_name = self.client.table_name(target)
@@ -1174,7 +1215,7 @@ class Table:
         )
         if not wait:
             return TableDescription.from_core(output)
-        return await Table(self.client, target).wait_until_active()
+        return await Table(self.client, target).wait_until_active(timeout=limit)
 
 
 def _service_message(error: BaseException) -> str:

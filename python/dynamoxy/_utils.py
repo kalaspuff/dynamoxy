@@ -143,6 +143,24 @@ def seconds(
     return MAX_SECONDS if result == float("inf") else result
 
 
+#: The message of dynamoxy's own cancellations: a reader that has all it needs cancels its requests ahead.
+_NOT_NEEDED = "dynamoxy needs no answer to this request any more"
+
+
+def cancel_unneeded(task: asyncio.Task[Any], *, cancelled: bool) -> None:
+    """Cancels a background request of a read that ends.
+
+    When the read ends because it was ``cancelled`` itself, so was the request, and it is reported as such. The
+    read notes that: ``sys.exception()`` may be one that its caller handles, in a cleanup.
+    """
+    task.cancel(None if cancelled else _NOT_NEEDED)
+
+
+def was_unneeded(error: asyncio.CancelledError) -> bool:
+    """Whether :func:`cancel_unneeded` cancelled the request, and not somebody who wanted its answer."""
+    return error.args == (_NOT_NEEDED,)
+
+
 def report_failure(what: str, error: Exception) -> None:
     """Logs that telling of a call failed (an event, a log line, a metric, a span; ``what`` it could not do).
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import pickle
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -325,6 +326,7 @@ def test_models_are_checked_when_called() -> None:
     [
         ({"dynamodb": None}, r"stream record event-100 \(INSERT\): it has no 'dynamodb' object"),
         ({"eventName": "UPSERT"}, "stream record 100: its eventName is 'UPSERT', not 'INSERT', 'MODIFY' or 'REMOVE'"),
+        ({"eventName": ["INSERT"]}, r"stream record 100: its eventName is \['INSERT'\], not"),
         ({"eventSource": "aws:kinesis"}, "it is not a DynamoDB Streams record \\(eventSource is 'aws:kinesis'\\)"),
         ({"dynamodb": {"SequenceNumber": "7", "NewImage": {"user_id": {"N": 5}}}}, "stream record 7 .* NewImage"),
         ({"dynamodb": {"SequenceNumber": "7", "OldImage": [1]}}, "its OldImage is a list"),
@@ -350,6 +352,26 @@ def test_malformed_records_are_refused(change: dict[str, Any], message: str) -> 
         list(streams.changes(malformed, User))
     with pytest.raises(dynamoxy.StreamRecordError, match="a stream record is a mapping, not a str"):
         list(streams.changes(["INSERT"], User))  # pyrefly: ignore[no-matching-overload]
+
+
+def test_the_records_after_one_that_does_not_decode_are_read_one_at_a_time() -> None:
+    old = {**user_item(), "name": 5}  # as another version stored it
+    records = [
+        record("INSERT", {"user_id": "u1"}, new=user_item(), sequence="1"),
+        record("MODIFY", {"user_id": "u1"}, new=user_item(), old=old, sequence="2"),
+        record("REMOVE", {"user_id": "u1"}, old=user_item(), sequence="3"),
+    ]
+    changes = streams.changes(records, User)
+    assert next(changes).sequence_number == "1"
+    with pytest.raises(dynamoxy.StreamRecordError) as raised:
+        next(changes)
+    assert raised.value.sequence_number == "2", "the old image counts too"
+    assert next(changes, None) is None, "the iterator ended"
+    read: list[str | None] = []
+    for one in records:
+        with contextlib.suppress(dynamoxy.StreamRecordError):
+            read += [change.sequence_number for change in streams.changes(one, User)]
+    assert read == ["1", "3"]
 
 
 def test_records_from_boto3() -> None:
