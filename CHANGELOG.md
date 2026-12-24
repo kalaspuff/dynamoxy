@@ -11,14 +11,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ## [0.10.0] - Unreleased
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
-and never change who a client is, batch writers write what they were given, and writes that two tasks make with one instance no longer
-undo each other. New are `delete_many()` for models with `unique` fields and models over tables whose items hold values in their keys only.
+and never change who a client is, batch writers write what they were given, and a `save()` after a call that was cut, or beside another
+task's call, loses far fewer changes. New are `delete_many()` for models with `unique` fields and models over tables whose items hold values in their keys only.
 It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 
 ### Upgrading to 0.10.0
 
 These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
-No migration is needed: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
+No migration is needed, but for the keys that the next list names last: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
 were read by each other, and both can work on one table while you deploy, or roll back.
 
 #### What changes in 0.10.0 without an error
@@ -41,6 +41,18 @@ were read by each other, and both can work on one table while you deploy, or rol
   - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
     the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
     the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
+
+- **Two kinds of values give another key**, so `get()` does not find an item that 0.9.1 stored under the old one. Only a key made of such a field,
+  itself or by a template, is concerned, the table's or an index's:
+  - A `timedelta`, in a process that lowered `decimal.getcontext().prec`. At 6 digits, 400 days and 5 seconds were stored as `34560000`, or as
+    `EVERY#3.45600E+7` by `template="EVERY#{every}"`. They are `34560005` and `EVERY#34560005` now, as in any other process always.
+  - A `Decimal` of a subclass that writes another number than it is, such as a rounded one: by its `__str__` where the field itself is the
+    key, by its `__format__` in a template.
+
+  A process that has neither needs nothing here. Otherwise, once no 0.9.1 process is left: where the table's key changes, write the item
+  under its new key and delete the one under the old, which has to go first in a model with `unique` fields, as it holds their values (keep a copy of it until
+  the new one is written). Where only the key of an index does, save the item with the exact value, which moves
+  it in the index: it is the same item, so **delete nothing**. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
 
 #### Before the deploy of 0.10.0
 
@@ -93,7 +105,7 @@ run with 0.10.0, lists the stored ones, which can still be read by queries, upda
   with a member that the nested document does not have, `decimal.InvalidOperation` for `Decimal("sNaN")`, `UnicodeEncodeError` for a lone surrogate
   given with a cursor. Stored JSON too deep to read is an `ItemDecodeError`.
 - Two tasks that write one instance at the same time get `VersionConflictError`, or `ConditionalCheckFailedError` without a `version()`, in cases
-  where the later write silently undid the other one. `refresh()` the instance, as for any conflict.
+  where the later write silently undid the other one, or was answered without what you had assigned. `refresh()` the instance, as for any conflict.
 - Texts of `TransportError` and `CredentialsError` changed. Look at the class and `.retryable`, not at the text.
 
 **6. Use each model once.** Markers and options of a field that had no effect raise `TypeError` when the model is first used, or as its class is
@@ -107,7 +119,9 @@ never done: check the stored items before you turn it on, as `unique` needs guar
   `codec=` and `UseCodec`);
 - `unique`, `immutable`, `created_at()`, `updated_at()`, `version()`, `ttl()` and keys in a `Document` or a pydantic model that is nested in an item;
 - `min_length`, `max_length` and `pattern` of a number or time, and constraints, `validators` and `immutable` of a field with a `template`;
-- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`.
+- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`;
+- an `Enum` with two members that are stored alike (`0.1` and `Decimal("0.1")`): give them values that differ. A member whose value is `None` is
+  refused in a field `Kind | None` as it is written.
 
 **7. Declare each table once, if your application creates its tables** (`client.create_tables()`, `ensure_tables()`, `table.create()`). They raise
 `TypeError` where models of one table contradict each other, which can stop a service that calls `ensure_tables()` as it starts. The message names the
@@ -121,8 +135,14 @@ A time given to `table.restore_to(at=...)` or `testing.purge_expired(at=...)` ne
 
 #### During the deploy of 0.10.0
 
-Processes of both versions may read and write the same items, and a rollback needs no steps. Only a field that you change to
-`from_key=True` is no longer stored, and 0.9.1 cannot read an item without it: make that change once no 0.9.1 process is left.
+Processes of both versions may read and write the same items, and a rollback needs no steps, with two exceptions:
+
+- A field that you change to `from_key=True` is no longer stored, and 0.9.1 cannot read an item without it: make that change once no
+  0.9.1 process is left.
+- Items under one of the two kinds of keys that are another now (`timedelta` under a lowered precision, some subclasses of `Decimal`; see above). Processes of one version do not find those of the other, so
+  that `create()` can make a second item beside the first. Stop the writes of such models from the start of the deploy until their items have
+  moved. To roll back after that, stop the writes
+  again, move the items back under their old keys, and start them again when only 0.9.1 processes are left.
 
 #### After the deploy of 0.10.0
 
@@ -154,7 +174,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   (`users.get("u1")`, `orders.query(customer_id="c1")`), deprecated in 0.9, raise a `TypeError` that names the key's fields
   ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 - **Breaking:** a batch writer writes the item as it was at `put()`, which runs the `before_save` hooks and encodes the item once. That takes
-  a third less CPU per item, and one instance can be put for several items. A queued put is left out when the
+  a fifth less CPU per item, and one instance can be put for several items. A queued put is left out when the
   same instance was saved, updated or deleted since ([guide](docs/guides/writing-data.md#batches),
   [ADR 0064](docs/adr/0064-a-batch-writer-writes-what-was-put.md), #485).
 - **Breaking:** a list, map or set in a field that a key template reads must not hold the template's separators in its
@@ -170,9 +190,11 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   won: the table was created with its type, and refused the items of the other model ([what to change](CHANGELOG.md#before-the-deploy-of-0100)).
 - **Breaking:** `table.restore_to(at=...)` raises `ValueError` for a datetime without a time zone. It was taken for the process's local time, so a restore
   could be hours off without an error. `testing.purge_expired(at=...)` refuses one too, as `testing.set_time()` does.
+- **Breaking:** an `Enum` whose members DynamoDB stores alike (`0.1` and `Decimal("0.1")`, `(1, 2)` and `[1, 2]`) raises `TypeError` when the model is first
+  used, since one member read back as the other. A field `Kind | None` refuses a member whose value is `None`, which read back as no member.
 - Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
   refuses them, instead of every 15 minutes.
-- `update()` of an instance takes about 6% less CPU.
+- `create()` and `save()` take about 2 µs more CPU per call than in 0.9.1, for the checks of tasks that share an instance.
 
 ### Fixed
 
@@ -186,21 +208,31 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   SDK's error, which could hold the output of a `credential_process` or the URL of the container endpoint.
 - With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
   once and never renewed. Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
-- **A cut write is no longer forgotten when another task that shares its instance is answered.** Of two `update()` calls of one instance at
-  once, the one that was cancelled after it was applied was applied again when it was made again. The answer of a `refresh()` or `update()` that comes after another task's `save()`
-  of a versioned instance no longer passes the values from before that save off as the version it stored: the next write
-  raises `VersionConflictError` instead of undoing it. `refresh()` reads the item again when another task wrote the instance meanwhile.
-- **A `save()` after two `update()` calls at once of an instance without a version undoes neither.** When their answers came in the other order, the
-  instance held the older item, and `save()` stored it. When both changed the same attribute, `save()` raises `ConditionalCheckFailedError` until a
-  `refresh()`, as nothing tells which value is the later one (#484).
 - **A `save()` or `put()` after an `update()` that was cut stores what you had assigned before that update.** When the cut update turned out to be applied,
   the assignments made before it were dropped without an error: `user.name = "Ada"`, an `update()` of another field that timed out, and `save()` answered as if
-  it had stored the name. Where the update changed a part of what you had assigned (a member of the map, an `add()` to the number), `save()` now raises
-  `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make. The same held for a cut `patch()`, `update(token=)` or transaction. 0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
-- **Tasks that share an instance lose no more answered writes when calls are cut.** A `save()` could take back an update of its own instance that was cut and applied while
-  another task's answer came, an `update()` given again with its `token=` could bring back older values, a cancelled update could undo what a `refresh()` had just read, a write planned while another call settled an earlier one could make the next `save()` of a new instance store its defaults over the item,
-  an update cut while a transaction read its items back could be applied twice, a transaction repeated with its `token=` and cancelled as it looked for the first attempt could be undone by the next `save()`, an update, save, put or batch write answered late could make an instance that was known to be behind its item savable again, and `delete_many()` could report an item as deleted that
-  another task was writing. In a model without a `version()`, a `save()` that cannot tell which values are newer now raises `ConditionalCheckFailedError` until a `refresh()`.
+  it had stored the name. The same held for a cut `patch()`, `update(token=)` or transaction. Where the update changed a part of what you had assigned (a
+  member of the map, an `add()` to the number), `save()` now raises `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make.
+  0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
+- **Tasks that share an instance lose fewer writes.** These cases of 0.9.1, in which a write was lost or made twice without an error, are fixed or refused now:
+  - Two `update()` calls at once: one that was cancelled after it was applied was applied again when it was made again, and when the answers came in the other order, the next
+    `save()` stored the older item (#484).
+  - A `save()` or `update()` followed by the late answer of another task's `refresh()` or `update()`: the instance held the older values, under the new version in a model with a `version()`, and
+    its next `save()` stored them.
+  - Writes answered while another task's call was cut: the next `save()`, an `update()` given again with its `token=`, or a transaction repeated with its `token=`
+    could undo them, and an update cut while a transaction read its items back could be applied twice.
+  - A field that one task assigned while another task's `update()` was made a second time (another writer had changed a unique value of the item) or settled an earlier cut
+    call, and was cut itself: the next `save()` left it out, and answered.
+  - A `save()`, `put()` or `create()`, alone or in a transaction, that waited for a `before_save` hook or for earlier steps while another task's
+    `update()` or `refresh()` replaced the assigned values: it answered without having stored them.
+
+  Where a write cannot be put right, it is refused now: with `VersionConflictError`, or with `ConditionalCheckFailedError` in a model without a `version()`. `refresh()` the instance, make the change again and save.
+
+  Some cases are left: an answered `update()` still replaces what was assigned to the instance and not saved (#505), `batch_put()` and a batch writer's `put()`
+  do not look for replaced values, a `before_save` hook that waits before it reads a field may store the replaced one, and a cut call whose request arrives late can be undone, nearly always only in
+  a model without a `version()`. Without one, a `patch()` that writes the whole item (as in a model with a validator) and is made a second time, or a transaction with
+  `tx.save()` or `tx.put()` repeated with its `token=` after DynamoDB forgot it, can also undo an update that another task made meanwhile (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
+- **An `update()` of a unique or derived value that is cancelled as it reads the item back no longer lets the instance undo what others wrote.** An instance of a model with a `version()`
+  that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` raises `VersionConflictError` now until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.
@@ -219,6 +251,13 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
   with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`). JSON text stored
   too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
+- **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
+  rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction. So was an amount given to `decrement()`.
+- A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say. A key template that reads
+  such a field renders the number too, not what its `__format__` gives ([keys that change](CHANGELOG.md#what-changes-in-0100-without-an-error)).
+- **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
+  `ItemDecodeError`; items stored so can be read now.
+- A `memoryview` that was released raises `ValidationError` as other values that cannot be stored do, instead of `ValueError`.
 - `created_at()` and `updated_at()` of a `dynamoxy.Model` ignored a `dynamoxy.UseCodec` in their annotation without an error, and an instance
   held microseconds that such a codec had not stored, in pydantic models too.
 - `enable_point_in_time_recovery()` and `create_backup()` of a table that was just created wait until DynamoDB has backups of it, for up to
@@ -241,10 +280,15 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - A dict, set or list given to `client.table()` that another thread changes while it is converted is written as it was at one moment. Members
   could be left out, repeated or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch. This
   holds without a GIL too.
+- A list, set, dict or untyped field that another thread changes while the item is written is stored as it was at one moment. A list whose elements
+  are converted (`list[date]`) could be stored with elements repeated or missing, and a set or dict raised a `RuntimeError`.
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. So it is with an event loop
   whose futures have methods in Python, in which a handler may run: the call was lost, and its caller waited for good. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.
+- **An `update()` of many members of a map takes time by their number.** Each path was compared with each before it, so a client that chose how many
+  members an update writes could block the event loop: 4,000 took 0.8 seconds, and 16,000 took 12, before the update was refused as too long. 0.9.1
+  and earlier have this: there, limit the number of members first.
 - **A transaction of more than 200 steps is refused before it reads anything.** Its deletes and updates by key of models with `unique` fields read their items one after the
   other before the limit of 100 operations was checked, so a client whose list of ids reached a transaction could make a request of 10,000 ids cost as many
   reads, and fail. 0.9.1 and earlier have this: there, check the length of the list first.
