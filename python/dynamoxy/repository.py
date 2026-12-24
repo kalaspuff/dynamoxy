@@ -576,6 +576,8 @@ class _WritePlan:
         self.late: bool = False
         # The earlier writes of its instance that its call found stored, and on whose item it is made.
         self.found: tuple[_WritePlan, ...] = ()
+        # The write id of the item that the commit of an update left, as its instance may hold another task's.
+        self.shown: str | None = None
 
     def may_be_late(self, item: Mapping[str, Any] | None) -> bool:
         """Whether its request may still be applied, after another write was, or a read that gave ``item``.
@@ -3515,6 +3517,7 @@ class Repository[M]:
                 )
             if attributes is not None:
                 assert write.basis is not None
+                write.shown = attributes.get(WRITE_ID_ATTRIBUTE)
                 self._take(instance, write.basis, attributes, applied=changing)
 
         async def after() -> None:
@@ -4491,8 +4494,7 @@ class Repository[M]:
         write = sent[-1]
         state = self.schema.state(write.owner) if write.owner is not None else None
         if view is not None and state is not None:
-            left = (state.stored or {}).get(WRITE_ID_ATTRIBUTE)
-            _drop_pending(state, [one for one in view.found if one.write_id != left])
+            _drop_pending(state, [one for one in view.found if one.write_id != write.shown])
 
     async def _update_with_token(
         self,

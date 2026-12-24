@@ -346,6 +346,7 @@ LOST = [
     ),
     pytest.param("888756863", 3, 0.45, id="an answer ended a later attempt with the same token"),
     pytest.param("300053455", 12, 0.1, id="the same, of a transaction"),
+    pytest.param("4300050216", 6, 0.45, id="a repeated token ended a commit that was cut after its first attempt"),
     pytest.param("20225744", 16, 0.45, id="the same, of a transaction that is saved after"),
     pytest.param("20200952", 16, 0.45, id="an update arrived after a refresh"),
     pytest.param("905140", 4, 0.25, id="an update arrived after a later call was answered"),

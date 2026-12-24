@@ -2379,3 +2379,69 @@ async def test_values_assigned_before_and_during_an_update_stay_changes(client: 
     await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (stored.views, stored.clicks) == (5, 3)
+
+
+class LoggedTally(Model, table="shared-logged-tallies"):
+    tally_id: Attr[str] = partition_key()
+    views: Attr[int] = field(default=0)
+    clicks: Attr[int] = field(default=0)
+    log: Attr[list[str]] = field(default_factory=list)
+
+
+async def test_a_repeated_token_that_answers_for_an_earlier_write_does_not_end_the_cut_one_after_it(
+    client: dynamoxy.Client,
+) -> None:
+    """A repeated token's call that finds a cut commit in the item: made again, that commit must not add twice.
+
+    DynamoDB answers the call as the first one with its token. Its instance fell behind meanwhile and keeps an older
+    item: that does not say that the commit was replaced.
+    """
+    await client.create_tables(LoggedTally)
+    tallies = client.model(LoggedTally)
+    tally = await tallies.create(LoggedTally(tally_id="t1"))
+    waits: dict[str, tuple[str, bool]] = {"slow": ("UpdateItem", True), "late": ("TransactWriteItems", False)}
+    held = {name: asyncio.Event() for name in waits}
+    goes_on = {name: asyncio.Event() for name in waits}
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        task = asyncio.current_task()
+        assert task is not None
+        operation, answered = waits.get(task.get_name(), ("", False))
+        if request.operation == operation and not answered:
+            held[task.get_name()].set()
+            await goes_on[task.get_name()].wait()
+        response = await call_next(request)
+        if request.operation == operation and answered:
+            held[task.get_name()].set()
+            await goes_on[task.get_name()].wait()
+        if task.get_name() == "cut" and request.operation == "TransactWriteItems":
+            raise asyncio.CancelledError
+        return response
+
+    client.use(middleware)
+
+    async def click() -> None:
+        await tallies.update(tally, LoggedTally.clicks.add(1), token="click")
+
+    async def slow() -> None:
+        await tallies.update(tally, LoggedTally.clicks.add(10))
+
+    async def commit() -> None:
+        async with client.transaction() as tx:
+            tx.update(tally, LoggedTally.log.append(["commit"]))
+
+    first = asyncio.create_task(slow(), name="slow")
+    await asyncio.wait_for(held["slow"].wait(), 10)
+    await click()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(commit(), name="cut")
+    late = asyncio.create_task(click(), name="late")
+    await asyncio.wait_for(held["late"].wait(), 10)
+    goes_on["slow"].set()  # its answer is older than the item: the instance is behind
+    await first
+    goes_on["late"].set()
+    await late
+    with contextlib.suppress(dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
+        await commit()
+    now = await tallies.get_or_raise(LoggedTally.tally_id.eq("t1"), consistent=True)
+    assert (now.clicks, now.log) == (11, ["commit"])
