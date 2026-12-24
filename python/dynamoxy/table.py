@@ -134,14 +134,22 @@ class TableDefinition:
     models: tuple[type[Any], ...] = ()
 
     def attribute_definitions(self) -> list[tuple[str, str]]:
-        """Types of every key attribute of the table and its indexes."""
+        """Types of every key attribute of the table and its indexes.
+
+        Raises:
+            TypeError: Two keys use one attribute with different types: DynamoDB gives it one.
+        """
         definitions: dict[str, str] = {}
         keys = [self.partition_key, self.sort_key]
         for index in self.indexes:
             keys += [index.partition_key, index.sort_key]
         for key in keys:
-            if key is not None:
-                definitions[key[0]] = key[1]
+            if key is not None and definitions.setdefault(key[0], key[1]) != key[1]:
+                kinds = f"{definitions[key[0]]} and as {key[1]}"
+                raise TypeError(
+                    f"keys of table {self.name!r} and its indexes use the attribute {key[0]!r} as {kinds}: "
+                    "a key attribute has one type; store one of them in another attribute"
+                )
         return sorted(definitions.items())
 
 
@@ -192,12 +200,11 @@ def create_table_params(
     return params
 
 
-def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
-    """Table definitions for models; models sharing a table are merged.
+def models_by_table(models: Iterable[type[Any]]) -> dict[str, list[type[Any]]]:
+    """The models of each table, by its logical name, whether or not they agree on how it is defined.
 
     Raises:
-        TypeError: Models of one table disagree about keys, an index or the TTL attribute, or a
-            model has no table.
+        TypeError: A model has no table.
     """
     by_table: dict[str, list[type[Any]]] = {}
     for model in models:
@@ -205,8 +212,18 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
         if not schema.is_table or schema.table is None:
             raise TypeError(f"{model.__name__} has no table; declare it with class {model.__name__}(..., table='name')")
         by_table.setdefault(schema.table, []).append(model)
+    return by_table
+
+
+def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
+    """Table definitions for models; models sharing a table are merged.
+
+    Raises:
+        TypeError: Models of one table disagree about keys, the type of an attribute that keys use, an
+            index or the TTL attribute, or a model has no table.
+    """
     definitions = []
-    for table, members in by_table.items():
+    for table, members in models_by_table(models).items():
         partition: KeyAttribute | None = None
         sort: KeyAttribute | None = None
         sort_seen = False
@@ -257,20 +274,24 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
                         merged = tuple(dict.fromkeys(existing.projection.attributes + definition.projection.attributes))
                         projection = Projection("INCLUDE", merged) if merged else Projection.keys_only()
                     definition = dataclasses.replace(definition, projection=projection)
+                if existing is not None:
+                    what = f"the throughput of index {spec.name!r}"
+                    throughput = _merge(table, existing.throughput, definition.throughput, what, members)
+                    definition = dataclasses.replace(definition, throughput=throughput)
                 indexes[spec.name] = definition
             if schema.ttl_field is not None:
                 ttl = _merge(table, ttl, schema.ttl_field.attribute, "the TTL attribute", members)
         assert partition is not None
-        definitions.append(
-            TableDefinition(
-                name=table,
-                partition_key=partition,
-                sort_key=sort,
-                indexes=tuple(indexes.values()),
-                ttl_attribute=ttl,
-                models=tuple(members),
-            )
+        definition = TableDefinition(
+            name=table,
+            partition_key=partition,
+            sort_key=sort,
+            indexes=tuple(indexes.values()),
+            ttl_attribute=ttl,
+            models=tuple(members),
         )
+        definition.attribute_definitions()  # raises before anything is sent for any of the tables
+        definitions.append(definition)
     return definitions
 
 
@@ -1137,7 +1158,10 @@ class Table:
             BackupError: Point-in-time recovery is not enabled, ``at`` is before the
                 earliest restorable time or in the future (``InvalidRestoreTimeException``), or the
                 target exists.
+            ValueError: ``at`` has no time zone: the wrong hours could be restored without an error.
         """
+        if at is not None and at.utcoffset() is None:
+            raise ValueError("restore_to() needs a datetime with a time zone for at=, such as datetime.now(UTC)")
         target_name = self.client.table_name(target)
         output = await self.client.call(
             "restore_table_to_point_in_time",

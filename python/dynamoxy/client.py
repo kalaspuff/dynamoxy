@@ -1341,11 +1341,11 @@ class Client:
         return changed
 
     async def delete_tables(self, *models: type[Any], wait: bool = True, missing_ok: bool = True) -> None:
-        """Deletes the tables of ``models``."""
-        from dynamoxy.table import definitions_for
+        """Deletes the tables of ``models``, also of models that disagree on how a table is defined."""
+        from dynamoxy.table import models_by_table
 
-        for definition in definitions_for(models):
-            await self.table(definition.name).delete_table(wait=wait, missing_ok=missing_ok)
+        for name in models_by_table(models):
+            await self.table(name).delete_table(wait=wait, missing_ok=missing_ok)
 
     async def list_tables(self) -> list[str]:
         """Every table name of the account and region (all pages)."""
