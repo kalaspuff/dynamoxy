@@ -1975,17 +1975,18 @@ class Repository[M]:
                 values = [(operand.value, False)]
             else:
                 amounts = [operand.value]
+        checks: list[tuple[Any, Any, bool]] = [(codec, value, part) for value, part in values]
         inner = codec
         while isinstance(inner, (OptionalCodec, RootModelCodec)):
             inner = inner.inner
-        # The sum is what must read back: for a number that means a whole amount where the field takes whole ones.
+        # Only the type of an amount is checked: the rules of a RootModel are for the sum.
         if isinstance(inner, (IntCodec, AnyCodec)) or inner.dynamo_type not in (None, "N"):
-            values += [(amount, False) for amount in amounts]
-        for value, part in values:
+            checks += [(inner, amount, False) for amount in amounts]
+        for reads, value, part in checks:
             stored = _as_stored(value)
             if stored is MISSING:
                 continue  # said when the request is built
-            problem = unreadable_value(codec, stored, part=part)
+            problem = unreadable_value(reads, stored, part=part)
             if problem is not None:
                 at = f" (at {action.path.shown()})" if steps else ""
                 raise validation_error(
