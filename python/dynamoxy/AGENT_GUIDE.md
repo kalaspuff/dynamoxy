@@ -292,7 +292,7 @@ class Booking(dynamoxy.Model, table="bookings"):
     guests: Attr[int]
 
     @dynamoxy.validator
-    def check_capacity(self) -> None:  # runs on construction and before every write
+    def check_capacity(self) -> None:  # runs on construction (not a PydanticModel's) and before every write
         if self.guests > 2 * self.nights + 4:
             raise ValueError("too many guests for this stay")
 
@@ -314,7 +314,7 @@ class Booking(dynamoxy.Model, table="bookings"):
 ```
 
 The other hook points are `before_update`, `before_delete` and `after_delete`; all but `after_load` may
-be async. Hooks run in repositories and transactions alike; writes by key run none. `before_update` hooks
+be async. Hooks run in repositories and transactions alike; writes by key run none, but for `patch()`'s `before_save` and `after_save`. `before_update` hooks
 can abort, but the update only writes its actions: what they assign to the instance stays in it, and the next `save()` stores it. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
@@ -362,7 +362,7 @@ Index projections: `Projection.all()` (default), `Projection.keys_only()`,
 to the attribute name. Items without the index key attributes are not in the index (sparse
 indexes). Key attributes, of the table or an index, never hold empty text or binary: writes
 refuse `""` there with `ValidationError` before any request (except the defaults an upsert
-writes only if it creates the item: DynamoDB refuses those, also a `ValidationError`), so declare an index key field
+writes only if it creates the item and `set_if_not_exists("")`: DynamoDB refuses those, also a `ValidationError`), so declare an index key field
 `X | None` (`None` stores no attribute) rather than `field(default="")`. For models with an entity type, dynamoxy also projects the type attribute (`_type`)
 into `KEYS_ONLY`/`INCLUDE` indexes it creates.
 
@@ -498,7 +498,7 @@ Checkers refuse a misspelled field, a value of another type and another model's 
 sort key, a field that is no key and an index read with the table's key raise `ValueError` before
 any request. `eq()` makes a key value, `==` a condition (`where()`, `filter()`, `condition=`):
 neither takes the place of the other. Tuples of key values name items with several key fields in
-`batch_get`. Plain values and keyword arguments (`users.get("u1")`,
+`batch_get`. In reads, plain values and keyword arguments (`users.get("u1")`,
 `orders.query(customer_id="c1")`) raise `TypeError`, and checkers refuse them. A value of a templated key
 field is the stored key (`Order.pk.eq("CUSTOMER#c1")`): it must have the template's form, else
 `ValidationError`, so pass the template's fields instead. Key values (of reads, queries,
@@ -592,7 +592,7 @@ to write instead:
   `count()` and `exists()` need neither. Local indexes read the missing attributes from the
   table. Query filters on attributes an index does not hold, and projections of them from a
   global index without `.hydrate()`, raise `ValidationError` (DynamoDB refuses them); a scan
-  filter of them raises `ValueError` (it would never match).
+  filter of a global index on them raises `ValueError` (it would never match).
 - `.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are
   always read; other fields take their defaults, and required ones stay unset, raising
   `AttributeError` when read). They can be `update()`d, `delete()`d and `refresh()`ed by the key
@@ -707,7 +707,7 @@ await users.update(User.user_id.eq("u1"), User.name.set("Ada"))  # by key, witho
 await users.update(user, User.visits.set(User.visits + 10), condition=User.visits < 100)
 await stats.update(PageStats.page.eq("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
 
-deleted = await users.delete(user)  # returns the deleted item, or None
+deleted = await users.delete(user)  # returns the deleted item, or None (with a version(): VersionConflictError)
 await users.delete("u3", condition=User.visits == 0)  # missing: ConditionalCheckFailedError, .item None
 ```
 
@@ -721,7 +721,7 @@ the item reads back the default; fields without one refuse it. Numbers are check
 with the stored result. What was assigned to other fields and not saved stays on top (`user.name = "x"` before
 `users.update(user, User.visits.add(1))`: the item gets the visit, and the next `users.save(user)` the name). Of a field that was assigned
 too, `set()`, `remove()` and `patch()` win, and `add()`, `append()` or a nested path raise `ConditionalCheckFailedError`
-(`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. When another writer changed the assigned field meanwhile, the next `save()` or `put()` raises the same error rather than undo it:
+(`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. When the answer shows that another writer changed the assigned field meanwhile, the next `save()` or `put()` raises the same error rather than undo it:
 `update()` the field with `.set()`, or `refresh()`, change again, save. Updates re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
 fields a key template uses. Keys can be stored keys or field values
@@ -868,24 +868,24 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
-- A write that creates or deletes an item with a unique value, or changes the value, is a transaction: twice the write capacity, plus one guard write per
-  changed value. Other writes cost as usual. Batch writes are refused for them.
+- A write that creates or deletes an item with a unique value, or changes the value, is a transaction: twice the write capacity, plus two guard writes per
+  changed value (one to set, remove or delete it). Other writes cost as usual. Batch writes are refused for them.
 - When another writer changed the unique values of a loaded instance, `put()`, and `save()`,
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
-  raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
-  a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
+  raises `ConditionalCheckFailedError` instead (a transaction in its `TransactionCanceledError`): `refresh()` the instance and retry. So does an upsert of
+  a loaded instance when the item is gone: `create()` the instance.
 - **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
   unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, keys of missing items too. One
   conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
   When its `.error` is set, the call stopped early (throttling, network, permission; `.failed` items it did not try have the error `None`): make it again
   later. Else the items changed (`VersionConflictError`): read them again, then delete those. An instance with a `version()` whose item another
-  call deleted is reported so too, with `.error.item` `None`: nothing is left to do (a query of an index may still return such items). The same call again is always safe. Never delete
+  call deleted is reported so too, with `.error.item` `None`: nothing is left to do (a query of an index may still return such items). The same call again is safe, but deletes an item that was created under a key, or an instance without a version, since. Never delete
   such items with `table.batch_write()` or `delete_item()`: their values would stay taken. To delete a partition of several models,
   query a `client.collection(...)`, `batch_delete()` the models without unique fields, `delete_many()` the others, and
   repeat until the query is empty.
 - Guard items are hidden from repository reads: at a guard's key, `get()` returns `None`,
-  `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError`, and queries of its partition
+  `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError` (all raise `ValidationError` where a key template has another form), and queries of its partition
   read nothing (without a request), so no read tells whether a value is taken. Scans and counts
   leave guards out; dict-level reads (`repo.table`) see them. Model writes refuse a partition key
   value that starts with `_unique#` (`ValidationError`, before any request).
@@ -902,8 +902,8 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
 
 ## 7. Optimistic locking
 
-With a `version()` field, every write of a loaded instance checks that the stored version is the
-one it was loaded with:
+With a `version()` field, `save()`, `update()`, `patch()` and `delete()` of a loaded instance check that the stored
+version is the one it was loaded with (`put()` and batch writes do not):
 
 ```python
 async def rename(user_id: str, name: str) -> User:
@@ -961,7 +961,7 @@ async with client.transaction() as tx:  # commits when the block ends without an
 
 Model operations behave exactly like their repository counterparts (validation, hooks, versions,
 timestamps, unique guards, derived keys). Saved and updated instances hold what is stored after the commit.
-A transaction is all-or-nothing and costs twice the capacity of the same writes. Limits: 100
+A transaction is all-or-nothing and costs twice the capacity of the same writes (index writes cost the same). Limits: 100
 operations (guard items count), 4 MB, and one operation per item (guard items included: two
 steps that take or free one unique value raise `ValidationError` before the commit).
 
@@ -1098,7 +1098,7 @@ class Order(Model, table="app", entity="Order"):
   are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys
   without the prefix, `get()`'s too, raise `ValidationError`; of nested prefixes, `order#` and
   `order#line#`, the longest has an item, and the other model neither reads nor writes it) or
-  `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
+  `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: queries and scans filter on it, reads by key leave out what another model claims, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. Keep the old service's timestamp format
   (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds, for `created_at()` too: `Attr[Annotated[datetime, dynamoxy.UseCodec(Seconds())]]`). Writes add `_wid`: where the old service
@@ -1106,7 +1106,7 @@ class Order(Model, table="app", entity="Order"):
 - Old items whose keys hold values that no attribute does (`sk = "EVT#<time>#<id>"`, no `time` attribute): declare
   the fields `at: Attr[datetime] = field(from_key=True)` with the usual key templates. They are read from the stored key
   and never stored; with `write_ids=False` and `SortKeyPrefix` writes keep the old layout. Give them to reads by key
-  and `query()` as usual. Conditions, filters, projections and updates of them raise `ValidationError` (DynamoDB cannot
+  and `query()` as usual. Conditions, filters and projections of them raise `ValidationError`, updates `ValueError` (DynamoDB cannot
   see them): use the key, `.where(Event.sk.begins_with("EVT#2026-05"))`. A key in another form than the
   field writes (`12:00:00Z` for `12:00:00.000000+00:00`, `7` for `{n:03d}`) raises `ItemDecodeError`: give the
   field a `codec=` that writes the stored form (`codec=Seconds()` below). Keys that could be read in two ways raise `TypeError` when the class is defined
@@ -1642,7 +1642,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
-  instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
+  instance's next write (not one in a transaction or batch) settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
   condition too; two different `token=` make two updates) returns without applying it twice, another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
   An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
@@ -1787,7 +1787,7 @@ conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.
 `aws.dynamodb.*`), and metrics are recorded: `db.client.operation.duration`,
 `db.client.response.returned_rows`, `dynamoxy.consumed_capacity`, `dynamoxy.request.attempts`,
 `dynamoxy.request.throttles`; a span of a call that failed with `ThrottlingError` has
-`dynamoxy.throttling_reasons`, and one of a cancelled call names `asyncio.CancelledError` in `error.type`. Configure with `dynamoxy.Telemetry(...)` (providers, and
+`dynamoxy.throttling_reasons`, and one of a cancelled call has the `error.type` `CancelledError`. Configure with `dynamoxy.Telemetry(...)` (providers, and
 `record_expressions=True` to add expressions, never values, to spans).
 
 ### On demand
@@ -1812,7 +1812,7 @@ client.metrics()  # counters per operation since the client started: calls, erro
 
 ### Middleware
 
-Middleware wraps every call and may inspect or change the request:
+Middleware wraps every call (but the polls of waiters) and may inspect or change the request:
 
 <!-- example: setup
 def current_tenant() -> str:
@@ -1821,8 +1821,9 @@ def current_tenant() -> str:
 
 ```python
 async def tenant_guard(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-    if request.table is not None and not request.table.startswith(current_tenant()):
-        raise PermissionError(request.table)
+    # None: a transaction, a batch of several tables or PartiQL, whose tables are in request.params (refused here).
+    if request.table is None or not request.table.startswith(current_tenant()):
+        raise PermissionError(request.table or request.operation)
     return await call_next(request)
 
 
