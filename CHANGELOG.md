@@ -185,8 +185,6 @@ under the old ones, which only scans return. Stop the writers while you move the
   `update()` or `patch()` left, the call is refused before anything is sent.
 - A `save()`, `put()`, `create()` or transaction that is refused or fails before anything is stored puts back what its `before_save` hooks changed in the instance. They ran on
   their own results in the next call: a counter counted twice, and a value made from an older one replaced what a cut `patch()` had stored.
-- What a `before_save` hook makes of a field for a `save()`, `put()`, batch put or transaction that is still under way is no change of the application's: an `update()` of the
-  instance that is answered meanwhile shows what is stored, and the next `save()` is not refused for it ([#561](https://github.com/kalaspuff/dynamoxy/issues/561)).
 - `dynamoxy.changes()` raises `ValueError` when a `before_save` hook changes the key, as `save()` and `patch()` do. It left that change out, and gave the others.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
