@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload, override
 
 from dynamoxy._utils import MISSING, negated
 from dynamoxy.errors import FieldError, ValidationError, validation_error
-from dynamoxy.expressions import _O, _T, Function, Operand, Path, Value, is_field_step
+from dynamoxy.expressions import _O, _T, Function, Operand, Path, Value, encoded_value, is_field_step
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -132,7 +132,7 @@ class FieldPath(Path[_T, _O]):
             return Value(None)
         codec = codec or self.spec.codec
         try:
-            return Value(codec.encode(codec.validate(value)))
+            return encoded_value(codec, codec.encode(codec.validate(value)))
         except (ValueError, ValidationError) as error:
             if isinstance(error, ValidationError) and error.errors:
                 raise  # it names the field of a nested document

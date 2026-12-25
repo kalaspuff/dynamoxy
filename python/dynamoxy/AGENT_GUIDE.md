@@ -509,7 +509,7 @@ field is the stored key (`Order.pk.eq("CUSTOMER#c1")`): it must have the templat
 (`field(validators=(str.lower,))` makes `User.email.eq("Ada@Example.com")` find `ada@example.com`),
 and a value the field refuses raises `ValidationError` before any request; conditions (`where()`,
 `filter()`) compare the value as given. Pydantic models run the field's pydantic validators on key
-values and on values `update()` sets, except validators that take a `ValidationInfo` and model
+values and on values `update()` sets (also inside a field: an element, a map's member, what is appended), except validators that take a `ValidationInfo` and model
 validators.
 
 Stored keys (`{"user_id": "u1"}`, `User.key(User.user_id.eq("u1"))`) are used as they are by the

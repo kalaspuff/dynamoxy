@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import enum
+import functools
 import json
 import operator
 import sys
@@ -142,6 +143,11 @@ class Codec[T]:
                 (``float``, ``datetime`` and ``timedelta`` round what is finer than they are).
         """
         return value
+
+    @property
+    def by_model(self) -> bool:
+        """Whether a pydantic ``RootModel`` validates the values."""
+        return False
 
     def element(self) -> Codec[Any] | None:
         """The codec of collection elements (lists and sets), if any."""
@@ -1100,6 +1106,11 @@ class OptionalCodec[T](Codec[T | None]):
         """The inner codec's type."""
         return self.inner.dynamo_type
 
+    @property
+    @override
+    def by_model(self) -> bool:
+        return self.inner.by_model
+
     @override
     def validate(self, value: Any) -> T | None:
         if value is None:
@@ -1482,10 +1493,22 @@ class RootModelCodec(Codec[Any]):
         self.model = model
         self.inner = inner
 
+    @functools.cached_property
+    def rules(self) -> Any:
+        """What pydantic checks of the elements or members of the root value (``None``: unknown)."""
+        from dynamoxy._pydantic import root_rules
+
+        return root_rules(self.model)
+
     @property
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """The type of the root value."""
         return self.inner.dynamo_type
+
+    @property
+    @override
+    def by_model(self) -> bool:
+        return True
 
     def _model(self, value: Any) -> Any:
         from pydantic import ValidationError as PydanticValidationError
@@ -1546,6 +1569,19 @@ class RootModelCodec(Codec[Any]):
     @override
     def key_type(self) -> str | None:
         return self.inner.key_type()
+
+
+def root_as_given(codec: Any, value: Any) -> set[Any]:
+    """The elements of ``value``, given for a set that a ``RootModel`` holds, encoded without the model's validators.
+
+    None of those of an instance of the model, which has only what they returned.
+    """
+    while isinstance(codec, (OptionalCodec, RootModelCodec)):
+        codec = codec.inner
+    try:
+        return codec.encode(codec.validate(value)) or set()
+    except (ValueError, ValidationError):
+        return set()
 
 
 def _is_root_model(annotation: type[Any]) -> bool:

@@ -63,6 +63,8 @@ What the guides promised, and the code did not keep. Each raises an error now, b
   (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
   stores it under another, is refused. So is, through an untyped path of a whole field, a `None`, an appended element or an added number that the field cannot read back
   (`F("score").set(None)`, `F("names").append([5])`).
+- `update()` checks what it writes inside a field against pydantic's constraints and validators of the element, as a set of the whole field does ([#568](https://github.com/kalaspuff/dynamoxy/issues/568)):
+  with `scores: list[Annotated[int, Field(ge=0)]]`, `attr(Player.scores)[0].set(-1)` and `append([-1])` stored an item that no read could decode. A value that a validator changes is stored changed.
 - An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
 - **Reads of a `JsonValue` field** raise `ItemDecodeError` for a set or binary data that another writer stored. A `PydanticModel` turned them into a list and text, and the next `save()`
   stored that. Declare the field `Any` to read them.

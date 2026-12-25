@@ -23,13 +23,13 @@ need escaping. :class:`ExpressionBuilder` compiles everything for one request.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, cast, overload, override
 
-from dynamoxy._utils import negated
+from dynamoxy._utils import MISSING, negated
 from dynamoxy.errors import ValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from datetime import timedelta
     from decimal import Decimal
 
@@ -264,6 +264,17 @@ class Value(Operand):
         return f"Value({self.value!r})"
 
 
+class ModelValue(Value):
+    """A value that a pydantic ``RootModel`` has validated: its validators must not run on it again."""
+
+    __slots__ = ()
+
+
+def encoded_value(encoder: object, encoded: Any) -> Value:
+    """The operand of a value that ``encoder`` has validated and encoded."""
+    return (ModelValue if getattr(encoder, "by_model", False) else Value)(encoded)
+
+
 class Size(Operand, Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """``size(path)``."""
 
@@ -367,6 +378,26 @@ def stored_literals(operand: Operand | None) -> list[tuple[Any, bool]]:
         parts = stored_literals(operand.first) + stored_literals(operand.second)
         return [(value, True) for value, _ in parts if value != []]
     return []
+
+
+def with_literals(operand: Operand | None, change: Callable[[Any], Any], *, parts: bool) -> Operand | None:
+    """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them.
+
+    ``parts``: they are parts of a list or set, whose elements a model has validated if it validated the part.
+    """
+    if parts and isinstance(operand, ModelValue):
+        return operand
+    if isinstance(operand, Value):
+        value = change(operand.value)
+        return operand if value is operand.value or value is MISSING else Value(value)
+    if isinstance(operand, IfNotExists):
+        return IfNotExists(operand.path, cast("Operand", with_literals(operand.default, change, parts=parts)))
+    if isinstance(operand, ListAppend):
+        first, second = (
+            cast("Operand", with_literals(one, change, parts=parts)) for one in (operand.first, operand.second)
+        )
+        return ListAppend(first, second)
+    return operand
 
 
 def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:
@@ -498,7 +529,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
             return _operand(value, None)
         validate = getattr(encoder, "validate", None)  # not in the protocol: a codec may only encode
         try:
-            return Value(encoder.encode(validate(value) if validate is not None else value))
+            return encoded_value(encoder, encoder.encode(validate(value) if validate is not None else value))
         except (ValueError, ValidationError) as error:
             if isinstance(error, ValidationError) and error.errors:
                 raise  # it names the field of a nested document
@@ -747,7 +778,12 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def delete(self, values: _T) -> UpdateAction[_O]:
         """``DELETE path values``: removes elements from a set."""
-        return UpdateAction("DELETE", self, self._value(values))
+        operand = self._value(values)
+        if isinstance(operand, ModelValue) and operand.value:  # as given too: another tool may have stored them so
+            from dynamoxy.codecs import root_as_given
+
+            operand = ModelValue({*operand.value, *root_as_given(self.encoder, values)})
+        return UpdateAction("DELETE", self, operand)
 
     def discard(self, values: _T) -> UpdateAction[_O]:
         """Alias of :meth:`delete` (set semantics: missing elements are ignored)."""
@@ -792,8 +828,8 @@ def F(name: str, *elements: str | int) -> Path[Any]:  # noqa: N802 - mirrors com
     """An untyped path: ``F("address", "city")`` or ``F("address")["city"]``.
 
     Values compared with untyped paths are stored as given (they must be DynamoDB-compatible:
-    str, int, float, Decimal, bytes, bool, None, list, dict or set). An ``update()`` of a model refuses those of a
-    type that its field would not read back.
+    str, int, float, Decimal, bytes, bool, None, list, dict or set). An ``update()`` of a model refuses those
+    that its field would not read back.
     """
     return Path(name, *elements)
 

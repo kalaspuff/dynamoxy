@@ -52,7 +52,10 @@ validators (`AfterValidator(str.lower)` makes `attr(Customer.customer_id).eq("Ad
 `@field_validator`s, under the model's config. Validators that take a `ValidationInfo` do not run on
 such values, since they may read other fields, which a single value does not have; nor do model
 validators. A field whose `PlainValidator` takes a `ValidationInfo` (it replaces the field's whole
-validation, so it cannot be left out) has only its type checked. Pydantic has no public API that
+validation, so it cannot be left out) has only its type checked. A value set at a path to a list's element or a
+map's member, and what `append()` and `add()` put into a list or set, are held to the element's constraints and
+validators too (`delete()` removes an element as given and as they return it), but not to those of the whole field (its `max_length`). In a list or map with a `BeforeValidator`,
+or a nested model with a `mode="before"` validator, only their types are checked, as that validator may correct them. Pydantic has no public API that
 validates one field, so dynamoxy builds a validator from the field's part of the model's core
 schema.
 
