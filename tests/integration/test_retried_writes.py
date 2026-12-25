@@ -485,7 +485,9 @@ async def test_a_cut_rewrite_that_settled_an_update_keeps_the_update_when_settle
 
 
 @pytest.mark.usefixtures("tables")
-async def test_a_write_that_settles_its_earlier_attempt_runs_its_before_hooks_once(client: dynamoxy.Client) -> None:
+async def test_a_write_that_settles_its_earlier_attempt_runs_its_hooks_once_but_for_before_save(
+    client: dynamoxy.Client,
+) -> None:
     players = client.model(Player)
     calls: list[str] = []
     for kind in ("before_save", "before_update", "before_delete", "after_save", "after_update", "after_delete"):
@@ -495,8 +497,8 @@ async def test_a_write_that_settles_its_earlier_attempt_runs_its_before_hooks_on
     await cut(client, "PutItem", player.save())
     calls.clear()
     player.name = "Cy"  # a rewrite on the version the cut save stored
-    await player.save()
-    assert calls == ["before_save", "after_save"]
+    await player.save()  # whose hook sees the item it stores, too
+    assert calls == ["before_save", "before_save", "after_save"]
     await cut(client, "UpdateItem", player.update(Player.score.add(1)))
     calls.clear()
     await player.update(Player.history.append(["x"]))  # another update, applied on the item the cut one left

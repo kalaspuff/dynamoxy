@@ -143,7 +143,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
-  write on top, and a hook that counts or appends stored its change twice).
+  write on top, and a hook that counts or appends stored its change twice). Since 0.11, the
+  `before_save` hooks of a put do run again, on an instance of the item found with the application's
+  changes, as they may encrypt what they are given or make one field from another: what the first run
+  changed is left out, so that a hook that counts still counts once ([0066](0066-an-instance-is-an-item-and-the-changes-on-top.md)).
 * Tasks may share an instance, and answers may come in another order than the writes. What the instance holds then, which changes stay on
   top of an item, and when it is behind it, is what ADR 0066 says. Of two updates that were both cut and applied, only the later one can be
   recognized by the item: a token is for that.

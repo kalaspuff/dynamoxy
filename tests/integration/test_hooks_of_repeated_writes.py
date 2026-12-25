@@ -159,6 +159,29 @@ async def test_a_field_is_made_from_what_is_stored(client: dynamoxy.Client, mode
     assert (now["holder"], now["search"], card.holder, card.search) == ("Dan", "dan", "Dan", "dan")
 
 
+@EACH_MODEL
+@PUTS
+async def test_a_hook_that_counts_counts_each_call_once(client: dynamoxy.Client, model: type[Any], put: str) -> None:
+    cards = Cards(client, model)
+
+    def count(card: Any, _: HookContext) -> None:
+        card.uses += 1
+        card.marks.append(f"use {card.uses}")
+
+    card = await cards.loaded(model)
+    client.hooks.add("before_save", count, model=model)
+    await cards.cut_call(getattr(cards.repository, put)(card))
+    card.holder = "Bob"
+    await getattr(cards.repository, put)(card)
+    now = await cards.stored()
+    assert (now["uses"], now["marks"], now["holder"]) == (2, ["use 1", "use 2"], "Bob")
+    assert (card.uses, card.marks) == (2, ["use 1", "use 2"])
+    await cards.cut_call(cards.repository.update(card, F("holder").set("Cid")))
+    await getattr(cards.repository, put)(card)
+    now = await cards.stored()
+    assert (now["uses"], now["marks"], now["holder"]) == (3, ["use 1", "use 2", "use 3"], "Cid")
+
+
 async def test_what_a_hook_waits_for_is_no_change_and_what_is_assigned_meanwhile_is(client: dynamoxy.Client) -> None:
     cards = Cards(client, Card)
     card = await cards.loaded(Card)
