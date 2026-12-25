@@ -13,24 +13,19 @@ import re
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from dynamoxy._ambiguity import punctuation
 from dynamoxy.codecs import (
     BoolCodec,
     Codec,
-    DateCodec,
-    DateTimeCodec,
-    DecimalCodec,
     EnumCodec,
     FloatCodec,
     IntCodec,
-    LiteralCodec,
     OptionalCodec,
     StrCodec,
-    TimedeltaCodec,
-    UUIDCodec,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Mapping
 
     from dynamoxy.schema import FieldSpec, KeyTemplate
 
@@ -46,36 +41,8 @@ class KeyFormError(ValueError):
         self.name = name
 
 
-#: The characters other than letters and digits in the text of codecs whose values never hold others. Of these
-#: exact classes: a subclass may write anything.
-_PUNCTUATION: dict[type[Any], str] = {
-    IntCodec: "-",
-    FloatCodec: "+-.",
-    DecimalCodec: "+-.",
-    TimedeltaCodec: "+-.",
-    BoolCodec: "",
-    DateCodec: "-",
-    DateTimeCodec: "+-.:",
-    UUIDCodec: "-",
-}
-
 #: The format specs of whole numbers that lose nothing: ``{n:d}`` and ``{n:08d}``.
 _PADDED = re.compile(r"(0[0-9]+)?d")
-
-
-def _punctuation(codec: Codec[Any]) -> str | None:
-    """The characters, other than letters and digits, that the text of a value may hold (``None``: any)."""
-    if type(codec) not in (EnumCodec, LiteralCodec):
-        return _PUNCTUATION.get(type(codec))
-    members: Iterable[Any] = ()
-    if isinstance(codec, EnumCodec):
-        members = codec.enum_type
-    elif isinstance(codec, LiteralCodec):
-        members = codec.values
-    if codec.key_type() is None:
-        return None
-    texts = "".join(str(codec.encode(member)) for member in members)
-    return "".join(char for char in dict.fromkeys(texts) if not char.isalnum())
 
 
 def _readable(codec: Codec[Any], spec: str) -> str | None:
@@ -203,11 +170,11 @@ class KeyParser:
             return f"formatted with {spec!r}"
         if type(codec) is StrCodec:
             return ""  # the field refuses them
-        punctuation = _punctuation(codec)
-        if punctuation is None:
+        known = punctuation(codec)
+        if known is None:
             # The application's own text: check() refuses a key whose value holds one.
             return "" if codec.key_type() in ("S", "N") else f"a {codec.describe()}"
-        found = [char for char in template.separators if char in punctuation]
+        found = [char for char in template.separators if char in known]
         return f"the text of a {codec.describe()} may hold {', '.join(map(repr, found))}" if found else ""
 
     def needed(self, item: Mapping[str, Any]) -> bool:
