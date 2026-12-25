@@ -1926,7 +1926,8 @@ impl PyCoreClient {
     }
 
     /// `RestoreTableFromBackup`.
-    #[pyo3(signature = (target_table_name, backup_arn, *, billing_mode = None, provisioned_throughput = None, sse_specification = None))]
+    #[pyo3(signature = (target_table_name, backup_arn, *, billing_mode = None, provisioned_throughput = None, global_secondary_indexes = None, sse_specification = None))]
+    #[allow(clippy::too_many_arguments)]
     fn restore_table_from_backup<'py>(
         &self,
         py: Python<'py>,
@@ -1934,6 +1935,7 @@ impl PyCoreClient {
         backup_arn: String,
         billing_mode: Option<&str>,
         provisioned_throughput: Option<(i64, i64)>,
+        global_secondary_indexes: Option<Vec<GlobalIndexArg>>,
         sse_specification: Option<(bool, Option<String>, Option<String>)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
@@ -1943,6 +1945,9 @@ impl PyCoreClient {
             overrides: RestoreOverrides {
                 billing_mode: optional_constant(billing_mode, |value| constant!(value, BillingMode, "billing_mode"))?,
                 provisioned_throughput: throughput(provisioned_throughput),
+                global_secondary_indexes: global_secondary_indexes
+                    .map(|indexes| indexes.into_iter().map(GlobalIndexArg::into_core).collect())
+                    .transpose()?,
                 sse_specification: sse(sse_specification),
             },
         };
@@ -1950,7 +1955,7 @@ impl PyCoreClient {
     }
 
     /// `RestoreTableToPointInTime`.
-    #[pyo3(signature = (source_table_name, target_table_name, *, use_latest_restorable_time = true, restore_date_time = None, billing_mode = None, provisioned_throughput = None, sse_specification = None))]
+    #[pyo3(signature = (source_table_name, target_table_name, *, use_latest_restorable_time = true, restore_date_time = None, billing_mode = None, provisioned_throughput = None, global_secondary_indexes = None, sse_specification = None))]
     #[allow(clippy::too_many_arguments)]
     fn restore_table_to_point_in_time<'py>(
         &self,
@@ -1961,6 +1966,7 @@ impl PyCoreClient {
         restore_date_time: Option<f64>,
         billing_mode: Option<&str>,
         provisioned_throughput: Option<(i64, i64)>,
+        global_secondary_indexes: Option<Vec<GlobalIndexArg>>,
         sse_specification: Option<(bool, Option<String>, Option<String>)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
@@ -1972,6 +1978,9 @@ impl PyCoreClient {
             overrides: RestoreOverrides {
                 billing_mode: optional_constant(billing_mode, |value| constant!(value, BillingMode, "billing_mode"))?,
                 provisioned_throughput: throughput(provisioned_throughput),
+                global_secondary_indexes: global_secondary_indexes
+                    .map(|indexes| indexes.into_iter().map(GlobalIndexArg::into_core).collect())
+                    .transpose()?,
                 sse_specification: sse(sse_specification),
             },
         };
