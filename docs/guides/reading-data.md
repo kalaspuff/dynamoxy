@@ -104,7 +104,7 @@ with the table's key ([ADR 0047](../adr/0047-typed-key-values.md)). `eq()` makes
 `batch_get()` as tuples (`(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`). For a field
 chosen at runtime, `dynamoxy.F("user_id").eq("u1")` names it by its attribute, unchecked. Annotate a
 key value you pass around `dynamoxy.KeyValue[User]`. Fields of pydantic models go through
-`dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`.
+`dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`, typed `KeyValue[object]`, as such a path belongs to no model.
 
 Plain values (`users.get("u1")`, `users.batch_get(["u1"])`) and keyword arguments
 (`orders.query(customer_id="c1")`) raise `TypeError`; type checkers refuse them too.
@@ -144,7 +144,7 @@ another item (see [single-table design](single-table-design.md#separators-in-val
 ## Consistency
 
 Reads are eventually consistent by default: a read right after a write may (rarely) miss it.
-`consistent=True` makes a read strongly consistent (`get`, `batch_get`, `query`, `scan`, `count`):
+`consistent=True` makes a read strongly consistent (`get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan`, `count`):
 it reflects every write that succeeded before it, at twice the read cost. Use it when you must
 read your own write, or refresh after writing (writes already refresh instances from DynamoDB's
 response).

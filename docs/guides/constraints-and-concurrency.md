@@ -35,12 +35,15 @@ class TenantUser(dynamoxy.Model, table="tenant_users"):
     user_id: Attr[str] = sort_key()
     email: Attr[str]
     # "ada@example.com" once per tenant; `email` itself is not unique.
-    email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)
+    email_key: Attr[str] = field(
+        template=dynamoxy.KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"]), unique=True
+    )
 ```
 
 Every write renders the field again, `update()` of `email` too (`TenantUser.email.set(...)`),
-and moves its guard with it. Its text values must not contain the template's separators (`#`):
-such an email raises `ValidationError` (see the single-table design guide, Key templates).
+and moves its guard with it. A `#` is legal in an email address, and `allow_separators` takes it: one value of a
+template may hold the separator, as the other still tells where it begins. The tenant's id may not: one with a `#` raises
+`ValidationError` ([ids that people choose](patterns.md#multi-tenancy)).
 
 **How it works.** For each unique value, dynamoxy stores a *guard item* in the same table, keyed
 by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when the table has a
@@ -236,6 +239,29 @@ assert await users.scan(consistent=True).all() == []
 validator too: with `by_email = GlobalIndex(partition_key=email)`,
 `query(User.email.eq("Ada@Example.com"), index=User.by_email)` finds `ada@example.com`.
 
+The validator changes the address that is stored and shown. To keep it as the person typed it, store it in a field of its
+own, and make the other one unique:
+
+<!-- example: setup
+await client.table("readers").create(partition_key=("reader_id", "S"))
+-->
+
+```python
+class Reader(dynamoxy.Model, table="readers"):
+    reader_id: Attr[str] = partition_key()
+    email: Attr[str]  # as typed
+    email_key: Attr[str] = field(unique=True, validators=(str.casefold,))
+
+
+readers = client.model(Reader)
+await readers.create(Reader(reader_id="r1", email="Ada@Example.com", email_key="Ada@Example.com"))
+await readers.update(Reader.reader_id.eq("r1"), Reader.email.set("Bo@x.io"), Reader.email_key.set("Bo@x.io"))
+```
+
+Set both in every write, best in one method of a repository. A `before_save` hook can derive the second field for `create()`, `put()`,
+`save()` and `patch()`, but **an `update()` runs no `before_save` hook**: `Reader.email.set(...)` alone would leave the old address reserved, and the
+new one free for others.
+
 ## Optimistic locking
 
 Add `version: Attr[str] = dynamoxy.version()`. The version is a random token (16 hex digits),
@@ -295,7 +321,7 @@ async def tag_if_unchanged(users: dynamoxy.Repository[User], user_id: str, tag: 
         return await users.update(User.user_id.eq(user_id), User.tags.add({tag}), condition=User.version == expected)
     except dynamoxy.ItemNotFoundError:
         return None  # 404
-    # ConditionalCheckFailedError: 412, its .item holds what is stored now
+    # ConditionalCheckFailedError: answer 412 here (409 is for other conditions); its .item holds what is stored now
 ```
 
 Every write gives the item a new version and `updated_at`, an update by key of a counter

@@ -380,7 +380,8 @@ another item, so it raises `ValidationError` before any request (in an update th
 `.set(Order.note)` or `.append([...])`, before it writes). Always put one between two values:
 `"T{tenant}U{user}"` renders one key for different pairs, so as a table key, index key or `unique` value it raises `TypeError` when the model is
 first used. UUIDs, dates, ISO times, and values whose constraints or enum members keep them apart need none. Only for stored keys that have such a form:
-`KeyTemplate("T{tenant}U{user}", allow_ambiguous=True)`, and the application keeps them apart. An item must store the fields a
+`KeyTemplate("T{tenant}U{user}", allow_ambiguous=True)`, and the application keeps them apart. One value of a template may hold the separator when it is
+named: `KeyTemplate("FILE#{drive}#{path}", allow_separators=["path"])`. Encode other free text that people choose (a tenant's name; docs/guides/patterns.md, Multi-tenancy). An item must store the fields a
 template uses, unless they are declared `field(from_key=True)` (section 9, existing layouts).
 
 ### Pydantic models
@@ -404,7 +405,7 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
 Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
 unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
 `AttributeName`, `Template`, `FromKey`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
-the default `None`: `created_at` keeps any other. Class
+the default `None`: with another default, `created_at` would store that in place of the time of the first write. `Template` takes a string or a `KeyTemplate`. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
 `use_enum_values=True`, forward references to classes declared later, `RootModel` fields (stored as their root value) and
@@ -511,7 +512,7 @@ validators.
 Stored keys (`{"user_id": "u1"}`, `User.key(User.user_id.eq("u1"))`) are used as they are by the
 calls that take one: `get`, `get_or_raise` and `exists` (in place of the key values),
 `query(key={...})` (the partition and sort key of the table or an index, by attribute name),
-`batch_get`, `update`, `delete`, `batch_delete` and transaction operations. Read an item whose key
+`batch_get`, `update`, `patch`, `delete`, `batch_delete` and transaction operations. Read an item whose key
 predates a constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
 `users.query(index=User.by_email, key={"email": "Ada@Example.com"})`.
 
@@ -858,8 +859,10 @@ and writes it in the same transaction as the item. Creates, saves, puts, updates
 keep the guards consistent; a taken value raises `UniqueConstraintError` (`.field`, `.value`).
 
 - Unique per tenant (or any scope): make a templated field unique,
-  `email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)`; writes and
-  `update()`s of `email` render it again and move its guard.
+  `email_key: Attr[str] = field(template=KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"]), unique=True)`
+  (an email may hold a `#`); writes and `update()`s of `email` render it again and move its guard.
+- Without regard to case: `field(unique=True, validators=(str.casefold,))`. To keep the text as typed too, give that its own field and set both in
+  every write: `update()` runs no `before_save` hook that would derive one from the other.
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
@@ -1069,8 +1072,8 @@ class Order(Model, table="app", entity="Order"):
 - `orders.query(Order.status.eq("paid"), index=Order.by_status)` renders the index key from the template;
   `None`, or a value its codec stores as no attribute (an empty set), raises `ValidationError`,
   since no index entry can have it.
-- Updating `status` recomputes `gsi1pk` (dynamoxy reads the item first when the template needs
-  fields the update does not set, and requires them unchanged when it writes: it reads again if
+- Updating `status` recomputes `gsi1pk` (an update by key reads the item first when the template needs
+  fields the update does not set, those of the key too; one of a loaded instance does not. Both require them unchanged when it writes: an update by key reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(Order.customer_id.eq("c1")).all()` returns both entity types,
   decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
@@ -1346,7 +1349,8 @@ An API follows docs/guides/security.md (rule 9: access from the session, bounded
 allowlisted attribute names, sealed cursors, least-privilege IAM). Map
 `ValidationError` (`InvalidCursorError` included) to 400 (or 422, whichever your API answers
 invalid input with), `ItemDecodeError` (stored data that does not fit its model) to 500,
-`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
+`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409 (412 where the condition is an `If-Match`; the step of a transaction that failed is
+`reason.step`, section 8),
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
 `ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when

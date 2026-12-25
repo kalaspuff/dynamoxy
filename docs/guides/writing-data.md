@@ -96,7 +96,7 @@ condition, use `client.model(User).create(user, condition=...)`.
   client ([ADR 0017](../adr/0017-models-create-items-with-an-explicit-client.md)). The client is
   optional: `await User.create(user_id="u1", ...)` and `await bo.create()` use the client of the
   current `dynamoxy.use(client)` block, else the process-wide `dynamoxy.set_default_client(client)`,
-  and raise `TypeError` before any I/O without one
+  and raise `RuntimeError` before any I/O without one
   ([ADR 0029](../adr/0029-a-default-client-for-model-calls.md)).
 
 ## Writing through an instance

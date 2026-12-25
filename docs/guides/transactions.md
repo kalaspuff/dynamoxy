@@ -166,6 +166,14 @@ cannot tell a commit that was not applied from one another writer overwrote) it 
 ([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md),
 [errors and retries](errors-and-retries.md#writes-with-unknown-outcome)).
 
+## What an instance holds before the commit
+
+A `version()`, `created_at()` and `updated_at()` get their values as the block ends and the transaction is sent. Inside the block they are still `None`,
+or those of the item as it was loaded, so a record of the request cannot hold them. Store what identifies the result (the
+order's id) in the record, read the item when the request is repeated, and answer with it as it is by then. Where a repeat must
+give the first answer to the letter, build that answer from values that you set yourself: a `datetime` field that the application gives, and for an
+`If-Match` a number (`revision`) that each write sets to one more, on the condition that it is still the one that was read.
+
 ## Idempotency tokens
 
 Every commit sends a client request token (generated, or `client.transaction(token=...)`; 1 to 36

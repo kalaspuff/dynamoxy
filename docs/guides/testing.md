@@ -76,6 +76,9 @@ for test in (test_rename, test_email_is_taken):
     await test(UserRepository(testing.memory_client(store=testing.snapshot(seeded_store))))
 -->
 
+`memory_client()` takes the options of `dynamoxy.Client` too: give it the `cursor_secret`, `table_prefix`,
+`timeout` and `retry` of your application, so that tests see its cursors and its time limits.
+
 `testing.load()` creates the instances as `create()` does, guard items included, without awaiting
 ([more ways to fill a store](#loading-and-reading-a-store)). The [pytest plugin](#the-pytest-plugin) has these
 fixtures ready-made.
