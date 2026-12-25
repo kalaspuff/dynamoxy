@@ -146,6 +146,7 @@ async def count(order: Order) -> None:
         marker = [reason.code for reason in error.cancellation_reasons if reason.step == 0]
         if marker != ["ConditionalCheckFailed"]:
             raise  # a conflict or throttling, or the customer's update: not counted yet, so try again
+        # else counted already, or the order is deleted: such orders are not counted
 
 
 def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:
