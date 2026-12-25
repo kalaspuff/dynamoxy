@@ -351,6 +351,8 @@ struct Parser<'a> {
     /// While the item of an `INSERT` is read (outside its lists), the keys that enclose the
     /// current position, without the attribute they are in.
     item_path: Option<String>,
+    /// Whether the literal being read is the item of an `INSERT`, at any depth.
+    in_item: bool,
 }
 
 /// DynamoDB's refusal of a `<<set>>` whose first member is a parameter.
@@ -515,7 +517,7 @@ impl Parser<'_> {
                         _ => return Err(parser.error()),
                     };
                     // Captured against DynamoDB by dynoxide-rs in eu-west-2 and us-west-2 on 2026-11-30.
-                    if parser.item_path.is_some() && matches!(parser.peek(), Some(Token::Quoted(_))) {
+                    if parser.in_item && matches!(parser.peek(), Some(Token::Quoted(_))) {
                         let at = parser.at(parser.position);
                         return Err(invalid(format!(
                             "Tuple keys must be of type String. Actual type: Id under root at {at}"
@@ -830,8 +832,10 @@ impl Parser<'_> {
             }
             self.keyword("VALUE")?;
             self.item_path = Some(String::new());
+            self.in_item = true;
             let value = self.literal()?;
             self.item_path = None;
+            self.in_item = false;
             let AttributeValue::M(item) = value else {
                 return Err(invalid("Unsupported operation: Inserting a value that is not a tuple is not supported"));
             };
@@ -1057,7 +1061,18 @@ fn parse(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
     check_length(statement, "statement")?;
     let (tokens, spans) = lex(statement)?;
     let text = statement.chars().collect();
-    Parser { tokens, spans, text, position: 0, parameters, next_parameter: 0, depth: 0, item_path: None }.statement()
+    Parser {
+        tokens,
+        spans,
+        text,
+        position: 0,
+        parameters,
+        next_parameter: 0,
+        depth: 0,
+        item_path: None,
+        in_item: false,
+    }
+    .statement()
 }
 
 /// What a statement does, for the client's retries of attempts that may have been applied (any

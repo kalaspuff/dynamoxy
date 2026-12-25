@@ -89,7 +89,7 @@ under the old ones, which only scans return. Stop the writers while you move the
 - A PartiQL statement may end in a semicolon. The in-memory backend refused it, and on DynamoDB an `UPDATE` with one was not sent again after a lost
   answer: it raised `WriteOutcomeUnknownError`, although it could be repeated.
 - `ExecuteTransaction` with an empty `client_request_token` is refused by the in-memory backend, as `TransactWriteItems` is. It took it for a token like any other.
-- A provisioned table that is restored as on-demand (`restore_backup()` or `restore_to()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
+- A provisioned table that is restored as on-demand (`restore_backup()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 ### Performance

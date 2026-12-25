@@ -657,6 +657,8 @@ async fn the_keys_of_an_item_are_strings_with_a_character_or_more() {
     for (statement, at) in [
         ("INSERT INTO items VALUE {\"pk\": 'q', 'sk': 1}", "1:26:4"),
         ("INSERT INTO items VALUE {'pk': 'q', 'sk': 1, 'm': {\"a\": 1}}", "1:52:3"),
+        ("INSERT INTO items VALUE {'pk': 'q', 'sk': 1, 'l': [{\"a\": 1}]}", "1:53:3"),
+        ("INSERT INTO items VALUE {'pk': 'q', 'sk': 1, 'm': {'l': [[], {'b': {\"a\": 1}}]}}", "1:69:3"),
     ] {
         assert_eq!(
             refused(&backend, statement).await,
