@@ -24,25 +24,29 @@ Records of guard items (unique values, see :mod:`dynamoxy.constraints`) and of e
 not given are skipped. Each image is decoded into the model its type attribute (``_type``) names,
 or whose sort key prefix it starts with; the other items into the model without an entity type,
 unless a model of the table that was not given claims them. Records without images (``KEYS_ONLY``
-streams, a ``REMOVE`` in a ``NEW_IMAGE`` stream) go to the model whose key templates their key
-fits.
+streams, a ``REMOVE`` in a ``NEW_IMAGE`` stream) go to the model whose key templates could have
+rendered their key, and are skipped when that is a model of the table that was not given.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
+from dynamoxy._ambiguity import renders
 from dynamoxy._core import from_wire
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import ItemDecodeError, StreamRecordError, ValidationError
 from dynamoxy.events import EventKind
-from dynamoxy.schema import model_of_prefix, schema_of
+from dynamoxy.schema import model_of_prefix, models_of_table, registry_generation, schema_of
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from dynamoxy.client import Client
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema
@@ -165,7 +169,7 @@ def changes(event: StreamEvent, *models: type[Any], client: Client | None = None
         TypeError: No models, a model not stored in a table, models whose items cannot be told
             apart, or an event that is not a mapping or a list of records.
         StreamRecordError: (While iterating) a record is malformed, an image does not fit its
-            model, or a record without images fits the keys of several models. Its
+            model, or the key of a record without images fits several models. Its
             ``sequence_number`` says which record.
     """
     router = _Router(models, client)
@@ -204,6 +208,9 @@ class _Group:
         self.prefixed: dict[str, dict[str, type[Any]]] = {}  # sort key attribute -> prefix -> model
         self.plain: type[Any] | None = None
         self.partitions: set[str] = set()
+        #: What tells whether a model's templates could have rendered a key, by key attribute.
+        self._rendered: dict[type[Any], dict[str, Callable[[str], bool]]] = {}
+        self._others: tuple[int, dict[str, list[type[Any]]]] = (-1, {})  # for a registry generation, by table
 
     def add(self, model: type[Any], schema: ModelSchema, *, routed: bool) -> None:
         if schema.sort_key_prefix is not None and schema.sort_key is not None:
@@ -275,6 +282,10 @@ class _Group:
     def key_models(self, key: Mapping[str, Any]) -> list[type[Any]]:
         """The models whose keys ``key`` fits (by attributes, types, key templates and sort key prefixes).
 
+        Those whose templates could have rendered the key come before those of which it only has the
+        templates' prefixes, as the key of an older item may, whose values hold a separator. Nobody's
+        is the key that only a model of the table that was not given could have rendered.
+
         A key that starts with the sort key prefix of a model (``entity=SortKeyPrefix``) is that
         model's, the one of the longest prefix, by the model's own declaration.
         """
@@ -284,14 +295,57 @@ class _Group:
             model = model_of_prefix(prefixes, key.get(attribute))
             if model is not None and _key_fits(schema_of(model), key):
                 return [] if self._claimed(key, model) else [model]
-        return [
+        fitting = [
             model
             for model, schema in self.models
             if _key_fits(schema, key) and not (model is self.plain and self._claimed(key, model))
         ]
+        rendered = [model for model in fitting if self._renders(model, key)]
+        if any(_has_form(schema_of(model)) for model in rendered):
+            return rendered
+        if not rendered:  # else a model whose keys have no form, which can have written it as well
+            tables = {schema_of(model).table for model in fitting}
+            if any(self._renders(other, key) for table in tables if table for other in self._not_given(table)):
+                return []
+        return fitting
+
+    def _renders(self, model: type[Any], key: Mapping[str, Any]) -> bool:
+        """Whether the model writes items with such a key: its templates can render it."""
+        schema = schema_of(model)
+        if not _key_fits(schema, key):
+            return False
+        tests = self._rendered.get(model)
+        if tests is None:
+            tests = self._rendered[model] = {
+                spec.attribute: renders(spec.template, schema.fields)
+                for spec in schema.key_fields()
+                if spec.template is not None
+            }
+        return all(test(key[attribute]) for attribute, test in tests.items())
+
+    def _not_given(self, table: str) -> list[type[Any]]:
+        """The models registered for a (logical) table that were not given, but those whose keys have no form."""
+        generation = registry_generation()
+        if self._others[0] != generation:
+            self._others = (generation, {})
+        others = self._others[1].get(table)
+        if others is None:
+            given = {model for model, _ in self.models}
+            others = self._others[1][table] = []
+            for model in models_of_table(table):
+                if model not in given:
+                    with contextlib.suppress(Exception):  # its declaration is refused: it stores nothing
+                        if _has_form(schema_of(model)):
+                            others.append(model)
+        return others
 
 
 _ROUTE_HINT = ", or pass client= to read the records of each table as its models"
+
+
+def _has_form(schema: ModelSchema) -> bool:
+    """Whether a key says something about being the model's: a key template or a sort key prefix does."""
+    return schema.sort_key_prefix is not None or any(spec.template is not None for spec in schema.key_fields())
 
 
 def _key_fits(schema: ModelSchema, key: Mapping[str, Any]) -> bool:

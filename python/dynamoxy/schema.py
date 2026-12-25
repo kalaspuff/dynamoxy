@@ -11,6 +11,7 @@ Schemas are built lazily, on first use, so models can refer to classes defined l
 from __future__ import annotations
 
 import builtins
+import contextlib
 import copy
 import dataclasses
 import enum
@@ -23,6 +24,7 @@ import string
 import sys
 import threading
 import typing
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -1144,6 +1146,22 @@ def models_for_table(table: str) -> dict[str, type[Any]]:
     return {entity: model for (name, entity), model in registered if name == table}
 
 
+def models_of_table(table: str) -> tuple[type[Any], ...]:
+    """The models of a (logical) table: by entity name, by sort key prefix, and those of neither."""
+    with _REGISTRY_LOCK:
+        plain = tuple(_PLAIN.get(table, ()))
+    return tuple(dict.fromkeys((*models_for_table(table).values(), *prefixed_models(table).values(), *plain)))
+
+
+def stores_guards(table: str) -> bool:
+    """Whether a model of a (logical) table has unique fields, whose guard items are in the table too."""
+    for model in models_of_table(table):
+        with contextlib.suppress(Exception):  # its declaration is refused: it stores nothing
+            if schema_of(model).unique_fields:
+                return True
+    return False
+
+
 def register_entity(table: str | None, entity: str | None, model: type[Any], type_attribute: str = "_type") -> None:
     """Registers a model under its table and entity name (for decoding mixed collections)."""
     global _registrations
@@ -1205,6 +1223,19 @@ def register_model(options: ModelOptions, model: type[Any]) -> None:
         return
     register_entity(options.table, options.entity, model, options.type_attribute or "_type")
     register_prefix(options.table, options.sort_key_prefix, model)
+    if options.table is not None and options.entity is None and options.sort_key_prefix is None:
+        _register_plain(options.table, model)
+
+
+#: The models of each table that have neither an entity name nor a sort key prefix.
+_PLAIN: dict[str, weakref.WeakSet[type[Any]]] = {}
+
+
+def _register_plain(table: str, model: type[Any]) -> None:
+    global _registrations
+    with _REGISTRY_LOCK:
+        _PLAIN.setdefault(table, weakref.WeakSet()).add(model)
+        _registrations += 1
 
 
 _PREFIXES: dict[tuple[str, str], type[Any]] = {}
@@ -3956,16 +3987,33 @@ def _holds_documents(codec: object) -> bool:
 
 def member_field(codec: Any, steps: Iterable[str | int]) -> FieldSpec | None:
     """The field of a nested document that ``steps`` lead to from a value of ``codec`` (``None``: to no field)."""
+    return at_steps(codec, steps)[1]
+
+
+def at_steps(codec: Any, steps: Iterable[str | int]) -> tuple[Any, FieldSpec | None]:
+    """The codec of what ``steps`` lead to from a value of ``codec`` (``None``: unknown), and :func:`member_field`."""
     field: FieldSpec | None = None
     for step in steps:
         if codec is None:
-            return None
+            return None, None
         while isinstance(codec, (OptionalCodec, RootModelCodec)):
             codec = codec.inner
         document = isinstance(codec, DocumentCodec) and isinstance(step, str)
         field = schema_of(codec.model).attributes.get(step) if document else None
         codec = codec.element() if isinstance(step, int) else codec.member(step)
-    return field
+    return codec, field
+
+
+def unreadable_value(codec: Any, value: Any, *, part: bool = False) -> str | None:
+    """Why ``codec`` could not read back a stored ``value`` (see :func:`unreadable_document`; ``None``: it can)."""
+    problem = unreadable_document(codec, value, part=part)
+    if problem is not None or _holds_documents(codec):
+        return problem
+    try:
+        codec.decode(value)
+    except (*_DECODE_ERRORS, ItemDecodeError):
+        return invalid_given(_undecodable_at("", codec, value).message)
+    return None
 
 
 def unreadable_document(codec: Any, encoded: Any, *, part: bool = False) -> str | None:

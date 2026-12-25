@@ -59,7 +59,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 What the guides promised, and the code did not keep. Each raises an error now, before any request unless it says otherwise:
 
-- `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
+- `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`, or untyped, `F("limits", "tries").set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
   (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
   stores it under another, is refused.
 - An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
@@ -68,6 +68,8 @@ What the guides promised, and the code did not keep. Each raises an error now, b
 - A model with `entity=FieldValue(...)` leaves the items of models that a `_type` names to them: `get()` returns `None` for one, and an `update()` by key raises `ItemDecodeError`. Scans, counts, `rewrite()` and
   `delete_many()` of a model without an entity leave out the guard items of the other models' unique values, which they returned as items.
 - An unsealed cursor whose key values are of another type raises `InvalidCursorError`, and an empty key value in a read `ValidationError`.
+- **`streams.changes()` of records without images** (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream) gives a record to the model whose key templates could have rendered its key, and skips it when that model was not given:
+  with `ORDER#{order}` and `ORDER#{order}#LINE#{n}` in one table, a handler of orders got the removals of lines as removals of orders ([#563](https://github.com/kalaspuff/dynamoxy/issues/563)).
 - `field(min_length=1.5)`, and `inject_fault(unprocessed=True)` for an operation that is no batch, raise when they are called.
 
 ### Ambiguous key templates
