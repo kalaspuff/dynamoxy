@@ -1095,7 +1095,7 @@ class Parsing(dynamoxy.Model, table="parsed-notes"):
 async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
     client: dynamoxy.Client, monkeypatch: pytest.MonkeyPatch, kind: type[Parsed], cut: str, change: str
 ) -> None:
-    """Nothing tells one that was made of the older item from one that was assigned: they are not equal."""
+    """Nothing tells one that was made of the older item from one that was assigned: their contents differ."""
     monkeypatch.setattr(Parsing, "kind", kind)
     await client.create_tables(Parsing)
     rows = client.model(Parsing)
@@ -1118,7 +1118,7 @@ async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
             vars(row)["parsed"] = kind("c")
 
     edit()
-    equal = kind is ComparedParsed and change == "nothing" and cut == "update of another field"
+    equal = change == "nothing" and cut == "update of another field"
     if cut != "put" and not equal:
         with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=f"parsed, {REFUSED}"):
             await rows.save(row)

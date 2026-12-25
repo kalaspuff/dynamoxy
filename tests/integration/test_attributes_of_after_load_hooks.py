@@ -77,10 +77,61 @@ class PydanticNote(PydanticModel, table="beside-pydantic-notes"):
             self.raw = ",".join(self._parsed)
 
 
+class Parts:
+    """Another one, which has members, refers to its instance and holds what each load makes anew."""
+
+    def __init__(self, note: Any) -> None:
+        self.note = note
+        self.at = next(ticks)
+        self.members = note.raw.split(",")
+
+
+class ObjectNote(PydanticModel, table="beside-object-notes"):
+    note_id: Annotated[str, dynamoxy.PartitionKey()]
+    raw: str = ""
+    count: int = 0
+    _parts: Parts | None = pydantic.PrivateAttr(default=None)
+    _view: Any = pydantic.PrivateAttr(default=None)
+    _at: int = pydantic.PrivateAttr(default=0)
+    _seen: dict[str, str] = pydantic.PrivateAttr(default_factory=dict)
+    # No hook makes these:
+    _context: Any = pydantic.PrivateAttr(default=None)
+    _lock: asyncio.Lock = pydantic.PrivateAttr(default_factory=asyncio.Lock)
+
+    @property
+    def parts(self) -> Parts | None:
+        return self._parts
+
+    @dynamoxy.after_load
+    def parse(self) -> None:
+        self._parts = Parts(self)
+        self._view = self.model_dump
+        self._at = next(ticks)
+        self._seen["raw"] = self.raw  # in place
+
+    @dynamoxy.before_save
+    def write(self) -> None:
+        if self._parts is not None:
+            self.raw = ",".join(self._parts.members)
+
+
+class ReadNote(PydanticModel, table="beside-read-notes"):
+    note_id: Annotated[str, dynamoxy.PartitionKey()]
+    raw: str = ""
+    _parsed: list[str] = pydantic.PrivateAttr(default_factory=list)
+
+    @dynamoxy.after_load
+    def parse(self) -> None:
+        self._parsed = self.raw.split(",")
+
+
 MODELS = pytest.mark.parametrize("model", [Note, VersionedNote, PydanticNote])
 
 
 def parsed(note: Any) -> list[str]:
+    if isinstance(note, ObjectNote):
+        assert note.parts is not None
+        return note.parts.members
     return note._parsed if isinstance(note, PydanticNote) else vars(note)["parsed"]
 
 
@@ -227,12 +278,21 @@ async def test_a_model_whose_hook_only_reads_is_never_refused(client: dynamoxy.C
     assert await raw(notes) == "x"
 
 
-async def test_an_object_that_cannot_be_compared_is_no_answer(client: dynamoxy.Client) -> None:
-    class Awkward(list[str]):
-        def __eq__(self, other: object) -> bool:
-            raise RuntimeError("not now")
+class Awkward(list[str]):
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("not now")
 
-        __hash__ = None  # type: ignore[assignment]
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Sealed(Awkward):
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        raise TypeError("nor may it be copied")
+
+
+@pytest.mark.parametrize("kind", [Awkward, Sealed])
+async def test_an_object_whose_comparison_raises(client: dynamoxy.Client, kind: type[Awkward]) -> None:
+    """Its contents are compared; where these cannot be told either, the instance is not saved."""
 
     class Odd(Model, table="beside-odd"):
         note_id: Attr[str] = partition_key()
@@ -240,7 +300,7 @@ async def test_an_object_that_cannot_be_compared_is_no_answer(client: dynamoxy.C
 
         @dynamoxy.after_load
         def parse(self) -> None:
-            vars(self)["parsed"] = Awkward(self.raw.split(","))
+            vars(self)["parsed"] = kind(self.raw.split(","))
 
         @dynamoxy.before_save
         def write(self) -> None:
@@ -248,9 +308,115 @@ async def test_an_object_that_cannot_be_compared_is_no_answer(client: dynamoxy.C
 
     notes, note = await loaded(client, Odd)
     await notes.update(note, F("raw").set("x"))
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="parsed"):
+    if kind is Sealed:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="parsed"):
+            await notes.save(note)
+        await notes.refresh(note)
+    await notes.save(note)
+    assert await raw(notes) == "x"
+
+
+async def test_a_change_inside_an_object_without_equality_stays(client: dynamoxy.Client) -> None:
+    notes, note = await loaded(client, ObjectNote)
+    parts = note.parts
+    parts.members.append("c")
+    await notes.update(note, F("count").add(1))  # nothing that it is made of
+    assert note.parts is parts
+    await notes.save(note)
+    assert await raw(notes) == "a,b,c"
+    parsed(note).append("d")
+    await notes.update(note, F("raw").set("x"))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="_parts"):
         await notes.save(note)
-    await notes.refresh(note)
+    assert await raw(notes) == "x"
+
+
+@pytest.mark.parametrize("how", ["read", "created", "pickled", "written by key"])
+@pytest.mark.parametrize("model", [Note, PydanticNote, ObjectNote])
+async def test_an_instance_that_was_not_changed_is_never_refused(
+    client: dynamoxy.Client, model: type[Any], how: str
+) -> None:
+    notes, note = await loaded(client, model)
+    match how:
+        case "created":
+            await notes.delete(note)
+            note = await notes.create(model(note_id="1", raw="a,b"))
+        case "pickled":
+            note = pickle.loads(pickle.dumps(note))
+        case "written by key":
+            note = await notes.update({"note_id": "1"}, F("count").add(1))
+    for text in ("y", "x,y", "z"):
+        await notes.update(note, F("raw").set(text))
+        assert (note.raw, parsed(note)) == (text, text.split(","))
+        await notes.update(note, F("count").add(1))
+        await notes.save(note)
+        assert await raw(notes) == text
+
+
+async def test_private_attributes_that_no_hook_makes_stay(client: dynamoxy.Client) -> None:
+    notes, note = await loaded(client, ObjectNote)
+    note._context, lock = context, _ = object(), note._lock
+    async with lock:
+        for write in (
+            notes.update(note, F("raw").set("x")),
+            notes.refresh(note),
+            notes.update(note, F("count").add(1)),
+            notes.save(note),
+            notes.refresh(note),
+        ):
+            await write
+            assert note._context is context
+            assert note._lock is lock
+            assert note._seen == {"raw": "x"}, "the hook makes this one, in place"
+
+
+@pytest.mark.parametrize("write", ["save", "put"])
+async def test_a_private_attribute_that_no_hook_makes_is_no_reason_to_refuse_after_a_cut_update(
+    client: dynamoxy.Client, write: str
+) -> None:
+    class ContextNote(PydanticModel, table="beside-context-notes"):
+        note_id: Annotated[str, dynamoxy.PartitionKey()]
+        raw: str = ""
+        count: int = 0
+        _parsed: list[str] = pydantic.PrivateAttr(default_factory=list)
+        _context: str | None = pydantic.PrivateAttr(default=None)
+
+        @dynamoxy.after_load
+        def parse(self) -> None:
+            self._parsed = self.raw.split(",")
+
+        @dynamoxy.before_save
+        def write(self) -> None:
+            assert self._context == "mine"
+
+    notes, note = await loaded(client, ContextNote)
+    note._context = "mine"
+
+    async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    remove = client.use(cut)
+    with pytest.raises(asyncio.CancelledError):
+        await notes.update(note, F("count").add(1))
+    remove()
+    await getattr(notes, write)(note)
+    assert (note._context, note.count, await raw(notes)) == ("mine", 1, "a,b")
+
+
+async def test_what_refers_to_the_instance_still_does(client: dynamoxy.Client) -> None:
+    notes, note = await loaded(client, ObjectNote)
+    for write in (notes.update(note, F("raw").set("x")), notes.refresh(note), notes.update(note, F("count").add(1))):
+        await write
+        assert note.parts.note is note
+        assert note._view.__self__ is note
+
+
+async def test_a_pickle_of_a_model_whose_hook_only_reads_is_not_refused(client: dynamoxy.Client) -> None:
+    notes, note = await loaded(client, ReadNote)
+    note._parsed = ["mine"]
+    await notes.update(note, F("raw").set("x"))
+    note = pickle.loads(pickle.dumps(note))
     await notes.save(note)
     assert await raw(notes) == "x"
 
@@ -322,10 +488,21 @@ async def wrong_after(client: dynamoxy.Client, model: type[Any], seed: int, cut:
         return (item or {})["raw"]
 
     note = await notes.get_or_raise(key, consistent=True)
+    if model is ObjectNote and rnd.random() < 0.4:
+        note = await notes.put(ObjectNote(**key, raw="0"))
+        if rnd.random() < 0.5:
+            await notes.update(note, F("count").add(1))  # makes what the hook makes
+        else:
+            note._parts = Parts(note)
+    context: Any = object()
+    if model is ObjectNote:
+        note._context = context
     unsaved: list[str] = []
     steps: list[str] = []
     for number in range(1, rnd.randint(4, 8)):
-        kind = rnd.choice(["change", "count", "raw", "patch", "transaction", "save", "put", "refresh"])
+        kind = rnd.choice(["change", "count", "raw", "patch", "transaction", "save", "put", "refresh", "pickle"])
+        if kind == "pickle" and any(step[-1] == "!" for step in steps):
+            continue  # a pickle does not know of a cut write
         cut["end"] = rnd.choice("+++!-")
         steps.append(kind + cut["end"])
         before, answered = await stored(), False
@@ -336,6 +513,10 @@ async def wrong_after(client: dynamoxy.Client, model: type[Any], seed: int, cut:
                 case "change":
                     parsed(note).append(f"change{number}")
                     unsaved.append(f"change{number}")
+                case "pickle":
+                    if model is ObjectNote:
+                        note._context = context = None  # an object() is another one then
+                    note = pickle.loads(pickle.dumps(note))
                 case "count":
                     await notes.update(note, F("count").add(1))
                 case "raw":
@@ -359,10 +540,12 @@ async def wrong_after(client: dynamoxy.Client, model: type[Any], seed: int, cut:
                 unsaved.clear()
         if answered and kind in {"save", "put", "refresh"} and ",".join(parsed(note)) != after:
             return seed, steps, parsed(note), after
+        if model is ObjectNote and (note._context is not context or note.parts.note is not note):
+            return seed, steps, "another's"
     return None
 
 
-@pytest.mark.parametrize("model", [Note, VersionedNote])
+@pytest.mark.parametrize("model", [Note, VersionedNote, ObjectNote])
 async def test_no_save_brings_back_what_an_older_item_said(model: type[Any]) -> None:
     cut = {"end": "+"}
 
