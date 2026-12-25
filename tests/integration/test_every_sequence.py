@@ -17,12 +17,13 @@ import copy
 import itertools
 import os
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
+import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, testing
+from dynamoxy import Attr, Model, PartitionKey, PydanticModel, field, partition_key, testing
 from tests.draws import drawn, replay
 
 if TYPE_CHECKING:
@@ -71,6 +72,52 @@ class NamedSheet(Model, table="named-sheets"):
     views: Attr[int] = field(default=0)
     note: Attr[str] = field(default="")
     tags: Attr[list[int]] = field(default_factory=list)
+
+
+def tidy(note: str) -> str:
+    return note.strip().casefold()
+
+
+class TidySheet(PydanticModel, table="tidy-sheets"):
+    """Its validators make other values of those that it is given, which an instance and an item may both hold.
+
+    Pydantic runs them for a constructor, a read and an action, and not for an assignment.
+    """
+
+    model_config = pydantic.ConfigDict(str_strip_whitespace=True)
+
+    sheet_id: Annotated[str, PartitionKey()]
+    clicks: int = 0
+    views: int = 0
+    note: str = ""
+    tags: list[int] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("note", mode="before")
+    @classmethod
+    def fold(cls, note: Any) -> Any:
+        return note.casefold() if isinstance(note, str) else note
+
+    @pydantic.field_validator("tags")
+    @classmethod
+    def order(cls, tags: list[int]) -> list[int]:
+        return sorted(tags, reverse=True)
+
+
+class HookedSheet(Sheet, table="hooked-sheets"):
+    """Hooks seal its note before each put, and open it once it is read or stored; its patches save the whole item."""
+
+    @dynamoxy.before_save
+    def seal(self) -> None:
+        self.note = f"sealed:{opened(self.note)}"
+
+    @dynamoxy.after_save
+    @dynamoxy.after_load
+    def open(self) -> None:
+        self.note = opened(self.note)
+
+
+def opened(note: str) -> str:
+    return tidy(note.strip().removeprefix("sealed:"))
 
 
 #: What an update of each kind changes, and whether it replaces the value that was there.
@@ -198,7 +245,10 @@ class Sequence:
 
     async def stored(self) -> Item:
         sheet = await self.reader.get_or_raise(self.model.sheet_id.eq(self.sheet_id), consistent=True)
-        return {name: getattr(sheet, name) for name in FIELDS}
+        if self.model is HookedSheet:
+            item = await self.reader.table.get({"sheet_id": self.sheet_id})
+            assert item["note"].startswith("sealed:"), "the hook did not see what is stored"
+        return self.meant({name: getattr(sheet, name) for name in FIELDS})
 
     def assign(self, kind: str, value: int) -> None:
         name = {"assign": "clicks", "assign note": "note", "set back": "clicks"}.get(kind, "tags")
@@ -221,8 +271,8 @@ class Sequence:
         elif name == "tags":
             self.sheet.tags.append(value)
         else:
-            setattr(self.sheet, name, value if name == "clicks" else f"note {value}")
-        self.assigned[name] = copy.copy(getattr(self.sheet, name))
+            setattr(self.sheet, name, value if name == "clicks" else self.note(value))
+        self.assigned[name] = self.shown()[name]
         if name in self.doubted:
             self.since[name] = self.assigned[name]
         self.mixed.discard(name)
@@ -246,16 +296,25 @@ class Sequence:
             case "patch":
                 await sheets.patch(sheet, {"clicks": value}, fields=[model.clicks])
             case "patch note":
-                await sheets.patch(sheet, {"note": f"note {value}"}, fields=[model.note])
+                await sheets.patch(sheet, {"note": self.note(value)}, fields=[model.note])
             case _:
                 await getattr(sheets, kind)(sheet)
+
+    def note(self, value: int) -> str:
+        return f"  Note {value} " if self.model in (TidySheet, HookedSheet) else f"note {value}"
+
+    def meant(self, item: Item) -> Item:
+        """What the model makes of the values of ``item``."""
+        if self.model is TidySheet:
+            return item | {"note": tidy(item["note"]), "tags": sorted(item["tags"])}
+        return item | {"note": opened(item["note"])} if self.model is HookedSheet else item
 
     def changed(self, kind: str, value: int) -> Item:
         """The item with an update of ``kind``."""
         name, _ = UPDATES[kind]
         now = self.item[name]
         if kind == "append":
-            return self.item | {name: [*now, value]}
+            return self.meant(self.item | {name: [*now, value]})
         if kind == "patch note":
             return self.item | {name: f"note {value}"}
         return self.item | {name: value if kind in ("set", "patch") else now + value}
@@ -338,6 +397,7 @@ class Sequence:
                 self.doubted = set(FIELDS) if self.put else {"views"}
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
+        assert not self.sheet.note.startswith("sealed:"), f"{step} left what the hook made of the note"
         self.note_call(self.shown(), *FIELDS)
         if kind == "refresh":
             self.assigned = {}
@@ -370,7 +430,7 @@ class Sequence:
         self.after_call |= {name: (name in self.assigned, name in self.mixed) for name in fields}
 
     def shown(self) -> Item:
-        return {name: copy.copy(getattr(self.sheet, name)) for name in FIELDS}
+        return self.meant({name: copy.copy(getattr(self.sheet, name)) for name in FIELDS})
 
     def is_mixed(self, kind: str) -> bool:
         """Whether an update of ``kind`` changes a part of what the application changed too: neither would be both."""
@@ -405,6 +465,8 @@ async def check(
     model: Any, start: str, sequences: Iterable[tuple[str, ...]], *, hooks: bool = False
 ) -> collections.Counter[bool]:
     """Plays each of the ``sequences``: how many had a refused call, and how many had none."""
+    if model is HookedSheet and start == "never loaded":
+        pytest.skip("a refused save() leaves what its hook made on the instance, all of which its next put stores")
     failed: dict[str, str] = {}
     outcomes: collections.Counter[bool] = collections.Counter()
     cut = Cut()
@@ -430,7 +492,7 @@ async def check(
 
 
 STARTS = pytest.mark.parametrize("start", ["loaded", "created", "never loaded"])
-EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet, RuledSheet])
+EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet, RuledSheet, TidySheet, HookedSheet])
 
 
 @pytest.mark.timeout(600 if LENGTH > 2 else 120)

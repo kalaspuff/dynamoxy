@@ -476,7 +476,7 @@ def _as_saved(
             item[attribute] = encoded
     if errors:
         raise _refused(schema, errors)
-    if schema.key_parsers and schema.addresses(base, schema.key_of(candidate)) is None:
+    if schema.addresses(base, schema.key_of(candidate)) is None:
         raise ValueError(
             f"{schema.model.__name__}: a before_save hook changed a value that the key is made from, and keys cannot "
             "change"

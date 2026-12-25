@@ -51,6 +51,9 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   is a change, and an action that changes a part of such a value is refused.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
+  The `before_save` hooks of a put run again on that view, as they may encrypt a value that a hook decrypted when the item was read, or make one field from another. The changes are those
+  that the instance had before its hooks ran: what a hook made of an older value (`_Basis.called`) undoes nothing that the item holds. The same goes for the answer of an
+  `update()` after a put that was cut: the instance holds what the application assigned, not the encrypted text that the hook left there.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
   too when another task's update was made on its item meanwhile (`_first_attempt()`). It is not when a write was called between the two attempts, or a put is on top of the first: after a
   cut `set(5)` and a cut `set(9)`, another `set(5)` changes the value again. Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to

@@ -328,9 +328,9 @@ class BatchWriter:
         repository = self._repository(model, item)
         repository._refuse_partial(item, "put()")
         given = _start_over(repository, item)
-        hooks = self.client.hooks
-        if hooks.has("before_save", model):
-            await hooks.run("before_save", item, repository._context("batch_put"))
+        called: dict[str, Any] | None = None
+        if self.client.hooks.has("before_save", model):
+            called = await repository._run_before_save(item, "batch_put")
             if given is None:  # a hook may make the key
                 _start_over(repository, item)
             else:
@@ -340,7 +340,10 @@ class BatchWriter:
         write = _Write(repository.table_name, "put", prepared, self._identity(schema.key_values(prepared)))
         write.values = values
         write.held = {name: schema.adapter.get(item, name) for name in schema._assignable if name in values}
-        await self._queue(write.of(repository, item, schema.state(item)))
+        write.of(repository, item, schema.state(item))
+        if write.basis is not None:
+            write.basis.called = called
+        await self._queue(write)
 
     @overload
     async def delete(self, target: Model | PydanticModel) -> None: ...
