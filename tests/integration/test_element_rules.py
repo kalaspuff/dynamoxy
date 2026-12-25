@@ -68,6 +68,16 @@ class Marked(pydantic.RootModel[list[Annotated[str, pydantic.AfterValidator(lamb
     pass
 
 
+class Counts(pydantic.RootModel[list[Count]]):
+    pass
+
+
+def _few(value: Counts) -> Counts:
+    if len(value.root) > 2:
+        raise ValueError("too many")
+    return value
+
+
 class Marks(pydantic.RootModel[set[Annotated[str, pydantic.AfterValidator(lambda value: f"t:{value}")]]]):
     pass
 
@@ -82,6 +92,8 @@ class Folder(PydanticModel, table="element-rules-folders"):
     tags: set[Name] = set()
     marks: Marks = Marks({"a"})
     labels: Labels = Labels({"a"})
+    limited: list[Annotated[Counts, pydantic.AfterValidator(_few)]] = [Counts([1])]
+    by_name: dict[str, Annotated[Counts, pydantic.AfterValidator(_few)]] = {}
 
 
 class Mended(pydantic.BaseModel):
@@ -91,10 +103,6 @@ class Mended(pydantic.BaseModel):
     @classmethod
     def mend(cls, values: Any) -> Any:
         return {**values, "counts": _positive(values["counts"])} if isinstance(values, dict) else values
-
-
-class Counts(pydantic.RootModel[list[Count]]):
-    pass
 
 
 class Tree(pydantic.BaseModel):
@@ -292,6 +300,24 @@ async def test_a_validator_runs_once_for_a_value_appended_to_a_root_model(typed:
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+async def test_rules_around_a_root_model_hold(typed: bool, client: dynamoxy.Client) -> None:
+    await client.create_tables(Folder)
+    folders = client.model(Folder)
+    key = at(Folder, "folder_id", typed=True).eq("1")
+    await folders.create(Folder(folder_id="1"))
+    before = await folders.table.get({"folder_id": "1"})
+    for action in (
+        at(Folder, "limited", 0, typed=typed).set([1, 2, 3]),
+        at(Folder, "limited", typed=typed).append([[1, 2, 3]]),
+        at(Folder, "by_name", "b", typed=typed).set_if_not_exists([1, 2, 3]),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match="too many"):
+            await folders.update(key, action)
+    assert await folders.table.get({"folder_id": "1"}) == before
+    assert (await folders.update(key, at(Folder, "limited", 0, typed=typed).set([1, 2]))).limited == [Counts([1, 2])]
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
 @pytest.mark.parametrize("name", ["tags", "labels"])
 async def test_a_value_is_deleted_from_a_set_as_it_was_added(name: str, typed: bool, client: dynamoxy.Client) -> None:
     await client.create_tables(Folder)
@@ -309,6 +335,8 @@ async def test_a_value_is_deleted_from_a_set_as_it_was_added(name: str, typed: b
     assert await stored(tags.delete({"New"})) == {"a"}
     # Stored by another tool, or by a release that did not run the validators.
     await folders.table.put({"folder_id": "1", name: {"a", "New"}})
+    with pytest.raises(dynamoxy.ValidationError):
+        await folders.update(key, tags.delete(set()))
     assert await stored(tags.delete({"New"})) == {"a"}
 
 

@@ -380,20 +380,22 @@ def stored_literals(operand: Operand | None) -> list[tuple[Any, bool]]:
     return []
 
 
-def with_literals(operand: Operand | None, change: Callable[[Any], Any]) -> Operand | None:
+def with_literals(operand: Operand | None, change: Callable[[Any], Any], *, parts: bool) -> Operand | None:
     """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them.
 
-    Those that a model has validated stay as they are.
+    ``parts``: they are parts of a list or set, whose elements a model has validated if it validated the part.
     """
-    if isinstance(operand, ModelValue):
+    if parts and isinstance(operand, ModelValue):
         return operand
     if isinstance(operand, Value):
         value = change(operand.value)
         return operand if value is operand.value or value is MISSING else Value(value)
     if isinstance(operand, IfNotExists):
-        return IfNotExists(operand.path, cast("Operand", with_literals(operand.default, change)))
+        return IfNotExists(operand.path, cast("Operand", with_literals(operand.default, change, parts=parts)))
     if isinstance(operand, ListAppend):
-        first, second = (cast("Operand", with_literals(one, change)) for one in (operand.first, operand.second))
+        first, second = (
+            cast("Operand", with_literals(one, change, parts=parts)) for one in (operand.first, operand.second)
+        )
         return ListAppend(first, second)
     return operand
 
@@ -777,7 +779,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def delete(self, values: _T) -> UpdateAction[_O]:
         """``DELETE path values``: removes elements from a set."""
         operand = self._value(values)
-        if isinstance(operand, ModelValue):  # as given too: another tool may have stored them so
+        if isinstance(operand, ModelValue) and operand.value:  # as given too: another tool may have stored them so
             from dynamoxy.codecs import root_as_given
 
             operand = ModelValue({*operand.value, *root_as_given(self.encoder, values)})

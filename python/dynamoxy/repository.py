@@ -2303,7 +2303,7 @@ class Repository[M]:
                     return also
                 return type(value)(map(checked, value)) if several else checked(value)
 
-            return UpdateAction(action.kind, action.path, with_literals(operand, literal))
+            return UpdateAction(action.kind, action.path, with_literals(operand, literal, parts=several))
         except ValueError as error:
             if action.kind == "DELETE":
                 return action
