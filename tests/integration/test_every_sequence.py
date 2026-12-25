@@ -500,8 +500,11 @@ AROUND += ("with token+", "in transaction+")
 async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(model: Any, start: str) -> None:
     """Once an update of the instance was answered with the other writer's value, only who saw that value replaces it.
 
-    The instance keeps what was assigned to the field before, and a ``save()`` or ``put()`` of it is refused.
+    The instance keeps what was assigned to the field before, and a ``save()`` or ``put()`` of it is refused. So it is
+    when the update was cut, and the put finds it stored. Two puts ask for no such item: that of a batch, and that of
+    an instance that was never read, in a model without a version.
     """
+    blind = start == "never loaded" and not issubclass(model, VersionedSheet)
     undone: list[str] = []
     refused = 0
     cut = Cut()
@@ -517,6 +520,7 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
                 sequence = Sequence(client, other, cut, model)
                 await sequence.start(start)
                 key, theirs, seen, told = model.sheet_id.eq(sequence.sheet_id), -1, False, False
+                found = False  # whether an update stored that value with its own, and was answered or cut then
                 for number, step in enumerate((*steps[:place], "theirs", *steps[place:], "save+", "put+")):
                     if step == "theirs":
                         theirs = 1000
@@ -533,15 +537,15 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
                         continue
                     kind, cut.end, cut.on = step[:-1], step[-1], {*WRITES, "BatchWriteItem"}
                     sequence.token = uuid.uuid4().hex
-                    answered = False
+                    answered = applied = False
                     try:
                         if kind == "batch_put":
                             await sequence.sheets.batch_put([sequence.sheet])
                         else:
                             await sequence.call(kind, 10 + number)
-                        answered = True
+                        answered = applied = True
                     except asyncio.CancelledError:
-                        pass
+                        applied = cut.end == "!"
                     except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
                         refused += theirs > 0
                     finally:
@@ -549,10 +553,10 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
                     if theirs < 0:
                         continue
                     if (await sequence.stored())["clicks"] != theirs:
-                        if told and not seen and kind != "set":
+                        if (told if blind or kind == "batch_put" else found) and not seen and kind != "set":
                             undone.append(", ".join((*steps[:place], "theirs", *steps[place:], "save+", "put+")))
                         break  # it is not in the item any more
-                    told = told or (answered and kind in UPDATES)
+                    told, found = told or (answered and kind in UPDATES), found or (applied and kind in UPDATES)
                     seen = seen or sequence.sheet.clicks == theirs
     assert not undone, f"{len(undone)}, such as {undone[:5]}"
     assert refused, "some would have"

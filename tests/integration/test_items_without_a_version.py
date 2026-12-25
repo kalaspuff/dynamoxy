@@ -383,18 +383,46 @@ async def test_what_was_assigned_does_not_undo_a_writer_that_stores_no_version(
     assert (item["owner"], item["scope"]) == ("bo", f"{item['status']}#bo")
 
 
-@pytest.mark.parametrize("again", ["update", "token", "patch"])
+async def lose_the_answer(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+    response = await call_next(request)
+    if request.operation != "GetItem":
+        raise asyncio.CancelledError
+    return response
+
+
+@pytest.mark.parametrize("when", ["before the update", "after it"])
+@pytest.mark.parametrize("mode", ["save", "put", "create"])
+@UPDATES
+@TICKETS
+async def test_a_put_that_finds_a_cut_update_does_not_undo_a_writer_that_stores_no_version(
+    model: type[Any], write: Callable[..., Awaitable[None]], mode: str, when: str
+) -> None:
+    async with testing.memory_client(retry=dynamoxy.RetryPolicy(max_attempts=1)) as client:
+        tickets, one = await store_ticket(client, model)
+        if when == "before the update":
+            one.owner = "mine"
+        await tickets.table.update({"shelf": "s1"}, F("owner").set("bo"), F("scope").set("new#bo"))
+        remove = client.use(lose_the_answer)
+        try:
+            await write(tickets, one)
+        except (dynamoxy.TransactionCanceledError, dynamoxy.ConditionalCheckFailedError):
+            return  # nothing was stored: the instance is as it was read, and tells of no other writer
+        except asyncio.CancelledError:
+            pass
+        remove()
+        one.owner = "mine"
+        with pytest.raises(dynamoxy.VersionConflictError if mode != "create" else dynamoxy.ConditionalCheckFailedError):
+            await getattr(tickets, mode)(one)
+        assert (await stored(tickets) or {})["owner"] == "bo"
+
+
+@pytest.mark.parametrize("again", ["update", "token", "patch", "save", "put"])
 async def test_a_later_value_of_ones_own_is_saved_after_a_cut_update(again: str) -> None:
     """The item holds what the cut update stored: that is no other writer's."""
     async with testing.memory_client(tables=(Shelf,), retry=dynamoxy.RetryPolicy(max_attempts=1)) as client:
         shelves = await store(client, Shelf)
         one = await shelves.get_or_raise(Shelf.shelf.eq("s1"), consistent=True)
-
-        async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-            await call_next(request)
-            raise asyncio.CancelledError
-
-        remove = client.use(lose)
+        remove = client.use(lose_the_answer)
         with pytest.raises(asyncio.CancelledError):
             await shelves.update(one, Shelf.label.set("a"))
         remove()
@@ -402,6 +430,8 @@ async def test_a_later_value_of_ones_own_is_saved_after_a_cut_update(again: str)
         match again:
             case "patch":
                 await shelves.patch(one, {"count": 9}, fields=["count"])
+            case "save" | "put":
+                await getattr(shelves, again)(one)
             case _:
                 await shelves.update(one, Shelf.count.add(1), token=str(uuid.uuid4()) if again == "token" else None)
         assert one.label == "b"

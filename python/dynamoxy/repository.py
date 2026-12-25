@@ -366,6 +366,14 @@ class _Basis:
             chain += (basis for basis in one.settled if not any(basis is known for known in chain))
         return chain
 
+    def is_exact(self) -> bool:
+        """Whether its item holds no other writer's change: this write, and all it was made on, checked a version.
+
+        Without that, or when the item had no version, which a writer that stores none leaves so, only the values tell
+        (:meth:`Repository._contradicted`). A put stored its whole item.
+        """
+        return all(one.exact or one.stores is None for one in self.chain())
+
     def taken(self) -> None:
         """The instance holds its item, and only its hook was cut: a change is what differs from that item since.
 
@@ -1258,7 +1266,7 @@ class Repository[M]:
                     known = not state.partial or state.read is None or attribute in state.read
                     if known and not schema.reads_alike(name, now, item):
                         astray.add(name)
-            elif now is not None and kept and not all(one.exact or one.stores is None for one in chain):
+            elif now is not None and kept and not basis.is_exact():
                 # The item had no version, which another writer that stores none left so.
                 astray |= self._contradicted(instance, kept, item, chain)
             elif (
@@ -3018,9 +3026,13 @@ class Repository[M]:
                 raise self._version_conflict(self._write_key(instance), held, item)
             self._fall_behind(instance)
             self._refuse_partial(instance, operation)
-        if basis.stores is None:
-            return
         kept = self._kept(instance, basis, address=False)
+        if basis.stores is None:
+            # One that was made on what a cut update left stored another writer's values with its own.
+            theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if state.last else None
+            if theirs:
+                raise self._not_sent(instance, operation, self._why_astray(theirs))
+            return
         doubtful: set[str] = set()
         if state.last is None:
             unsaved = schema.unsaved(instance, None)
@@ -3061,9 +3073,10 @@ class Repository[M]:
         doubtful &= schema.unsaved(instance, item)
         if doubtful:
             raise self._mixed(instance, operation, doubtful, cut=True)
-        theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if version is None else None
-        if theirs:
-            raise self._not_sent(instance, operation, self._why_astray(theirs))
+        if version is None or (state.last is not None and not basis.is_exact()):
+            theirs = self._contradicted(instance, kept, item, (basis, *basis.settled))
+            if theirs:
+                raise self._not_sent(instance, operation, self._why_astray(theirs))
 
     @staticmethod
     def _pending_bases(state: ModelState) -> list[_Basis]:
