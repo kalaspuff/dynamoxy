@@ -401,8 +401,8 @@ Don't save one instance from two tasks at the same time when its `before_save` h
 run on what the other's hooks made or opened, and a value that a hook encrypts can be stored as it is. Give each task a copy
 (`copy.deepcopy(customer)`), or load the item anew ([two tasks and one instance](errors-and-retries.md#what-an-instance-cannot-see)).
 
-Change the instance in the `before_save` hook itself, not in a task that it starts (`asyncio.gather()`, `asyncio.to_thread()`): let those
-return values that the hook assigns. What changes while a hook waits counts as assigned by the application, and is kept when the write fails.
+Nor assign to an instance while an async `before_save` hook of its `save()` waits: the value counts as the hook's, and is lost if the
+`save()` fails or follows one that was cut. Assign before the call, or once it is answered.
 
 Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes by
 key (`customers.update(Customer.customer_id.eq("c1"), ...)`,

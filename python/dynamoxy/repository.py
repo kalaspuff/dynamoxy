@@ -46,7 +46,6 @@ import copy
 import functools
 import hashlib
 import itertools
-import operator
 import os
 import random
 import re
@@ -158,7 +157,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Coroutine, Generator, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -427,19 +426,7 @@ class _Beside(NamedTuple):
 class _Hooked:
     """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
 
-    __slots__ = (
-        "at",
-        "before",
-        "beside",
-        "beside_left",
-        "called",
-        "failed",
-        "held",
-        "left",
-        "reads",
-        "runs",
-        "stored",
-    )
+    __slots__ = ("before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "runs", "stored")
 
     def __init__(self, schema: ModelSchema, instance: Any) -> None:
         """Before the hooks run, which change values in place."""
@@ -456,76 +443,8 @@ class _Hooked:
         self.left: dict[str, Any] = {}
         self.failed: bool = False
         self.runs: bool = True
-        others = (state.hooked if state is not None else None) or []
-        #: Which one it is of those under way: a later one has a higher number.
-        self.at: int = max((one.at for one in others), default=0) + 1
         if state is not None:
-            state.hooked = [*others, self][-_UNDER_WAY:]
-
-    @types.coroutine
-    def run(self, schema: ModelSchema, instance: Any, hooks: Coroutine[Any, Any, None]) -> Generator[Any, Any, None]:
-        """Runs ``hooks``, and tells what they change from what is assigned while they wait.
-
-        That is the application's, or of the hook of another put: it counts as held before. Where that hook changed what
-        this one had made, it does once the other put was cut, as it may be stored (:meth:`end`).
-        """
-        resume: Callable[[], Any] = functools.partial(hooks.send, None)
-        self.left = dict(self.held)
-        while True:
-            try:
-                waits_for = resume()
-            except StopIteration:
-                return
-            self._see(schema, instance)
-            self.beside_left = _beside(schema, instance)
-            try:
-                sent = yield waits_for
-            except GeneratorExit:
-                hooks.close()
-                raise
-            except BaseException as error:  # noqa: BLE001 - as a cancellation, which is the hooks' to handle
-                resume = functools.partial(hooks.throw, error)
-            else:
-                resume = functools.partial(hooks.send, sent)
-            state = schema.state(instance)
-            others = [one for one in (state.hooked if state is not None else None) or () if one is not self]
-            for name, then in self._see(schema, instance).items():
-                # (To go back to what another hook made of this one's value would keep that of this one.)
-                if not schema.differs(name, self.held[name], then) or not any(
-                    one._made(schema, name, self.left[name]) for one in others
-                ):
-                    self.held[name] = self.left[name]
-            own = {(place, name) for place, name, _ in self._made_beside()}
-            for place, name, value in _changed_beside(self.beside_left, _beside(schema, instance)):
-                if (place, name) not in own or not any(one._gave(place, name, value) for one in others):
-                    _set_beside(self.beside[place], name, value)
-
-    def _see(self, schema: ModelSchema, instance: Any) -> dict[str, Any]:
-        """Notes the values of ``instance`` in :attr:`left`. Returns the ones before of those that changed since."""
-        left = self.left
-        changed = {
-            name: value
-            for name, value in schema.values(instance).items()
-            if not _is_untouched(left[name], value) and schema.differs(name, left[name], value)
-        }
-        before = {name: left[name] for name in changed}
-        left.update({name: _copied(value) for name, value in changed.items()})
-        return before
-
-    def _made_beside(self) -> list[tuple[int, str, Any]]:
-        return _changed_beside(self.beside, self.beside_left)
-
-    def _gave(self, place: int, name: str, value: Any) -> bool:
-        """Whether the hooks of this put, which is under way, set what is held beside the fields to ``value``."""
-        return any((place, name) == (at, one) and value is made for at, one, made in self._made_beside())
-
-    def _made(self, schema: ModelSchema, name: str, value: Any) -> bool:
-        """Whether the hooks of this put, which is under way, changed a field to ``value``."""
-        return (
-            name in self.left
-            and not schema.differs(name, self.left[name], value)
-            and schema.differs(name, self.held[name], value)
-        )
+            state.hooked = [*(state.hooked or ()), self][-_UNDER_WAY:]
 
     def ran(self, schema: ModelSchema, instance: Any) -> None:
         """The hooks have run: the last ones for now, whose changes are on top of those of other puts."""
@@ -598,38 +517,24 @@ class _Hooked:
         Cut, it leaves what the hooks made: a value that they made once only, such as a token, may be stored.
         """
         if state is not None and state.hooked and self in state.hooked:
-            at = state.hooked.index(self)
-            running = [one for one in state.hooked[:at] if one.runs]  # it stored nothing of theirs
-            for one in (*running, *state.hooked[at + 1 :]):  # these put back no more than what it left
-                for name, value in self.left.items():
-                    if name in self.before and (one.runs or name in one.before):
-                        (one.held if one.runs else one.before)[name] = value
-                for place, name, value in self._made_beside():
-                    _set_beside(one.beside[place], name, value)
-            state.hooked = [*running, *state.hooked[at + 1 :]] or None
+            state.hooked = state.hooked[state.hooked.index(self) + 1 :] or None
 
     def _put_back(self, schema: ModelSchema, instance: Any) -> None:
-        state = schema.state(instance)
-        if not self._is_current(state):
+        if not self._is_current(schema.state(instance)):
             return  # its values may be newer
-        # Those called earlier whose hooks ended with what these had made: they go on from what is put back.
-        earlier = [one for one in (state.hooked if state is not None else None) or () if one.at < self.at]
         for name, value in self.before.items():
-            left = self.left[name]
-            if not schema.differs(name, schema.adapter.get(instance, name), left):
+            if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
-                for one in earlier:
-                    if name in one.left and not schema.differs(name, one.left[name], left):
-                        one.left[name] = value
-        held = (vars(instance), *(getattr(instance, name, None) or {} for name in _PYDANTIC_BESIDE))
-        for place, name, left in self._made_beside():
-            if held[place].get(name, _ABSENT) is not left:
-                continue
-            before = self.beside[place].get(name, _ABSENT)
-            _set_beside(held[place], name, before)
-            for one in earlier:
-                if one.beside_left[place].get(name, _ABSENT) is left:
-                    _set_beside(one.beside_left[place], name, before)
+        for place, then, left in zip((None, *_PYDANTIC_BESIDE), self.beside, self.beside_left, strict=True):
+            for name in then.keys() | left.keys():
+                now = vars(instance) if place is None else getattr(instance, place)
+                before, after = then.get(name, _ABSENT), left.get(name, _ABSENT)
+                if before is after or now.get(name, _ABSENT) is not after:
+                    continue
+                if before is _ABSENT:
+                    del now[name]
+                else:
+                    now[name] = before
 
 
 def _beside(schema: ModelSchema, instance: Any) -> _Beside:
@@ -644,35 +549,6 @@ def _beside(schema: ModelSchema, instance: Any) -> _Beside:
     }
     extra, private = (dict(getattr(instance, name, None) or {}) for name in _PYDANTIC_BESIDE)
     return _Beside(attributes, extra, private)
-
-
-def _is_untouched(copied: Any, value: Any) -> bool:
-    """Whether ``value`` surely is what was ``copied`` of it: a quick check, for hooks that wait often.
-
-    A copy shares only what cannot change, such as text and numbers.
-    """
-    if type(value) is not type(copied) or type(value) not in (list, dict):
-        return value is copied and type(value) in (str, int, bool, float, bytes, types.NoneType)
-    if len(value) != len(copied) or not all(map(operator.is_, value, copied)):
-        return False
-    return type(value) is list or all(map(operator.is_, value.values(), copied.values()))
-
-
-def _changed_beside(then: _Beside, now: _Beside) -> list[tuple[int, str, Any]]:
-    """The place, name and value now of what changed beside the fields: ``_ABSENT`` for what is gone."""
-    return [
-        (place, name, value)
-        for place, (was, held) in enumerate(zip(then, now, strict=True))
-        for name in was.keys() | held.keys()
-        if (value := held.get(name, _ABSENT)) is not was.get(name, _ABSENT)
-    ]
-
-
-def _set_beside(values: dict[str, Any], name: str, value: Any) -> None:
-    if value is _ABSENT:
-        values.pop(name, None)
-    else:
-        values[name] = value
 
 
 def _why_unsure(names: Iterable[str]) -> str:
@@ -1390,7 +1266,8 @@ class Repository[M]:
 
         Reads by key see this model's items only, as queries and scans do: the item of another
         model of the table (``entity=``, such as a settings row under a well-known id among ids
-        from user input), or a guard item of a unique value, is no item of this one. A model
+        from user input), or a guard item of a unique value, is no item of this one (an
+        item without an entity name, or with one that no model has, is, which queries and scans leave out). A model
         without an entity reads the items that no other model of its table claims (by an entity
         name, a ``FieldValue`` or a ``SortKeyPrefix``).
 
@@ -3364,8 +3241,7 @@ class Repository[M]:
         """Runs the ``before_save`` hooks; what they changed. An error of one leaves the instance as it was."""
         hooked = _Hooked(self.schema, instance)
         try:
-            hooks = self.client.hooks.run("before_save", instance, self._context(operation))
-            await hooked.run(self.schema, instance, hooks)
+            await self.client.hooks.run("before_save", instance, self._context(operation))
         except BaseException:
             hooked.ran(self.schema, instance)
             hooked.undo(self.schema, instance)
@@ -4813,6 +4689,8 @@ class Repository[M]:
 
         Raises:
             ItemNotFoundError: The item does not exist (unless ``upsert``).
+            ItemDecodeError: The item does not decode: as the update left it, or read before it (the message says
+                when the update was applied).
             VersionConflictError: The instance's version is stale.
             ConditionalCheckFailedError: ``condition`` did not hold; or, with ``upsert``, the item of a
                 loaded instance is gone, and the actions do not set all its unique values. Or an action changes a
@@ -4892,9 +4770,9 @@ class Repository[M]:
                 upsert by key leaves a required field without a value (``.errors`` has them all,
                 by the names in ``values``), or the model's rules refuse the changed item.
                 Nothing was written.
-            ItemDecodeError: The model cannot read the item as it is stored, before the patch (only
-                models with rules or hooks of the whole item read it): an error of the data in the
-                table, not of ``values``.
+            ItemDecodeError: The model cannot read the item as it is stored, before the patch (models with rules
+                or hooks of the whole item), or as the patch left it (the message says that it
+                was applied): an error of the data in the table, not of ``values``.
             ConditionalCheckFailedError: ``condition`` did not hold, or other writers kept changing
                 the item while the patch was made.
             ValueError: ``fields`` names something that is not a field.
@@ -6429,7 +6307,8 @@ class Repository[M]:
         safe, also after an unknown outcome or a cancellation: what the first call deleted counts as deleted.
 
         ``before_delete`` and ``after_delete`` hooks run for each instance as for ``delete()``; a ``before_delete`` hook
-        that raises keeps its item, which is reported. The items are not decoded, and ``after_load`` hooks don't run.
+        that raises keeps its item, which is reported. The deleted items are not decoded, and
+        ``after_load`` hooks don't run (but as a query or scan given as ``targets`` reads them).
         An item given twice is deleted once, for the first of its targets.
 
         A model without unique attributes works too: that checks versions, which :meth:`batch_delete` does not, at twice
