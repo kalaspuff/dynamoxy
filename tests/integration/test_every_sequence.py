@@ -121,6 +121,13 @@ def opened(note: str) -> str:
     return tidy(note.strip().removeprefix("sealed:"))
 
 
+def meant(model: Any, item: Item) -> Item:
+    """What ``model`` makes of the values of ``item``."""
+    if model is TidySheet:
+        return item | {"note": tidy(item["note"]), "tags": sorted(item["tags"])}
+    return item | {"note": opened(item["note"])} if model is HookedSheet else item
+
+
 #: What an update of each kind changes, and whether it replaces the value that was there.
 UPDATES = {
     "set": ("clicks", True),
@@ -305,10 +312,7 @@ class Sequence:
         return f"  Note {value} " if self.model in (TidySheet, HookedSheet) else f"note {value}"
 
     def meant(self, item: Item) -> Item:
-        """What the model makes of the values of ``item``."""
-        if self.model is TidySheet:
-            return item | {"note": tidy(item["note"]), "tags": sorted(item["tags"])}
-        return item | {"note": opened(item["note"])} if self.model is HookedSheet else item
+        return meant(self.model, item)
 
     def changed(self, kind: str, value: int) -> Item:
         """The item with an update of ``kind``."""
@@ -638,11 +642,17 @@ class DeletedSequence:
 
     async def stored(self) -> Item | None:
         sheet = await self.reader.get(self.key, consistent=True)
-        return None if sheet is None else {name: copy.copy(getattr(sheet, name)) for name in FIELDS}
+        if sheet is not None and self.model is HookedSheet:
+            item = await self.reader.table.get({"sheet_id": self.sheet_id})
+            assert item["note"].startswith("sealed:"), "the hook did not see what is stored"
+        return None if sheet is None else self.shown(sheet)
+
+    def shown(self, sheet: Any) -> Item:
+        return meant(self.model, {name: copy.copy(getattr(sheet, name)) for name in FIELDS})
 
     def takes(self, item: Item, changes: Item) -> None:
         """The instance was given ``item``, and keeps its ``changes``."""
-        self.item, self.unchanged, self.held = item, dict(item), item | changes
+        self.item, self.unchanged, self.held = item, dict(item), meant(self.model, item | changes)
         self.knows, self.unknown = True, False
 
     @property
@@ -669,6 +679,7 @@ class DeletedSequence:
                 self.sheet.clicks = self.held["clicks"] = value
                 self.sheet.tags.append(value)  # in place
                 self.held["tags"] = [*self.held["tags"], value]
+                self.held = meant(self.model, self.held)
             case "assign note":
                 self.sheet.note = self.held["note"] = f"note {value}"
             case "late" if self.late is None:
@@ -698,7 +709,7 @@ class DeletedSequence:
                 self.item, self.knows, self.unknown = await self.stored(), False, False
             case "set" | "add views" | "patch note" | "save" | "put":
                 await self.write(step, value)
-        shown = {name: getattr(self.sheet, name) for name in FIELDS}
+        shown = self.shown(self.sheet)
         assert shown == self.held, f"after {step} it holds {shown}, not {self.held}"
         assert await self.stored() == self.item, f"after {step} it is stored as {await self.stored()}, not {self.item}"
 
@@ -762,6 +773,8 @@ class DeletedSequence:
         except REFUSED:
             assert not allowed or after is None or self.is_doubtful, f"{step} was refused"
             return
+        # (A put() that is under way opens the note once it is answered.)
+        assert self.late or not sheet.note.startswith("sealed:"), f"{step} left what the hook made of the note"
         # (A save() may also go on from the item of the late put(), which is the instance's own.)
         assert allowed or (step == "save" and self.is_doubtful), f"{step} replaced another writer's item"
         assert after is not None, f"{step} made an item"
