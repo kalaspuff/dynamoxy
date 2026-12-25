@@ -365,7 +365,7 @@ cancelled call leaves depends on when it was cut:
   and its answer has come now (`request.outcome_settled`). Then
   a `create()` of the same values returns as created, a `save()`/`put()` of the same values with
   the same condition returns as saved, and the same `update()` (actions and
-  condition) returns without applying its actions twice. Any other write is made on the item that the earlier one left:
+  condition) returns without applying its actions twice. Two with a different `token=` each are two updates. Any other write is made on the item that the earlier one left:
   a `save()`/`put()` writes that item with [your other changes](writing-data.md#unsaved-changes-and-updates) on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `save()`/`put()` whose values were not made from the item that a cut update left
   (the instance was never read, or its item was deleted since) is refused with `ConditionalCheckFailedError` until a `refresh()`,
@@ -418,7 +418,7 @@ A request that was cut may still be on its way, and reach DynamoDB seconds later
 it will, so three things can happen without an error. A `version()` prevents the first two, but for a `put()`:
 
 - **A cut `save()` or `put()` that arrives after later writes replaces them**, those of other writers and of the
-  instance itself. With a `version()`, a late `save()` finds another version and is refused. A `put()`
+  instance itself, also when the same `save()` is made again meanwhile and answers for it. With a `version()`, a late `save()` finds another version and is refused. A `put()`
   checks none in any model: give it a `condition=`, or `save()`. A `refresh()` does not help, as it can run before
   the late write arrives.
 - **A cut `update()` that arrives while the same one is made again with a `token=`** (or in a
@@ -434,7 +434,8 @@ it will, so three things can happen without an error. A `version()` prevents the
 **Two tasks that write one instance at once** are two writers. Each write that was cut stays pending, but only the one
 that was stored last can be recognized: when both of two `update()` calls were cut and applied, the earlier one counts twice
 when it is made again. So does a cut `update()` that is made again after the answer of another task's write, or its `refresh()`, showed the
-instance what the first attempt had stored: nothing tells the repeat from a second update. Give each a `token=`, write by key, or put both into one `update()`. The answer of one task's write gives the instance
+instance what the first attempt had stored: nothing tells the repeat from a second update. Without a `version()`, it is enough that another task's `update(token=...)` is
+answered while the repeat waits. Give each a `token=`, write by key, or put both into one `update()`. The answer of one task's write gives the instance
 its item, and what another task assigned stays on top, as after a write of its own. A `refresh()` of one task drops what another assigned and did not save yet.
 A `save()`, `put()` or `create()` that was called already, alone or in a transaction, and still waits for a `before_save` hook or for
 the steps before it, is refused then, as it would store nothing of what was replaced: `ConditionalCheckFailedError`, or
@@ -446,7 +447,19 @@ Without a version, updates of different attributes at once are safe: `asyncio.ga
 in whatever order the answers come. When two updates change the same attribute at once, nothing tells which value is the later one,
 and the instance is [behind its item](#an-instance-behind-its-item): `save()` is refused until a `refresh()`. So is a `save()` that finds a cut `update()`
 applied after another task's `refresh()` or update was answered. That is all it notices. A `save()` of one task
-that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can.
+that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can. Two `put()` calls that overlap may be applied in either order,
+and no answer says in which: the instance holds what the later call stored, and the table may hold the other one's item.
+
+A few more cases are rare, and telling them apart would make every write slower or harder to follow:
+
+| What happens | What avoids it |
+| --- | --- |
+| Without a `version()`, another writer changes a value and changes it back: a `save()` cannot see that it was changed. | A `version()` |
+| Without a `version()`, a copy or pickle of an instance, made after a `save()` or `batch_put()` of it was cut, does not know of that write. A field that is set back to its old value on the copy, and then an `update()` of the copy, leave the cut write's value in the field. | A `version()`, or `refresh()` the copy first |
+| Without a `version()`, an `update()` is answered after another task refreshed and deleted the instance: it replaces what was assigned since. | A `version()`, or an instance for each task |
+| Without a `version()`, a `save()` is refused, though nothing is lost, after three calls of one instance overlapped, or two that changed the same attribute. | `refresh()`, or an instance for each task |
+| Without a `version()`, in a model with `unique` fields, the first `update(token=...)` after a cut `save()` raises `IdempotentParameterMismatchError`. The update was not applied. | `refresh()` the instance after the cut `save()`. After the error too, and then give the update a new token |
+| A codec writes another text each time (it encrypts, say) for a type without `__eq__`: once another writer changed the field, a `save()` after an `update()` is refused, though you assigned nothing. | An `__eq__` of the type that compares the value |
 
 A model whose items have several writers, or whose instances are written again after a timeout, should have a
 [`version()`](constraints-and-concurrency.md#optimistic-locking).

@@ -581,3 +581,43 @@ async def test_a_change_that_the_eq_of_a_document_leaves_out_is_kept(client: dyn
     await baskets.save(basket)
     stored = await baskets.get_or_raise(key, consistent=True)
     assert (stored.note, stored.lines[0].quantity) == ("x", 7)
+
+
+class Grown(Model, table="changes-grown"):
+    """Its items may be older than its ``status``."""
+
+    grown_id: Attr[str] = partition_key()
+    note: Attr[str] = field(default="")
+    status: Attr[str] = field(default="active")
+
+
+@pytest.mark.parametrize("updated", [True, False])
+async def test_a_default_that_another_writer_stored_is_no_change_of_the_field(
+    client: dynamoxy.Client, updated: bool
+) -> None:
+    """The item lacked the attribute, which reads as the default that is stored now: an assignment stands (#507)."""
+    await client.create_tables(Grown)
+    grown, key = client.model(Grown), Grown.grown_id.eq("g1")
+    await client.table("changes-grown").put({"grown_id": "g1"})
+    mine = await grown.get_or_raise(key, consistent=True)
+    mine.status = "paused"
+    await grown.save(await grown.get_or_raise(key, consistent=True))
+    if updated:
+        await grown.update(mine, Grown.note.set("x"))
+    await grown.save(mine)
+    stored = await grown.get_or_raise(key, consistent=True)
+    assert (stored.status, stored.note) == ("paused", "x" if updated else "")
+
+
+async def test_one_instance_that_would_undo_another_writers_change_refuses_its_whole_batch(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Grown)
+    grown = client.model(Grown)
+    mine = await grown.create(Grown(grown_id="g2"))
+    mine.status = "paused"
+    await grown.update(Grown.grown_id.eq("g2"), Grown.status.set("theirs"))
+    await grown.update(mine, Grown.note.set("x"))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="status"):
+        await grown.batch_put([Grown(grown_id="g3"), mine])
+    assert await grown.get(Grown.grown_id.eq("g3"), consistent=True) is None

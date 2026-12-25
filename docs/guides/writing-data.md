@@ -267,7 +267,8 @@ When another writer changed a field that you had assigned, and the instance lear
 from the stored one. The instance keeps it, but `save()` and `put()` are refused with the same error, as they would undo the other write. It names the
 fields. Set each with an `update()`, which stores your value whatever the item holds, or assign the stored value to drop yours: the `save()` then stores
 the other changes. Or `refresh()` the instance, which drops them all, change it again and save. Only an answer can tell this. A model without a `version()` whose instance
-is saved right after the assignment [replaces what others stored](constraints-and-concurrency.md#optimistic-locking), as before.
+is saved right after the assignment [replaces what others stored](constraints-and-concurrency.md#optimistic-locking), as before. One instance that would be refused
+refuses its whole `batch_put()`, before anything is sent. A default that another writer stored in an item without the attribute does not count as a change.
 
 So do not put values on an instance that must not be stored. Two kinds of code did so safely while an update dropped them, and now store them
 with the next `save()` of that instance:

@@ -688,7 +688,7 @@ class MemberMachine(InvariantMachine):
 
     @rule(held=held, chosen=action_lists, style=st.sampled_from(("repository", "instance")), token=st.booleans())
     def update(self, held: Held, chosen: list[Action], style: str, token: bool) -> None:
-        """An update of an instance, maybe with a new idempotency token (it settles the same, ADR 0046)."""
+        """An update of an instance, maybe with a new idempotency token (it settles one with no other, ADR 0046)."""
         new_token = self.label("token") if token else None
         step = self.instance_step("update", held, chosen=tuple(chosen), style=style, token=new_token)
         self.attempt(Operation([step]))

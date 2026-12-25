@@ -900,8 +900,8 @@ class ModelState:
         newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
             (the key of one it deleted). A flush would undo it with one of those puts.
         put: ``(call, before, stored)``: the last answered put that checked no version: which call it was (``calls``),
-            the version that the instance held then, and the one that it stored. With a version, an earlier one that is
-            answered after it does not take the instance back to its item.
+            the version that the instance held then, and the one that it stored (without a version, its item). An
+            earlier one that is answered after it does not take the instance back to its item.
         flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
@@ -2343,6 +2343,16 @@ class ModelSchema:
         if _differs(value, other):
             return not self._stores_alike(name, value, other)
         return name in self._document_names and self._stores_apart(name, value, other)
+
+    def reads_alike(self, name: str, one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+        """Whether the field ``name`` of two stored items reads as one value: a default counts as if it were stored."""
+        attribute = self.fields[name].attribute
+        was, now = one.get(attribute, MISSING), other.get(attribute, MISSING)
+        both = was is not MISSING and now is not MISSING
+        if was is now or (both and stored_identity(was) == stored_identity(now)):
+            return True
+        value = self._read(name, attribute, one)
+        return value is not MISSING and self._is_same(name, value, self._read(name, attribute, other))
 
     def _is_same(self, name: str, value: Any, other: Any) -> bool:
         """Whether a value of the field ``name`` is ``other``, and of its type."""

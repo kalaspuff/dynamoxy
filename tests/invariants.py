@@ -196,6 +196,7 @@ class Pending:
     made_on: tuple[Pending, ...] = ()  # the earlier writes of the instance, found stored, whose item it changed
     checked: bool = False  # whether an update checked the version that the instance held
     late: bool = False  # an update that a later write did not find, and which may still arrive
+    token: str | None = None  # two of them name two updates
 
     def left(self, current: dict[str, Any] | None) -> bool:
         """Whether ``current`` is stored as this write left it, so that the instance's next write settles it.
@@ -571,6 +572,7 @@ class InvariantMachine(RuleBasedStateMachine):
             partly=partly or frozenset(),
             made_on=made_on,
             checked=getattr(step, "version", None) is not None or bool(made_on),
+            token=getattr(step, "token", None),
         )
 
     def kept(self, step: Any, writes: Sequence[Pending], *, address: bool = True) -> dict[str, Any]:
@@ -701,7 +703,9 @@ class InvariantMachine(RuleBasedStateMachine):
         if kind == "delete":
             return "write"
         if step.kind == "update":
-            return "nothing" if not match.late and match.call == self.call_of(step) else "write"
+            token = getattr(step, "token", None)
+            another = None not in (match.token, token) and match.token != token
+            return "nothing" if not (match.late or another) and match.call == self.call_of(step) else "write"
         now, item = self.holdings[id(step)].now, self.read_as(step, current)
         if match.sets is None and (step.kind == "create" or not match.guarded):
             if all(now[name] in (item[name], match.then[name]) for name in now):

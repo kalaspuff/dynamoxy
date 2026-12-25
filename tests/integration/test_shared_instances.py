@@ -2162,18 +2162,31 @@ class Answers:
 
     def __init__(self, client: dynamoxy.Client) -> None:
         self.waiting: tuple[str, asyncio.Event, asyncio.Event] | None = None
+        self.refused = False
         client.use(self)
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        response = await call_next(request)
-        if self.waiting is not None and self.waiting[0] == request.operation:
-            (_, applied, answer), self.waiting = self.waiting, None
-            applied.set()
-            await answer.wait()
+        try:
+            response = await call_next(request)
+        except dynamoxy.DynamoxyError:
+            if self.refused:
+                await self.wait(request.operation)
+            raise
+        if not self.refused:
+            await self.wait(request.operation)
         return response
 
-    async def hold(self, operation: str, call: Awaitable[Any]) -> Callable[[], Awaitable[Any]]:
-        """Makes ``call``, whose request is applied, and gives what lets its answer through."""
+    async def wait(self, operation: str) -> None:
+        if self.waiting is not None and self.waiting[0] == operation:
+            (_, arrived, answer), self.waiting = self.waiting, None
+            arrived.set()
+            await answer.wait()
+
+    async def hold(
+        self, operation: str, call: Awaitable[Any], *, refused: bool = False
+    ) -> Callable[[], Awaitable[Any]]:
+        """Makes ``call``, whose request is applied (or ``refused``), and gives what lets its answer through."""
+        self.refused = refused
         applied, answer = asyncio.Event(), asyncio.Event()
         self.waiting = operation, applied, answer
         calling = asyncio.ensure_future(call)
@@ -2614,3 +2627,103 @@ async def test_a_repeated_token_that_answers_for_an_earlier_write_does_not_end_t
         await commit()
     now = await tallies.get_or_raise(LoggedTally.tally_id.eq("t1"), consistent=True)
     assert (now.clicks, now.log) == (11, ["commit"])
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("first", ["save", "put"])
+@pytest.mark.parametrize("last", ["save", "put"])
+async def test_a_write_made_again_does_not_take_back_an_update_answered_meanwhile(
+    client: dynamoxy.Client, first: str, last: str
+) -> None:
+    """Its request is refused as its first attempt is stored, whose item is older than what the instance holds (#507).
+
+    The instance went back to that one: the next put() stored it over the update, and a save() was refused. Nothing
+    tells whether a put() replaced the update, as it checks no version: the instance has to be refreshed.
+    """
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    tally.views = 5
+
+    async def write() -> None:
+        await getattr(tallies, first)(tally, condition=VersionedTally.views == 0)
+
+    await held_back_cut(client, write())
+    repeated = await answers.hold("PutItem", write(), refused=True)
+    await tallies.update(tally, VersionedTally.clicks.add(1))
+    await repeated()
+    assert (tally.views, tally.clicks) == (5, 1)
+    if first == "put":
+        with pytest.raises(dynamoxy.VersionConflictError, match="was not sent"):
+            await getattr(tallies, last)(tally)
+        await tallies.refresh(tally)
+    await getattr(tallies, last)(tally)
+    now = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (5, 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_made_on_a_cut_put_does_not_take_back_a_later_put(client: dynamoxy.Client) -> None:
+    """The later put() was called once the update had found the cut one stored: it came after both (#507)."""
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    tally.views = 1
+    await held_back_cut(client, tallies.put(tally))
+    updated = await answers.hold("UpdateItem", tallies.update(tally, VersionedTally.clicks.add(1)))
+    tally.views = 7
+    await tallies.put(tally)
+    await updated()
+    assert tally.views == 7
+    await tallies.put(tally)
+    now = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert now.views == 7
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_made_again_counts_once_when_another_was_made_on_it_meanwhile(client: dynamoxy.Client) -> None:
+    """The second attempt finds the item of an update with a token, which was made on what the first one left (#507)."""
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    token = uuid.uuid4().hex
+    arrived, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        task = asyncio.current_task()
+        name = task.get_name() if task is not None else ""
+        if name == "unsent" and request.operation == "TransactWriteItems":
+            raise asyncio.CancelledError
+        if name == "again" and request.operation == "UpdateItem" and not arrived.is_set():
+            arrived.set()
+            await goes_on.wait()
+        return await call_next(request)
+
+    async def view() -> None:
+        await tallies.update(tally, VersionedTally.views.add(1), token=token)
+
+    client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(view(), name="unsent")
+    await held_back_cut(client, tallies.update(tally, VersionedTally.clicks.add(1)))
+    again = asyncio.create_task(click(client, tally, "update"), name="again")
+    await asyncio.wait_for(arrived.wait(), 10)
+    await view()
+    goes_on.set()
+    await again
+    now = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (1, 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_save_answered_after_a_later_one_leaves_the_instance_as_it_is(client: dynamoxy.Client) -> None:
+    """No call is cut: the save after both was refused, as the instance was behind an item that it held (#507)."""
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 1
+    written = await answers.hold("PutItem", tallies.save(tally))
+    await tallies.update(tally, Tally.clicks.add(1))
+    tally.views = 2
+    await tallies.save(tally)
+    await written()
+    assert (tally.views, tally.clicks) == (2, 1)
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (2, 1)

@@ -1630,7 +1630,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
   instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
-  condition too) returns without applying it twice, another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
+  condition too; two different `token=` make two updates) returns without applying it twice, another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
   An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next `create()`, `put()`,
@@ -1638,6 +1638,8 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   it is sent: `refresh()` the instance. A `delete()` and batch puts are sent.
 - Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
   made again, and none that another task's answer or `refresh()` brought into the instance meanwhile. Write by key with a `token=`, or make one `update()`.
+  Two overlapping `put()` calls may be applied in either order. Give each task an instance of its own.
+- One instance that `save()` would refuse refuses its whole `batch_put()`, before anything is sent. A type whose codec writes another text each time needs an `__eq__`.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
   writes made since, and a cut `update()` can count beside the same one made again with a `token=`, without an error.
   `put()` never checks the version. `delete(token=)` made again deletes what is stored now if the first

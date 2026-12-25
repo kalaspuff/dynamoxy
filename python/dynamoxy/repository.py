@@ -276,6 +276,7 @@ class _Basis:
         "base",
         "checked",
         "fell",
+        "found",
         "item",
         "left",
         "reads",
@@ -323,6 +324,8 @@ class _Basis:
         self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held.
         self.checked: bool = checked
+        #: How many writes of the instance had been called when a later one found this one stored (``None``: none has).
+        self.found: int | None = None
         #: The version that it leaves, if any: a later attempt of an update stores another (:func:`_same_version`).
         self.left: Any = None
 
@@ -448,6 +451,9 @@ def _drop_pending(state: ModelState, writes: Sequence[_WritePlan]) -> None:
     done = [one for one in state.pending if any(one.is_same(write) for write in writes)]
     state.pending = [one for one in state.pending if one not in done] or None
     for one in done:
+        for write in writes:  # another attempt, which the repeat of a write that it was made on may find stored
+            if one is not write and one.is_same(write) and one.basis is not None and write.basis is not None:
+                one.basis.settled = write.basis.settled
         if one.basis is not None and one.basis.stores is None:
             note_loose(state, one.basis)  # as in _end_pending()
 
@@ -1219,7 +1225,7 @@ class Repository[M]:
                     attribute = schema.fields[name].attribute
                     # Of a projection, nothing is known of the fields that it left out: no answer can contradict them.
                     known = not state.partial or state.read is None or attribute in state.read
-                    if known and not _same_stored(now, item, attribute):
+                    if known and not schema.reads_alike(name, now, item):
                         astray.add(name)
             elif (
                 now is None
@@ -1280,17 +1286,19 @@ class Repository[M]:
         The write checked its version: its item came right after the one that the instance held then, or right after
         that of a cut write which had checked that one. So any other item, which a ``put()`` stored or a read showed,
         came after them all, and so did a delete. If the instance took this one back, its next ``put()``, which checks
-        nothing, would undo the newer one.
+        nothing, would undo the newer one. A put among them checked nothing: :meth:`_is_undecided` tells.
         """
         state, field = self.schema.state(instance), self.schema.version_field
-        if field is None or state is None or not basis.checked:
+        if field is None or state is None:
             return False
         version = item.get(field.attribute)
         chain = basis.chain()
         base = (basis.base or {}).get(field.attribute)
         if not _same_version(version, basis.left):
             return False
-        if not all(one.checked and (one.base or {}).get(field.attribute) == base for one in chain):
+        if not all(
+            (one.checked or one.stores is None) and (one.base or {}).get(field.attribute) == base for one in chain
+        ):
             return False
         if state.behind and state.fell is not basis.fell:
             return True  # a later write was applied and not read
@@ -1304,12 +1312,19 @@ class Repository[M]:
 
         A ``put()`` stored it that was called before this write, and on another item than this one: the one that this
         write was made on came between the two calls, so that the put was applied before that one, or after this write.
+
+        Or this write, or one that it was made on, is a put itself, which may have replaced any item: only a put that
+        was called once that one was found stored came after it.
         """
         field = self.schema.version_field
-        if field is None or state.put is None or state.last is None or state.put[0] >= basis.at:
+        if field is None:
             return False
-        _, made_on, left = state.put
-        return state.last.get(field.attribute) == left and (basis.base or {}).get(field.attribute) != made_on
+        called, made_on, left = state.put or (0, None, None)
+        by_put = left is not None and state.last is not None and state.last.get(field.attribute) == left
+        for one in basis.chain():
+            if one.stores is None and not one.checked and not (by_put and one.found is not None and called > one.found):
+                return True
+        return by_put and called < basis.at and (basis.base or {}).get(field.attribute) != made_on
 
     def _leave_undecided(self, instance: M, basis: _Basis) -> None:
         """Ends the changes that the write of ``basis`` stored: nothing tells whether ``instance`` holds its item."""
@@ -1332,7 +1347,7 @@ class Repository[M]:
         found = {
             name
             for name in names
-            if (base is None or not _same_stored(base, item, schema.fields[name].attribute))
+            if (base is None or not schema.reads_alike(name, base, item))
             and (not state.partial or state.read is None or schema.fields[name].attribute in state.read)
         }
         if not found:
@@ -2109,18 +2124,23 @@ class Repository[M]:
         """
         schema = self.schema
         state = schema.state(instance)
-        if basis is not None and state is not None and schema.version_field is not None and item is not None:
-            # When another put gave the instance its item meanwhile, one that was called earlier does not take it back.
-            older = state.last is not basis.base and state.reads is basis.reads
-            if older and basis.checked:
+        if basis is not None and state is not None and item is not None:
+            # When another put gave the instance its item meanwhile, one that was called earlier does not take it back:
+            # the later one stored what the instance held, and so what this one did.
+            older, later = state.last is not basis.base and state.reads is basis.reads, state.put
+            if schema.version_field is None:  # one made on a cut update holds what the later put need not
+                older = view is None and later is not None and basis.at < later[0] and later[2] is state.last
+            elif older and basis.checked:
                 older = self._holds_newer(instance, basis, item)
                 if older and self._is_undecided(state, basis):
                     self._leave_undecided(instance, basis)
             elif older:
-                older = state.put is not None and basis.at < state.put[0]
+                older = later is not None and basis.at < later[0]
             if older:
                 return
-            if not basis.checked:
+            if schema.version_field is None:
+                state.put = basis.at, None, item
+            elif not basis.checked:
                 field = schema.version_field.attribute
                 state.put = basis.at, (basis.base or {}).get(field), item.get(field)
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
@@ -2599,7 +2619,7 @@ class Repository[M]:
                     raise  # it fell behind meanwhile: what the earlier write left is not its item any more
                 if self._is_stored_by(sent[-1], earlier, condition):
                     self._emit_settled(mode)
-                    self._take(instance, basis, item, mode, applied=False)
+                    self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False)
                     await self._end_same(instance, state, earlier, sent[0].puts)
                     return instance
                 self._check_values(instance, basis, earlier, item, f"{mode}()")
@@ -2770,12 +2790,17 @@ class Repository[M]:
         That is right while the instance holds an item that ``earlier`` was made on, or that very one, with the
         application's changes. What another task's answer gave it since may be older than what ``earlier`` replaced,
         which writing it would take back: as if ``earlier`` were not the instance's own (ADR 0066).
+        Notes that ``earlier`` was found (``_Basis.found``).
 
         Raises:
             VersionConflictError: It holds another item.
         """
         state, basis, version = self.schema.state(instance), earlier.basis, self.schema.version_field
-        if version is None or state is None or basis is None or state.last is basis.base:
+        if version is None or state is None or basis is None:
+            return
+        if basis.found is None:
+            basis.found = state.calls
+        if state.last is basis.base:
             return
         held = (state.last or {}).get(version.attribute)
         its_own = held in ((basis.base or {}).get(version.attribute), item.get(version.attribute))
@@ -4529,19 +4554,39 @@ class Repository[M]:
             assert state is not None
             (earlier, item), found = found, None
             basis = basis or self._update_basis(own, actions, upsert=upsert)
-            # Known at the call, though another task's read or answer ended it since, and no other call was told of it.
-            waits = not earlier.told and any(one is earlier for one in unsettled)
-            call = earlier.call if earlier.mode == "update" and waits else None
-            if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
+            if (
+                same := self._first_attempt(unsettled, earlier, (tuple(actions), condition, upsert), token)
+            ) is not None:
                 self._emit_settled("update")
                 self._take(own, self._basis_of_same(basis, earlier), item, applied=False)
-                await self._end_same(own, state, earlier, puts)
+                await self._end_same(own, state, same, puts)
                 return own
             view = self._view(own, earlier, item, "update", view)
             basis = basis.on(self._bases(view.found))
 
+    def _first_attempt(
+        self,
+        pending: list[_WritePlan],
+        found: _WritePlan,
+        call: tuple[tuple[UpdateAction, ...], Condition | None, bool],
+        token: str | None,
+    ) -> _WritePlan | None:
+        """The same update as this ``call``, which was cut before, when it is ``found`` stored or what that was made on.
+
+        One that was ``pending`` at the call, though another task's read or answer ended it since, and that no other
+        call was told of. Two tokens name two updates; one that is made again with a ``token`` for the first time, or
+        without the one that it had, is the same.
+        """
+        chain = found.basis.chain() if found.basis is not None else []
+        for one in pending:
+            stored = one is found or any(one.basis is basis for basis in chain)
+            waits = stored and one.mode == "update" and not one.told and (token is None or one.token in (None, token))
+            if waits and one.call is not None and self._same_update(one.call, call):
+                return one
+        return None
+
     def _basis_of_same(self, basis: _Basis, earlier: _WritePlan) -> _Basis:
-        """``basis`` of an update that finds the ``earlier`` one stored, which was the same: it answers for that.
+        """``basis`` of a write that finds the ``earlier`` one stored, which was the same: it answers for that.
 
         A value that both changed a part of is a change if it was changed since the earlier call. Until then it was the
         item's, or an update of a part of it would have been refused.
@@ -5551,6 +5596,8 @@ class Repository[M]:
         Raises:
             TypeError: The model has unique attributes (use ``create``/``save`` or a transaction).
             ValueError: A loaded instance's key or immutable value changed.
+            ConditionalCheckFailedError: One of ``items`` does not hold what is stored, or would undo another writer's
+                change (``VersionConflictError`` with a version): nothing was sent. ``refresh()`` that one.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
             ValueError: One of ``items`` holds only the fields a projection read
