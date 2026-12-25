@@ -55,6 +55,10 @@ class VersionedSheet(Model, table="versioned-sheets"):
     version: Attr[str] = dynamoxy.version()
 
 
+class EarlierSheet(VersionedSheet, table="earlier-sheets"):
+    """Its item was stored before the model had a version (#559)."""
+
+
 class RuledSheet(Sheet, table="ruled-sheets"):
     """Its patches read, change and save the whole item (ADR 0057)."""
 
@@ -191,6 +195,7 @@ class Sequence:
             self.item = await self.stored()
             return
         await self.reader.create(self.model(sheet_id=self.sheet_id, clicks=1, views=2, note="x", tags=[1], **names))
+        await forget_version(self.reader, self.sheet_id)
         self.item = await self.stored()
         if start == "loaded":
             self.sheet = await self.sheets.get_or_raise(self.model.sheet_id.eq(self.sheet_id), consistent=True)
@@ -331,7 +336,7 @@ class Sequence:
         if kind != "refresh":
             self.doubted |= {UPDATES[kind][0]} if kind in UPDATES else set(FIELDS)
         if not answered:
-            if step == "in transaction~" and self.model is VersionedSheet:
+            if step == "in transaction~" and issubclass(self.model, VersionedSheet):
                 # It ends the updates that were cut before it: only the puts still count. Without a version they may
                 # still arrive, and what was assigned since one of them stays a change (ADR 0066).
                 since = self.since.items()
@@ -402,6 +407,12 @@ class Sequence:
         self.item, self.assigned, self.seen = now, {}, True
 
 
+async def forget_version(sheets: Any, sheet_id: str) -> None:
+    """Makes the item one that was stored before its model had a version, if it is to be one."""
+    if sheets.model_class is EarlierSheet:
+        await sheets.table.update({"sheet_id": sheet_id}, dynamoxy.F("version").remove())
+
+
 async def check(
     model: Any, start: str, sequences: Iterable[tuple[str, ...]], *, hooks: bool = False
 ) -> collections.Counter[bool]:
@@ -431,7 +442,7 @@ async def check(
 
 
 STARTS = pytest.mark.parametrize("start", ["loaded", "created", "never loaded"])
-EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet, RuledSheet])
+EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, EarlierSheet, NamedSheet, RuledSheet])
 
 
 @pytest.mark.timeout(600 if LENGTH > 2 else 120)
@@ -441,7 +452,8 @@ async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start:
     lengths = range(1, LENGTH + 1)
     sequences = itertools.chain.from_iterable(itertools.product(STEPS, repeat=length) for length in lengths)
     outcomes = await check(model, start, sequences)
-    if start != "never loaded" or model is not VersionedSheet:  # its save() never saw the item, and is refused
+    unseen = start == "never loaded" and issubclass(model, VersionedSheet)  # its save() never saw the item: refused
+    if not unseen:
         assert outcomes[True] < outcomes.total() / 5, "most of them are made"
 
 
@@ -566,6 +578,8 @@ class DeletedSequence:
         self.unknown = False  # whether a cut put() of it left the item
         self.late: tuple[asyncio.Task[Any], asyncio.Event, Item] | None = None
         self.landable = False  # whether the item was deleted since the late put() was called
+        self.gone = False  # whether the instance was deleted, and has no item since
+        self.unseen = False  # whether it holds changes that were made then
         self.deletes = itertools.count()
 
     def new(self, **values: Any) -> Any:
@@ -579,19 +593,29 @@ class DeletedSequence:
     def takes(self, item: Item, changes: Item) -> None:
         """The instance was given ``item``, and keeps its ``changes``."""
         self.item, self.unchanged, self.held = item, dict(item), item | changes
-        self.knows, self.unknown = True, False
+        # (With a version, what was assigned without having seen another writer's item is not stored over it.)
+        self.unseen = bool(changes) and (self.unseen or self.gone)
+        self.knows, self.unknown, self.gone = True, False, False
 
     @property
     def changes(self) -> Item:
         return {name: value for name, value in self.held.items() if value != self.unchanged[name]}
 
     @property
+    def checks_nothing(self) -> bool:
+        """Whether its updates and deletes check no version: it has none, and no item that is known to have none."""
+        return not issubclass(self.model, VersionedSheet) or (self.gone and self.sheet.version is None)
+
+    @property
     def is_doubtful(self) -> bool:
-        """Whether the late put() was made on an item that is gone: other calls may be refused until a refresh()."""
-        return self.unknown and self.model is VersionedSheet
+        """Whether a late put() or a change was made while its item was gone: calls may be refused until a refresh()."""
+        return (self.unknown or self.unseen) and issubclass(self.model, VersionedSheet)
 
     async def begin(self) -> None:
         self.sheet = await self.sheets.create(self.new(clicks=5, views=2, note="x", tags=[9]))
+        if self.model is EarlierSheet:
+            await forget_version(self.reader, self.sheet_id)
+            await self.sheet.refresh()
         self.takes({"clicks": 5, "views": 2, "note": "x", "tags": [9]}, {})
 
     async def end(self) -> None:
@@ -613,8 +637,10 @@ class DeletedSequence:
                 HELD_BACK[self.late[0]] = [arrived, goes_on, False]
                 waits = asyncio.ensure_future(arrived.wait())
                 await asyncio.wait([self.late[0], waits], return_when="FIRST_COMPLETED")
-                assert not self.late[0].done(), f"put() was refused: {self.late[0].exception()}"
                 self.landable = False
+                if self.late[0].done():
+                    assert self.is_doubtful, f"put() was refused: {self.late[0].exception()}"
+                    self.late = None
             case "lands" | "lands!" if self.late is not None and self.landable and self.item is None:
                 task, goes_on, item = self.late
                 self.late, HELD_BACK[task][2] = None, step == "lands!"
@@ -647,7 +673,7 @@ class DeletedSequence:
         kinds = [kind for kind in DELETES if self.model is not NamedSheet or not kind.startswith("batch")]
         # (Only a delete of its own settles a put() that was cut.)
         kind = "delete" if self.unknown else kinds[next(self.deletes) % len(kinds)]
-        known = self.knows or self.unknown or kind.startswith("batch") or self.model is not VersionedSheet
+        known = self.knows or self.unknown or kind.startswith("batch") or self.checks_nothing
         try:
             match kind:
                 case "delete":
@@ -669,11 +695,11 @@ class DeletedSequence:
             return
         assert known, f"{kind} deleted another writer's item"
         self.item, self.unchanged = None, held
-        self.unknown, self.landable = False, True
+        self.unknown, self.landable, self.gone = False, True, True
 
     async def write(self, step: str, value: int) -> None:
         model, sheets, sheet, now = self.model, self.sheets, self.sheet, self.item
-        allowed = self.knows or self.unknown or model is not VersionedSheet
+        allowed = self.knows or self.unknown or self.checks_nothing
         changes, after = self.changes, None
         match step:
             case "set":
@@ -691,8 +717,11 @@ class DeletedSequence:
                 # (With a version, a save() checks the one that was deleted.)
                 if step == "put":
                     allowed = True
-                elif model is VersionedSheet:
-                    allowed = allowed and now is not None and (not self.unknown or now == self.held)
+                elif issubclass(model, VersionedSheet):
+                    new = now is None and sheet.version is None  # it saw no version: it is made anew
+                    allowed = new or (
+                        (self.knows or self.unknown) and now is not None and (not self.unknown or now == self.held)
+                    )
         try:
             await call
         except REFUSED:
