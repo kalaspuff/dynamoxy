@@ -198,6 +198,7 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          overwrite: true # when the job is run again after a step below failed
       - name: Build and smoke-test a wheel from the sdist
         run: |
           uv venv --python 3.12 smoke
@@ -282,8 +283,7 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
+        with: # the scripts of the commit that this workflow is of, whatever tag it is asked to release
           persist-credentials: false
           sparse-checkout: scripts
       - name: The tag still points to the commit verified and built
@@ -303,6 +303,7 @@ jobs:
           name: release-files
           path: dist/*
           if-no-files-found: error
+          overwrite: true # when this job is run again
 
   # Signs the files, in a job of its own: the one that writes the release cannot sign, and this one cannot write.
   attest:

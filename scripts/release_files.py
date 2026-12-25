@@ -29,6 +29,8 @@ WHEELS = {
     "wheel-x86_64-pc-windows-msvc": "win_amd64",
     "wheel-aarch64-pc-windows-msvc": "win_arm64",
 }
+#: The artifact that the check's own job makes of the files: there when the job is run again, and then replaced.
+CHECKED = "release-files"
 #: Artifacts of jobs that may fail.
 BEST_EFFORT = frozenset({"wheel-aarch64-pc-windows-msvc"})
 
@@ -43,7 +45,7 @@ def problems(version: str, artifacts: Path) -> list[str]:
     """What is wrong with the downloaded ``artifacts`` (empty: nothing)."""
     files = expected(version)
     found: list[str] = []
-    present = {path.name: path for path in artifacts.iterdir()}
+    present = {path.name: path for path in artifacts.iterdir() if path.name != CHECKED}
     found.extend(f"unexpected artifact {name}" for name in sorted(present.keys() - files.keys()))
     for artifact, name in files.items():
         directory = present.get(artifact)

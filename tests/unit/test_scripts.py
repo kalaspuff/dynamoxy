@@ -192,6 +192,7 @@ def test_a_release_has_exactly_the_files_of_its_build_jobs(tmp_path: Path, capsy
         "dynamoxy-0.10.0-cp312-abi3-win_arm64.whl",
         "dynamoxy-0.10.0.tar.gz",
     }
+    shutil.copytree(dist, artifacts / release_files.CHECKED)  # the job runs again
     shutil.rmtree(artifacts / "wheel-aarch64-pc-windows-msvc")  # best effort
     assert release_files.main(["0.10.0", str(artifacts), str(tmp_path / "without")]) == 0
     assert "::warning::wheel-aarch64-pc-windows-msvc is missing" in capsys.readouterr().out
@@ -228,6 +229,10 @@ def test_the_release_workflow_builds_the_files_expected_with_pinned_tools() -> N
     assert workflow.count("dtolnay/rust-toolchain@") == workflow.count("toolchain: ${{ env.RUSTUP_TOOLCHAIN }}")
     assert workflow.count("astral-sh/setup-uv@") == workflow.count("require-checksums: true")
     assert "uvx" not in workflow
+    # A job that is run again replaces what it uploaded before.
+    assert f"name: {load('release_files').CHECKED}\n" in workflow
+    for artifact in ("sdist", load("release_files").CHECKED):
+        assert re.search(rf"name: {artifact}\n(?: {{10}}.*\n)*? {{10}}overwrite: true", workflow)
     # No job may both sign and write, and those that do either run nothing that was built.
     for job in re.split(r"^  (?=[a-z-]+:$)", workflow.partition("\njobs:\n")[2], flags=re.MULTILINE):
         assert not ("id-token: write" in job and "contents: write" in job)
