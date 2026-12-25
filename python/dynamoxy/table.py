@@ -330,17 +330,6 @@ def _describe_key(key: Sequence[tuple[str, str] | None]) -> str:
     return ", ".join(f"{name} ({kind})" for name, kind in (part for part in key if part is not None))
 
 
-def _fields(definition: IndexDefinition) -> dict[str, Any]:
-    return {
-        "name": definition.name,
-        "kind": definition.kind,
-        "partition_key": definition.partition_key,
-        "sort_key": definition.sort_key,
-        "projection": definition.projection,
-        "throughput": definition.throughput,
-    }
-
-
 def _identity(item: dict[str, Any]) -> dict[str, Any]:
     return item
 

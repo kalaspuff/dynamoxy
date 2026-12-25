@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+import operator
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -299,6 +302,9 @@ def test_model_paths_encode_values_with_their_codec() -> None:
 def test_describe_renders_attribute_names() -> None:
     assert describe((F("status") == "x") & F("n").exists()) == "(status = :v0) AND (attribute_exists(n))"
     assert describe(Event.kind.set("x")) == "kind = :v0"
+    names = "abcdefghijkl"  # more than ten: the placeholder #a1 begins #a10
+    many = describe(functools.reduce(operator.and_, [F(name).exists() for name in names]))
+    assert re.findall(r"attribute_exists\((.*?)\)", many) == list(names)
 
 
 def test_update_action_repr_and_literal() -> None:
@@ -317,6 +323,19 @@ def test_messages_leave_values_out() -> None:
     with pytest.raises(TypeError, match="expected a dynamoxy condition, got str") as caught:
         as_condition("ada@example.com")  # type: ignore[arg-type]
     assert "ada@example.com" not in str(caught.value)
+
+
+def test_mistakes_of_hand_written_expressions_are_refused() -> None:
+    for text, names in (("a = :other", {}), ("#other = :v", {"#a": "a"})):
+        with pytest.raises(ValueError, match=r"other but (names|values)= does not define it"):
+            compile_condition(dynamoxy.condition(text, names=names, values={":v": 1}))
+    with pytest.raises(TypeError, match=r"not one str: write \['name'\]"):
+        ExpressionBuilder().projection("name")
+    with pytest.raises(ValueError, match="must not be empty"):
+        F("address")[""]
+    for combine in (dynamoxy.and_, dynamoxy.or_):
+        with pytest.raises(ValueError, match="needs at least one condition"):
+            combine()
 
 
 async def test_characters_outside_ascii_are_syntax_errors() -> None:

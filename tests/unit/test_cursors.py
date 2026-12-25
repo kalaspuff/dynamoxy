@@ -86,6 +86,22 @@ def test_crafted_deep_cursors_are_invalid(levels: int) -> None:
         decode_cursor(cursor)
 
 
+@pytest.mark.parametrize("cursor", [5, b"abc", ["a"]])
+def test_a_cursor_that_is_no_text_is_invalid(cursor: Any) -> None:
+    # A JSON body may hold anything where an API expects its cursor.
+    with pytest.raises(dynamoxy.InvalidCursorError, match="a cursor is a str, got"):
+        decode_cursor(cursor)
+
+
+@pytest.mark.parametrize("key", ["x", None, 5, [], {"pk": "x"}, {"pk": {"S": 5}}, {"pk": {"B": "%"}}])
+@pytest.mark.parametrize("segment", [None, [0, 4]])
+def test_a_crafted_cursor_that_holds_no_key_is_invalid(key: Any, segment: list[int] | None) -> None:
+    wire = key if segment is None else {"key": key, "segment": segment}
+    cursor = base64.urlsafe_b64encode(json.dumps(wire).encode()).decode().rstrip("=")
+    with pytest.raises(dynamoxy.InvalidCursorError):
+        decode_cursor(cursor)
+
+
 def test_cursors_errors_are_invalid_cursor_errors_with_a_field_error() -> None:
     with pytest.raises(dynamoxy.InvalidCursorError) as caught:
         decode_cursor("not-a-cursor")

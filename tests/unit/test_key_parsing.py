@@ -77,6 +77,7 @@ DOUBTFUL: dict[str, tuple[str | KeyTemplate, dict[str, Any], dict[str, Any], str
     "a format that loses a part": ("A#{a:%Y-%m}", {"a": datetime}, {}, "'%Y-%m' may leave a part of the value out"),
     "a format of text": ("A#{a:>5}", {"a": str}, {}, "may leave a part of the value out"),
     "a format of a number that is no width": ("A#{a:x}", {"a": int}, {}, "may leave a part of the value out"),
+    "a yes or no as a number": ("A#{a:d}", {"a": bool}, {}, "may leave a part of the value out"),
     "binary": ("A#{a}", {"a": bytes}, {}, "has no text of its own in a key"),
     "a map": ("A#{a}", {"a": dict[str, int]}, {}, "has no text of its own in a key"),
     "optional": ("A#{a}", {"a": str | None}, {}, "always has a value"),
@@ -116,6 +117,36 @@ def test_a_declaration_that_leaves_doubt_is_refused_with_the_class(
     template, annotations, fields, message = case
     with pytest.raises(TypeError, match=message):
         define(template, annotations, **fields)
+
+
+def test_a_value_that_dynamoxy_makes_is_not_read_from_the_key() -> None:
+    def row() -> None:
+        class Row(PydanticModel, table="key-parsing"):
+            pk: Annotated[str | None, dynamoxy.PartitionKey(template="A#{at}")] = None
+            at: Annotated[datetime, dynamoxy.CreatedAt(), dynamoxy.FromKey()]
+
+        schema_of(Row)
+
+    def key_row() -> None:
+        class KeyRow(PydanticModel, table="key-parsing"):
+            pk: Annotated[str | None, dynamoxy.PartitionKey(template="A#{a}"), dynamoxy.FromKey()] = None
+            a: str
+
+        schema_of(KeyRow)
+
+    with pytest.raises(TypeError, match=r"Row\.at: a field created_at\(\), set by dynamoxy cannot be read from the "):
+        row()
+    with pytest.raises(TypeError, match=r"KeyRow\.pk: from_key is for the fields that a key template reads"):
+        key_row()
+
+
+def test_a_stored_time_whose_format_holds_the_separator_leaves_doubt_about_its_neighbours() -> None:
+    fields = {"day": datetime, "a": str}
+    row = define("{day:%d#%m}#{a}", fields, day=field())
+    item = {"pk": "p", "sk": "24#12#x", "day": "2026-12-24T00:00:00+00:00"}
+    assert row.from_item(item).a == "x"
+    with pytest.raises(TypeError, match=r"more than one value may hold a separator: day .*; a "):
+        define(KeyTemplate("{day:%d#%m}#{a}", allow_separators=["a"]), fields, day=field())
 
 
 def test_the_error_says_where_and_what_to_change() -> None:
@@ -183,6 +214,19 @@ def test_a_field_in_both_keys_must_agree() -> None:
         with pytest.raises(dynamoxy.ItemDecodeError, match="two values of a") as failure:
             row.from_item(item)
         assert "secret" not in str(failure.value)
+
+
+def test_a_field_twice_in_one_key_must_agree() -> None:
+    row = define("A#{a}#{a}", {"a": str})
+    assert row.from_item({"pk": "p", "sk": "A#x#x"}).a == "x"
+    with pytest.raises(dynamoxy.ItemDecodeError, match="two values of a"):
+        row.from_item({"pk": "p", "sk": "A#x#y"})
+
+
+def test_a_negative_zero_reads_back_from_its_key() -> None:
+    row = define("A#{a}", {"a": float})
+    key = schema_of(row).encode(row(pk="p", a=-0.0))
+    assert str(row.from_item(key).a) == str(float(key["sk"].removeprefix("A#")))
 
 
 def test_an_applications_codec_is_checked_as_the_key_is_written() -> None:

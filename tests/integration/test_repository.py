@@ -17,6 +17,7 @@ import pydantic
 import pytest
 
 import dynamoxy
+import dynamoxy.testing
 from dynamoxy import (
     Attr,
     F,
@@ -1121,6 +1122,81 @@ async def test_hydration_reads_as_consistently_as_the_query(
     assert sent == [("Query", False), ("BatchGetItem", False), ("Query", True), ("BatchGetItem", True)]
 
 
+async def test_queries_turn_around(events: dynamoxy.Repository[Event]) -> None:
+    await events.batch_put([Event(stream="s", seq=seq, kind="k") for seq in range(5)])
+    query = events.query(Event.stream.eq("s"))
+    up, down = [0, 1, 2, 3, 4], [4, 3, 2, 1, 0]
+    for ordered, expected in (
+        (query, up),
+        (query.descending(), down),
+        (query.descending().ascending(), up),
+        (query.reverse(), down),
+        (query.descending().reverse(), up),
+    ):
+        assert [event.seq for event in await ordered.all()] == expected
+        page = await ordered.limit(2).page()
+        assert [event.seq for event in await ordered.after(page.cursor).all()] == expected[2:]
+    assert await query.where().count() == 5, "no condition: the query as it is"
+
+
+async def test_limited_counts_count_no_more_than_the_limit(events: dynamoxy.Repository[Event]) -> None:
+    await events.batch_put([Event(stream=f"s{index % 4}", seq=index, kind="k") for index in range(40)])
+    scan, query = events.scan(), events.query(Event.stream.eq("s0"))
+    for read, total in ((scan, 40), (scan.segments(4), 40), (query, 10), (query.page_size(3), 10)):
+        for limit in (1, 3, total - 1, total, total + 1):
+            assert await read.limit(limit).count() == min(limit, total), (read, limit)
+            assert len(await read.limit(limit).all()) == min(limit, total), (read, limit)
+
+
+async def test_dict_level_reads_tell_whether_an_item_exists(events: dynamoxy.Repository[Event]) -> None:
+    await events.create(Event(stream="s", seq=1, kind="k"))
+    table = events.table
+    assert await table.query(F("stream") == "s").exists()
+    assert not await table.query(F("stream") == "other").exists()
+    assert not await table.query(F("stream") == "s").filter(F("kind") == "other").exists()
+    assert await table.scan().segments(2).exists()
+
+
+async def test_the_split_of_a_parallel_scan_is_checked(events: dynamoxy.Repository[Event]) -> None:
+    await events.create(Event(stream="s", seq=1, kind="k"))
+    for total in (0, -1, 1_000_001):
+        with pytest.raises(ValueError, match="between 1 and 1000000"):
+            events.scan().segments(total)
+        with pytest.raises(ValueError, match="between 1 and 1000000"):
+            events.scan().segment(0, total)
+    for index in (-1, 4, 5):
+        with pytest.raises(ValueError, match=r"segment index must be in \[0, 4\)"):
+            events.scan().segment(index, 4)
+    assert await events.scan().segments(1, concurrency=1).count() == 1
+    assert await events.scan().segment(0, 1).count() == 1
+    events.scan().segments(1_000_000)
+    events.scan().segment(999_999, 1_000_000)
+    # The later of the two says what is read.
+    parts = [await events.scan().segments(3).segment(index, 2).all() for index in range(2)]
+    assert sum(map(len, parts)) == 1
+    assert len(await events.scan().segment(0, 2).segments(3).all()) == 1
+
+
+async def test_a_parallel_count_that_fails_leaves_no_request_running() -> None:
+    async with dynamoxy.testing.memory_client(tables=(Event,), retry=dynamoxy.RetryPolicy.none()) as client:
+        events = client.model(Event)
+        started = 0
+
+        async def second_fails(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            nonlocal started
+            started += 1
+            if started == 2:
+                raise RuntimeError("the second request")
+            await asyncio.sleep(30)
+            return await call_next(request)
+
+        client.use(second_fails)
+        before = asyncio.all_tasks()
+        with pytest.raises(RuntimeError, match="the second request"):
+            await events.scan().segments(4).count()
+        assert asyncio.all_tasks() == before
+
+
 async def test_scans_filters_and_segments(events: dynamoxy.Repository[Event]) -> None:
     await events.batch_put([Event(stream=f"s{index}", seq=index, kind="k") for index in range(40)])
     assert len(await events.scan().all()) == 40
@@ -1158,6 +1234,8 @@ class Sighting(Model, table="sightings"):
     spots: Attr[list[Spot]] = field(default_factory=list)
     tags: Attr[set[str]] = field(default_factory=set)
     note: Attr[str] = field(default="")
+    visits: Attr[list[date] | None] = field(default=None)
+    extra: Attr[Any] = field(default=None)
 
 
 async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.Client) -> None:
@@ -1175,6 +1253,8 @@ async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.
             spots=[Spot(name="reeds")],
             tags={"heron"},
             note="a grey heron",
+            visits=[date(2026, 1, 3)],
+            extra=[{"ring": 7}, "x"],
         )
     )
     await sightings.create(Sighting(sighting_id="s2", seen=[at(3)], habitats=[Habitat.FOREST]))
@@ -1187,6 +1267,10 @@ async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.
         Sighting.spots.contains(Spot(name="reeds")),
         Sighting.tags.contains("heron"),
         Sighting.note.contains("grey"),  # a substring
+        Sighting.visits.contains(date(2026, 1, 3)),
+        Sighting.extra.contains("x"),
+        Sighting.extra[0]["ring"] == 7,
+        F("days").contains(Sighting.days[0]),
     ]
     for condition in conditions:
         found = await sightings.scan().filter(condition).all()
@@ -1196,6 +1280,41 @@ async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.
     assert await sightings.update(stored, Sighting.note.set("seen"), condition=Sighting.seen.contains(at(1)))
     with pytest.raises(dynamoxy.ValidationError, match=r"^Sighting\.seen: expected datetime"):
         Sighting.seen.contains("yesterday")  # when the condition is built, before any request
+
+
+async def test_each_comparison_of_a_size_selects_its_items(users: dynamoxy.Repository[User]) -> None:
+    for count in range(4):
+        tags = {f"t{number}" for number in range(count)}
+        await users.create(User(user_id=f"u{count}", email=f"u{count}@x.io", name="n", tags=tags))
+    size = User.tags.size()
+    # u0 has no tags: an empty set is stored as no attribute, which has no size.
+    for condition, expected in (
+        (size == 2, {"u2"}),
+        (size != 2, {"u1", "u3"}),
+        (size < 2, {"u1"}),
+        (size <= 2, {"u1", "u2"}),
+        (size > 2, {"u3"}),
+        (size >= 2, {"u2", "u3"}),
+        (size.between(2, 3), {"u2", "u3"}),
+    ):
+        found = await users.scan().filter(condition).all()
+        # DynamoDB: a comparison with an operand that is missing is false, but for "<>".
+        assert {user.user_id for user in found} - {"u0"} == expected, condition
+
+
+async def test_in_takes_one_to_a_hundred_values(users: dynamoxy.Repository[User]) -> None:
+    await users.create(User(user_id="u1", email="u1@x.io", name="n99"))
+    hundred = [f"n{number}" for number in range(100)]
+    assert await users.scan().filter(User.name.is_in(hundred)).count() == 1
+    for values in ([], [*hundred, "one more"]):
+        with pytest.raises(ValueError, match=f"takes 1 to 100 values, got {len(values)}"):
+            User.name.is_in(values)
+
+
+async def test_a_step_without_an_amount_is_one(users: dynamoxy.Repository[User]) -> None:
+    user = await users.create(User(user_id="u1", email="u1@x.io", name="n", visits=5))
+    assert (await users.update(user, User.visits.increment())).visits == 6
+    assert (await users.update(User.user_id.eq("u1"), User.visits.decrement())).visits == 5
 
 
 async def test_consistent_queries_and_scans(client: dynamoxy.Client, events: dynamoxy.Repository[Event]) -> None:
@@ -2571,3 +2690,58 @@ async def test_a_timestamp_with_a_codec_reads_the_numbers_stored_while_the_codec
     assert raw is not None
     assert raw["changed"].endswith("Z")
     assert (await news.get_or_raise(New.old_id.eq("o1"))).made == old.made
+
+
+async def test_records_count_the_items_of_each_call(client: dynamoxy.Client) -> None:
+    table = client.table("counted")
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+    keys = [{"pk": "a", "sk": sk} for sk in range(3)]
+    missing = {"pk": "a", "sk": 9}
+    with dynamoxy.collect() as collected:
+        await table.batch_write(puts=keys)
+        await table.put(keys[0])
+        await table.update(keys[0], F("n").add(1))
+        await table.get(keys[0])
+        await table.get(missing)
+        await table.query(F("pk") == "a").all()
+        await table.scan().all()
+        await table.scan().count()
+        await table.batch_get([*keys, missing])
+        await client.execute(f'SELECT * FROM "{table.physical_name}" WHERE pk = ?', "a")
+        await table.delete(keys[0])
+        await table.describe()
+        await client.call(
+            "batch_write_item",
+            "BatchWriteItem",
+            request_items={table.physical_name: [("put", keys[0]), ("delete", keys[1])]},
+        )
+    assert [(record.operation, record.items) for record in collected.records] == [
+        ("BatchWriteItem", 3),
+        ("PutItem", 1),
+        ("UpdateItem", 1),
+        ("GetItem", 1),
+        ("GetItem", 0),
+        ("Query", 3),
+        ("Scan", 3),
+        ("Scan", 3),
+        ("BatchGetItem", 3),
+        ("ExecuteStatement", 3),
+        ("DeleteItem", 1),
+        ("DescribeTable", 0),
+        ("BatchWriteItem", 2),
+    ]
+
+
+async def test_records_count_the_items_of_transactions(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    with dynamoxy.collect() as collected:
+        async with client.transaction() as tx:
+            tx.create(Event(stream="s", seq=1, kind="k"))
+            tx.create(Event(stream="s", seq=2, kind="k"))
+        await client.transact_get(
+            *(dynamoxy.Get(Event, Event.stream.eq("s"), Event.seq.eq(seq)) for seq in (1, 2, 3)),
+        )
+    assert [(record.operation, record.items) for record in collected.records] == [
+        ("TransactWriteItems", 2),
+        ("TransactGetItems", 2),
+    ]

@@ -8,7 +8,7 @@ import time
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Annotated, Any, Literal, override
+from typing import Annotated, Any, Literal, TypedDict, override
 
 import pydantic
 import pytest
@@ -16,7 +16,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import dynamoxy
-from dynamoxy import Attr, _core, codecs
+from dynamoxy import Attr, JsonValue, _core, codecs
 from dynamoxy._utils import number_text, stored_identity
 from dynamoxy.codecs import DateTimeCodec, DecimalCodec, IntCodec, resolve_codec
 
@@ -31,11 +31,19 @@ class Level(enum.IntEnum):
     HIGH = 2
 
 
+class OnOff(enum.Enum):
+    ON = True
+    OFF = False
+
+
 class Shade(enum.Enum):
     """A plain enum, whose members are not their values."""
 
     DARK = "dark"
     LIGHT = "light"
+
+
+MOMENT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def round_trip(annotation: Any, value: Any) -> Any:
@@ -166,6 +174,64 @@ def test_datetime_format_of_resolved_codecs() -> None:
     assert resolve_codec(explicit, datetime_format="iso_z").encode(moment) == "2026-01-02T03:04:05.000000+00:00"
 
 
+type Moment = datetime
+
+
+class Moments(pydantic.RootModel[list[datetime]]):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "stored"),
+    [
+        (Annotated[datetime, "a comment"], MOMENT, 1767323045),
+        (Moment, MOMENT, 1767323045),
+        (Annotated[Moment | None, "a comment"], MOMENT, 1767323045),
+        (tuple[datetime, ...], (MOMENT,), [1767323045]),
+        (set[datetime], {MOMENT}, {1767323045}),
+        (frozenset[Moment], frozenset({MOMENT}), {1767323045}),
+        (dict[str, list[datetime]], {"at": [MOMENT]}, {"at": [1767323045]}),
+        (Moments, Moments([MOMENT]), [1767323045]),
+    ],
+    ids=str,
+)
+def test_a_datetime_format_reaches_every_datetime_of_a_field(annotation: Any, value: Any, stored: Any) -> None:
+    codec = resolve_codec(annotation, datetime_format="epoch")
+    assert codec.encode(codec.validate(value)) == stored
+    assert codec.decode(stored) == value
+
+
+class Options(TypedDict):
+    size: int
+
+
+class Address(str):
+    __slots__ = ()
+
+
+def test_annotations_without_element_types_take_any_values() -> None:
+    for annotation, value, stored in (
+        (list, [1, "a"], [1, "a"]),
+        (tuple, (1, "a"), [1, "a"]),
+        (dict, {"a": [1]}, {"a": [1]}),
+        (Options, {"size": 1}, {"size": 1}),
+        (Address, Address("x"), "x"),
+    ):
+        codec = resolve_codec(annotation)
+        assert codec.encode(codec.validate(value)) == stored
+        assert codec.decode(stored) == value
+
+
+def test_a_json_codec_uses_the_functions_given() -> None:
+    codec = codecs.JsonCodec(
+        dumps=lambda value: pydantic.TypeAdapter(Any).dump_json(value).decode(),
+        loads=lambda text: {"read": text},
+    )
+    assert codec.validate({"day": date(2026, 1, 2)}) == {"day": date(2026, 1, 2)}
+    assert codec.encode({"day": date(2026, 1, 2)}) == '{"day":"2026-01-02"}'
+    assert codec.decode("{}") == {"read": "{}"}
+
+
 @pytest.mark.parametrize(
     ("annotation", "value", "message"),
     [
@@ -190,6 +256,17 @@ def test_datetime_format_of_resolved_codecs() -> None:
         (dict[str, int], {"a": "b"}, r"\.<key 0>: expected int"),
         (dict[str, int], {1: 1}, "map keys must be str"),
         (set[str], ["a"], "expected set"),
+        (list[str], "abc", "expected list"),  # not its letters
+        (list[bytes], b"abc", "expected list"),
+        (list[str], {"a": 1}, "expected list"),
+        (tuple[str, ...], "abc", "expected list"),
+        (set[str], "abc", "expected set"),
+        (dict[str, str], [("a", "b")], "expected dict"),
+        (date, "2026-01-02", "expected date"),
+        (datetime, "2026-01-02T00:00:00Z", "expected datetime"),
+        (Decimal, (0, (1, 5), 0), "expected Decimal"),  # what Decimal() itself takes
+        (JsonValue, float("inf"), "NaN or infinite"),
+        (JsonValue, {"a": [float("nan")]}, "NaN or infinite"),
     ],
 )
 def test_invalid_values_are_rejected(annotation: Any, value: Any, message: str) -> None:
@@ -217,6 +294,28 @@ def test_messages_name_types_not_values(annotation: Any, value: Any) -> None:
         resolve_codec(annotation).validate(value)
     assert "ada@example.com" not in str(caught.value)
     assert "4155550123" not in str(caught.value)
+
+
+def test_values_are_taken_as_the_plain_type_that_a_read_returns() -> None:
+    for annotation, taken, held in (
+        (bytes, bytearray(b"x"), b"x"),
+        (bytes, memoryview(b"x"), b"x"),
+        (uuid.UUID, "12345678-1234-5678-1234-567812345678", uuid.UUID("12345678-1234-5678-1234-567812345678")),
+        (Any, Level.HIGH, 2),
+        (Any, Color.RED, "red"),
+        (OnOff, True, OnOff.ON),
+        (tuple[int, ...], [1, 2], (1, 2)),
+        (list[int], (1, 2), [1, 2]),
+        (frozenset[int], {1}, frozenset({1})),
+    ):
+        codec = resolve_codec(annotation)
+        value = codec.validate(taken)
+        assert (value, type(value)) == (held, type(held))
+        assert codec.decode(codec.encode(value)) == value
+    given_bytes = bytearray(b"x")
+    held_bytes = resolve_codec(bytes).validate(given_bytes)
+    given_bytes[0] = 0
+    assert held_bytes == b"x", "a copy"
 
 
 def test_numbers_are_normalized() -> None:
@@ -300,6 +399,17 @@ def test_decoding_refuses_what_the_type_cannot_hold(annotation: Any, stored: Any
         (int | str, 5, 5),
         (int | float, Decimal("2.5"), 2.5),
         (Decimal | str, 5, Decimal(5)),
+        (int | bool, True, True),
+        (int | bool, 1, 1),
+        (int | bytes, bytearray(b"x"), b"x"),
+        (Decimal | str, 0.1, Decimal("0.1")),
+        (Literal[True, False], False, False),
+        (Literal[b"x", b"y"], bytearray(b"y"), b"y"),
+        (OnOff, True, OnOff.ON),
+        (tuple[Any, ...], [1, "a"], (1, "a")),
+        (list[Any], [1, "a"], [1, "a"]),
+        (frozenset[str], {"a"}, frozenset({"a"})),
+        (JsonValue, {"a": [Decimal("1.5"), 2]}, {"a": [1.5, 2]}),
     ],
 )
 def test_decoding_keeps_what_the_type_holds(annotation: Any, stored: Any, decoded: Any) -> None:
