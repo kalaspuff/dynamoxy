@@ -142,6 +142,25 @@ def test_an_index_on_the_field_is_offered_beside_the_range() -> None:
     assert ".where(sk.begins_with('SHIFT#...')), or query with index=Shift.by_day, whose sort key it is. " in str(error)
 
 
+def test_a_collection_names_no_range_of_one_models_key() -> None:
+    class Sale(Model, table="shop", entity="Sale"):
+        pk: Attr[str] = partition_key(template="SHOP#{shop}")
+        sk: Attr[str] = sort_key(template="SALE#{day}")
+        shop: Attr[str]
+        day: Attr[date]
+
+    class Bill(Model, table="shop", entity="Bill"):
+        pk: Attr[str] = partition_key(template="SHOP#{shop}")
+        sk: Attr[str] = sort_key(template="BILL#{day}")
+        shop: Attr[str]
+        day: Attr[date]
+
+    query = dynamoxy.testing.memory_client().collection(Sale, Bill).query(Sale.shop.eq("s"))
+    message = str(refused(lambda: query.where(Bill.day >= date(2026, 5, 1))))
+    assert "filter on day with .filter()" in message
+    assert "SALE#" not in message
+
+
 async def test_is_in_in_a_key_condition(entries: dynamoxy.Repository[Entry]) -> None:
     error = refused(lambda: entries.query(Entry.account_id.eq("a")).where(Entry.seq.is_in([1, 2])))
     assert str(error) == (
