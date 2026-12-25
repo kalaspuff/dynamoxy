@@ -345,7 +345,7 @@ class Sequence:
                 await self.again(kind, value)
                 return
             step = f"{kind}+"
-        kind, end, held = step[:-1], step[-1], self.shown()
+        kind, end, held, note = step[:-1], step[-1], self.shown(), self.sheet.note
         self.last = (kind, value, self.token, end != "-") if end != "+" and kind != "refresh" else None
         self.cut.reads = -1
         self.cut.end, self.cut.on = end, {"GetItem", "BatchGetItem"} if kind == "refresh" else WRITES
@@ -365,8 +365,7 @@ class Sequence:
                 assert kind == "in transaction", f"{step} was refused: {refusal}"
                 assert self.unknown, f"{step} was refused: {refusal}"
             assert self.shown() == held, f"{step} was refused, and changed the instance"
-            if self.model is HookedSheet and kind in ("save", "put"):
-                self.sheet.open()  # a refused put leaves what its hook made, which would be sealed twice
+            assert self.sheet.note == note, f"{step} was refused, and left what its hook made"
             return
         except dynamoxy.WriteOutcomeUnknownError:
             assert end == "~", "only then an answer is lost"
@@ -472,8 +471,6 @@ async def check(
     model: Any, start: str, sequences: Iterable[tuple[str, ...]], *, hooks: bool = False
 ) -> collections.Counter[bool]:
     """Plays each of the ``sequences``: how many had a refused call, and how many had none."""
-    if model is HookedSheet and start == "never loaded":
-        pytest.skip("a refused save() leaves what its hook made on the instance, all of which its next put stores")
     failed: dict[str, str] = {}
     outcomes: collections.Counter[bool] = collections.Counter()
     cut = Cut()

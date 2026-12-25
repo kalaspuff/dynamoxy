@@ -145,6 +145,101 @@ async def test_what_a_hook_makes_of_an_older_value_undoes_no_cut_patch(
 
 @EACH_MODEL
 @PUTS
+@pytest.mark.parametrize("first", ["patch", "update", "nothing"])
+@pytest.mark.parametrize("failure", ["throttled", "the second throttled", "the second cut", "hook", "invalid", "key"])
+async def test_a_put_that_is_not_made_leaves_nothing_of_its_hooks(
+    client: dynamoxy.Client, model: type[Any], put: str, first: str, failure: str
+) -> None:
+    """The next one took what they had made of the older values for assigned, and undid the cut ``patch()``."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    puts, fails = 0, True
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal puts
+        puts += request.operation == "PutItem"
+        if fails and request.operation == "PutItem" and puts == (2 if "second" in failure else 1):
+            if failure == "the second cut":
+                raise asyncio.CancelledError
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    def spoil(one: Any, _: HookContext) -> None:
+        vars(one)["draft"] = "of the hook"
+        if not fails:
+            return
+        if failure == "hook":
+            raise RuntimeError("the hook's")
+        if failure == "invalid":
+            one.uses = "many"
+        elif failure == "key":
+            one.id = ""
+
+    client.hooks.add("before_save", spoil, model=model)
+    if first == "patch":
+        change = {"number": "5678", "holder": "Bob"}
+        # (Its hooks run on another instance.)
+        fails = False
+        await cards.cut_call(cards.repository.patch(card, change, fields=["number", "holder"]))
+        fails = True
+    elif first == "update":
+        await cards.cut_call(cards.repository.update(card, F("uses").add(1)))
+    client.use(fail)
+    puts = 0
+    card.marks.append("mine")
+    held = {name: getattr(card, name) for name in ("id", "number", "holder", "search", "uses")}
+    if first != "nothing" or "second" not in failure:
+        with pytest.raises((dynamoxy.DynamoxyError, RuntimeError, asyncio.CancelledError, ValueError)):
+            await getattr(cards.repository, put)(card)
+        assert {name: getattr(card, name) for name in held} == held
+        assert "draft" not in vars(card)
+        assert card.marks == ["mine"]
+    fails = False
+    await getattr(cards.repository, put)(card)
+    item = await cards.stored()
+    number, search = ("#8765", "bob") if first == "patch" else ("#4321", "ada")
+    assert (item["number"], item["search"], item["marks"]) == (number, search, ["mine"])
+    assert item.get("uses", 0) == int(first == "update")
+    assert card.number == opened(number)
+
+
+def opened(number: str) -> str:
+    return number[:0:-1]
+
+
+@pytest.mark.parametrize("model", [Card, PydanticCard])
+@pytest.mark.parametrize("failure", ["canceled", "throttled", "a later step", "after"])
+async def test_a_transaction_that_is_not_made_leaves_nothing_of_the_hooks(
+    client: dynamoxy.Client, model: type[Any], failure: str
+) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    card.number = "5678"
+
+    async def throttle(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        raise dynamoxy.ThrottlingError("too many")
+
+    if failure == "throttled":
+        client.use(throttle)
+    if failure == "after":  # it was made: what the instance holds is what is stored
+
+        def raising(_: Any, __: HookContext) -> None:
+            raise RuntimeError("the hook's")
+
+        client.hooks.add("after_save", raising, model=model)
+    tx = client.transaction()
+    tx.put(card, condition=dynamoxy.attr(model.uses) == 9 if failure == "canceled" else None)
+    if failure == "a later step":
+        tx.put(model(id=""))
+    with pytest.raises((dynamoxy.DynamoxyError, RuntimeError, ValueError)):
+        await tx.commit()
+    assert card.number == "5678"
+    if failure != "throttled":
+        assert (await cards.stored())["number"] == ("#8765" if failure == "after" else "#4321")
+
+
+@EACH_MODEL
+@PUTS
 async def test_a_field_is_made_from_what_is_stored(client: dynamoxy.Client, model: type[Any], put: str) -> None:
     cards = Cards(client, model)
     card = await cards.loaded(model)

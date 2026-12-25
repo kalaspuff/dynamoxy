@@ -334,7 +334,7 @@ class BatchWriter:
         given = _start_over(repository, item)
         called: dict[str, Any] | None = None
         if self.client.hooks.has("before_save", model):
-            called = await repository._run_before_save(item, "batch_put")
+            called = (await repository._run_before_save(item, "batch_put")).called
             if given is None:  # a hook may make the key
                 _start_over(repository, item)
             else:

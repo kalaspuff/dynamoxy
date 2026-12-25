@@ -57,6 +57,8 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   The `before_save` hooks of a put run again on that view, as they may encrypt a value that a hook decrypted when the item was read, or make one field from another. The changes are those
   that the instance had before its hooks ran: what a hook made of an older value (`_Basis.called`) undoes nothing that the item holds. The same goes for the answer of an
   `update()` after a put that was cut: the instance holds what the application assigned, not the encrypted text that the hook left there.
+  A put that is not made (refused, throttled, or whose hook or validation raises) first puts back what its hooks changed in the instance (`_Hooked.undo()`), its attributes included. So the next call has what
+  the application gave it, as if the first had not been called. A put that was cut leaves what its hooks made, with `_Basis.called` beside it.
   Attributes that no field declares have no stored value to compare with: the view gets those that the item's own load does not give. One that the load gives as well (an `after_load` hook made it)
   counts as the item's if both are equal (one plain `==`), and otherwise the put is refused before anything is sent, as nothing tells an object that was assigned from one that was made of the older item.
   If the item found is what a cut put of the instance wrote, on no cut update, all of them are the instance's, and nothing is compared. A pydantic private attribute counts as given only if an `after_load` hook,

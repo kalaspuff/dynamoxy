@@ -149,7 +149,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -282,6 +282,7 @@ class _Basis:
         "checked",
         "fell",
         "found",
+        "hooked",
         "item",
         "left",
         "reads",
@@ -323,8 +324,8 @@ class _Basis:
         self.item: dict[str, Any] | None = None
         #: What the instance of a put held, in the fields that the ``before_save`` hooks of its call changed.
         self.called: dict[str, Any] | None = None
-        #: What it held beside its fields before those hooks ran (:func:`_beside`).
-        self.beside: _Beside | None = None
+        #: All that those hooks changed, to undo it when the put is refused.
+        self.hooked: _Hooked | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
@@ -399,6 +400,7 @@ class _View(NamedTuple):
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
 
 
+_ABSENT: Any = object()
 #: Where pydantic keeps what an instance holds beside its fields.
 _PYDANTIC_BESIDE = ("__pydantic_extra__", "__pydantic_private__")
 
@@ -409,6 +411,35 @@ class _Beside(NamedTuple):
     attributes: dict[str, Any]
     extra: dict[str, Any]  # what a pydantic model with ``extra="allow"`` was given
     private: dict[str, Any]  # pydantic's private attributes
+
+
+class _Hooked(NamedTuple):
+    """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
+
+    called: dict[str, Any]  # copies of the fields' values, of those that the hooks changed: a hook changes in place
+    left: dict[str, Any]  # copies of what the hooks made of them
+    beside: _Beside
+    beside_left: _Beside
+
+    def undo(self, schema: ModelSchema, instance: Any) -> None:
+        """Puts back what the hooks changed, but for what was assigned since.
+
+        The put was not made: made again, its hooks start from what the application gave the instance, and what they had
+        made of an older value is no change that would undo another write.
+        """
+        for name, value in self.called.items():
+            if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
+                schema.adapter.set(instance, name, _copied(value))
+        extra, private = (getattr(instance, name, None) or {} for name in _PYDANTIC_BESIDE)
+        for now, then, left in zip((vars(instance), extra, private), self.beside, self.beside_left, strict=True):
+            for name in then.keys() | left.keys():
+                before, after = then.get(name, _ABSENT), left.get(name, _ABSENT)
+                if before is after or now.get(name, _ABSENT) is not after:
+                    continue
+                if before is _ABSENT:
+                    del now[name]
+                else:
+                    now[name] = before
 
 
 def _beside(schema: ModelSchema, instance: Any) -> _Beside:
@@ -743,6 +774,11 @@ class _WritePlan:
         self.applied = True
         if hooks and self.after is not None:
             await self.after()
+
+    def undo_hooks(self) -> None:
+        """Puts back what the ``before_save`` hooks of this put changed in its instance, as it was refused."""
+        if self.basis is not None and self.basis.hooked is not None and not self.written:
+            self.basis.hooked.undo(self.repository.schema, self.owner)
 
     async def execute(self, *, hooks: bool = True) -> dict[str, Any] | None:
         """Runs the plan alone (without its ``after_*`` hooks unless ``hooks``).
@@ -2466,8 +2502,8 @@ class Repository[M]:
         state = schema.state(instance)
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
-        called: dict[str, Any] = {}
-        beside: _Beside | None = None
+        held: _Held | None = None
+        hooked: _Hooked | None = None
         # Before any await but that of the first hooks: with the values it stores. Planned again, it stores these all
         # the same.
         basis = planned.basis if planned is not None else None
@@ -2480,14 +2516,21 @@ class Repository[M]:
             if view is not None:
                 await hooks.run("before_save", source, self._context(operation or mode))
             elif hooks.has("before_save", type(instance)):
-                held, beside = self._held(instance), _beside(schema, instance)
-                called = await self._run_before_save(instance, mode)
-                self._refuse_replaced(instance, f"{mode}()", held, edited)
-            prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
+                held = self._held(instance)
+                hooked = await self._run_before_save(instance, mode)
+            try:
+                if held is not None:
+                    self._refuse_replaced(instance, f"{mode}()", held, edited)
+                prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
+            except BaseException:
+                if hooked is not None:
+                    hooked.undo(schema, instance)
+                raise
         if basis is None:
             basis = _Basis(state)
         if basis.item is None:
-            basis.item, basis.called, basis.beside = prepared[0], called, beside
+            basis.item, basis.hooked = prepared[0], hooked
+            basis.called = hooked.called if hooked is not None else {}
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
@@ -2734,17 +2777,19 @@ class Repository[M]:
                         self._keep_pending(state, sent[-1], error)
                     raise
                 earlier, item = found
+                first = first or sent[0]
                 if state.behind and state.fell is not basis.fell:
+                    self._keep_pending(state, sent[-1], error)
                     raise  # it fell behind meanwhile: what the earlier write left is not its item any more
                 if self._is_stored_by(sent[-1], earlier, condition):
                     self._emit_settled(mode)
                     self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False)
                     await self._end_same(instance, state, earlier, sent[0].puts)
                     return instance
-                first = first or sent[0]
-                with self._as_called(instance, first):
-                    self._check_values(instance, basis, earlier, item, f"{mode}()")
-                view = self._view(instance, earlier, item, mode, view, address=False, first=first)
+                hooked = first.basis is not None and first.basis.hooked is not None
+                self._keep_pending(state, sent[-1], error)  # not this one, which was refused
+                self._check_values(instance, basis, earlier, item, f"{mode}()")
+                view = self._view(instance, earlier, item, mode, view, address=False, hooked=hooked)
             except BaseException as error:
                 if sent:
                     self._keep_pending(state, sent[-1], error)
@@ -2943,13 +2988,23 @@ class Repository[M]:
         if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.chain()[1:])):
             raise self._version_conflict(self._write_key(instance), held, item)
 
-    async def _run_before_save(self, instance: M, operation: str) -> dict[str, Any]:
-        """Runs the ``before_save`` hooks; what the fields held that they changed (``_Basis.called``)."""
+    async def _run_before_save(self, instance: M, operation: str) -> _Hooked:
+        """Runs the ``before_save`` hooks; what they changed. An error of one leaves the instance as it was."""
         schema = self.schema
-        called = {name: _copied(value) for name, value in schema.values(instance).items()}  # a hook changes in place
-        await self.client.hooks.run("before_save", instance, self._context(operation))
         get = functools.partial(schema.adapter.get, instance)
-        return {name: value for name, value in called.items() if schema.differs(name, value, get(name))}
+        held = {name: _copied(value) for name, value in schema.values(instance).items()}
+        beside = _beside(schema, instance)
+
+        def changed() -> _Hooked:
+            called = {name: value for name, value in held.items() if schema.differs(name, value, get(name))}
+            return _Hooked(called, {name: _copied(get(name)) for name in called}, beside, _beside(schema, instance))
+
+        try:
+            await self.client.hooks.run("before_save", instance, self._context(operation))
+        except BaseException:
+            changed().undo(schema, instance)
+            raise
+        return changed()
 
     def _as_assigned(self, state: ModelState, kept: dict[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
         """The changes ``kept`` as the application made them: not what a hook made of them for a put that was cut.
@@ -2968,30 +3023,6 @@ class Repository[M]:
                     assigned[name] = (one.called or {})[name]
         return assigned
 
-    @contextlib.contextmanager
-    def _as_called(self, instance: M, first: _WritePlan | None) -> Generator[None]:
-        """``instance`` as the application had it, for what looks at its changes: not as ``before_save`` hooks left it.
-
-        ``first`` is the first plan of the call. What a hook made of a value that the instance held is no change of
-        the application's: made from an older value, it would undo what the item found holds. What was assigned since
-        the hooks ran is one.
-        """
-        basis = first.basis if first is not None else None
-        called = basis.called if basis is not None else None
-        state, adapter = self.schema.state(instance), self.schema.adapter
-        if called is None or basis is None or state is None:
-            yield
-            return
-        later = self._later(instance, state, basis)
-        hooked = {name: adapter.get(instance, name) for name in called if name not in later}
-        try:
-            for name in hooked:
-                adapter.set(instance, name, called[name])
-            yield
-        finally:
-            for name, value in hooked.items():
-                adapter.set(instance, name, value)
-
     def _view(
         self,
         instance: M,
@@ -3001,33 +3032,31 @@ class Repository[M]:
         view: _View | None,
         *,
         address: bool = True,
-        first: _WritePlan | None = None,
+        hooked: bool = False,
     ) -> _View:
         """The ``item`` that the ``earlier`` write of ``instance`` left, for the call that found it to write on.
 
         ``view``: of a write that the call found before. The request of the later one was still on its way then.
-        ``address``: as in :meth:`_kept`. ``first``: the first plan of a put, whose hooks ran.
+        ``address``: as in :meth:`_kept`. ``hooked``: for a put with ``before_save`` hooks, which run again.
         """
         schema = self.schema
         self._check_follows(instance, earlier, item)
         basis = earlier.basis
         assert basis is not None
         settled = (*basis.settled, *(self._bases(view.found) if view is not None else ()))
-        with self._as_called(instance, first):
-            kept = {
-                name: _copied(value) if first is not None else value
-                for name, value in self._kept(instance, basis.on(settled), address=address).items()
-            }
+        kept = {
+            name: _copied(value) if hooked else value
+            for name, value in self._kept(instance, basis.on(settled), address=address).items()
+        }
         self._emit_settled(operation)
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
-        beside = first.basis.beside if first is not None and first.basis is not None else None
-        if beside is not None:
+        if hooked:
             # The item of a cut put is all the instance's own, unless that put was made on what a cut update left.
             whole = all(one.stores is None for one in (basis, *settled))
             private = self.client.hooks.has("after_load", type(instance)) or schema.adapter.gives_private
-            unsure = _share_beside(beside, seen, whole=whole, private=private)
+            unsure = _share_beside(_beside(schema, instance), seen, whole=whole, private=private)
             if unsure:
                 raise self._not_sent(instance, f"{operation}()", _why_unsure(unsure))
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
@@ -3375,6 +3404,7 @@ class Repository[M]:
                 write.repository._answered(state, write)
                 return
             if isinstance(error, DynamoxyError) and not isinstance(error, WriteOutcomeUnknownError):
+                write.undo_hooks()
                 return
             if not kept and write.write_id is None:
                 return
@@ -5900,7 +5930,7 @@ class Repository[M]:
         for instance in items:
             called = None
             if hooks.has("before_save", type(instance)):
-                called = await self._run_before_save(instance, "batch_put")
+                called = (await self._run_before_save(instance, "batch_put")).called
             item, changes, _ = self._prepare(instance, "batch")
             identity = key_identity(item)
             prepared.pop(identity, None)
