@@ -32,7 +32,9 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`. A PATCH body or
    form: `users.patch(key, body.model_dump(exclude_unset=True), fields=[User.name, ...])`, never
    `setattr()`/`getattr()` over request names (`upsert=`/`token=` raise `TypeError` for models with `before_save` hooks or
-   rules of the whole item, whose patches are a `save()` of the item as read). Only what changed on a loaded instance:
+   rules of the whole item, whose patches are a `save()` of the item as read). A `before_save` hook only changes its instance: it may run
+   twice in one call, so messages are sent in `after_save`. After a cut `update()`, a `save()` may refuse an attribute that is no field and that an
+   `after_load` hook sets too (`ConditionalCheckFailedError`): `refresh()`, assign it again, repeat. Only what changed on a loaded instance:
    `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update). An `update()` leaves what was assigned to other
    fields unsaved in the instance (`save()` stores it), and refuses to `add()` to a value that was assigned and not saved.
 5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,

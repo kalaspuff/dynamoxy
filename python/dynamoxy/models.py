@@ -199,6 +199,8 @@ class NativeAdapter:
 
     #: Field values live in the instance ``__dict__`` (``get`` is ``__dict__.get``).
     dict_backed = True
+    #: Native models have none (pydantic's: :attr:`PydanticAdapter.gives_private`).
+    gives_private = False
 
     def __init__(self, model: type[Document]) -> None:
         self.model = model
