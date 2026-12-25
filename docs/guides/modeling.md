@@ -75,7 +75,8 @@ the important rules:
   `Decimal("0.1")` do not). `Literal["a", "b"]` restricts strings (or numbers). A `str`, `int` or `Literal` field holds a plain `str` or `int`: a member of a `(str, Enum)` or `(int, Enum)`
   becomes its value, so keys, templates and unique values render what DynamoDB stores. A
   member of a plain `Enum` in a `Literal` (`Literal[Color.RED]`) is stored as its value and
-  reads back as the member, as in an `Enum` field.
+  reads back as the member, as in an `Enum` field. `add()` and `increment()` of an `IntEnum` field do not check that the sum is a member. The update is applied, and it and
+  every read of the item then raise `ItemDecodeError` ([#579](https://github.com/kalaspuff/dynamoxy/issues/579)): `set()` a member instead.
 - Nested `Document`s and pydantic models are maps; `list[Document]` works too.
 - `Any` values are stored as given, and their numbers read back as `int` when they are whole
   and as `Decimal` otherwise (exact). Free-form JSON (webhook payloads, UI state) is better

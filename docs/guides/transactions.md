@@ -180,7 +180,7 @@ give the first answer to the letter, build that answer from values that you set 
 ## Idempotency tokens
 
 Every commit sends a client request token (generated, or `client.transaction(token=...)`; 1 to 36
-characters, such as a UUID, and unique per logical operation across the account and region).
+ASCII characters, such as a UUID, and unique per logical operation across the account and region).
 DynamoDB treats a repeated request with the same token within 10 minutes as the same transaction:
 it succeeds without being applied again. A *different* transaction with a used token raises
 `IdempotentParameterMismatchError`, also when the first one was canceled and wrote nothing. The version tokens of versioned models and the write ids
