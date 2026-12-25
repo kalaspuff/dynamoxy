@@ -89,8 +89,9 @@ def plan(args: argparse.Namespace) -> str:
     most = ceiling()
     return f"""\
 dynamoxy {dynamoxy.__version__} on {args.target}{f" in {args.region}" if args.region else ""}
-  creates   about 50 tables named {PREFIX}<random>-*, on demand but for three with 1 read and 1 write unit,
-            and deletes them at the end, also when it is interrupted (Ctrl-C once)
+  creates   up to 60 tables named {PREFIX}<random>-*, on demand but for about a dozen with 1 to 4 read and
+            write units (most of them restored from a backup), and two backups of tables with a few items.
+            Deletes them all at the end, also when it is interrupted (Ctrl-C once)
   takes     {args.limit} minutes at most, and then up to 10 more if DynamoDB is slow to delete tables
   costs     at most {most.dollars:.2f} USD, at {WRITE_PRICE:.2f} USD for a million write units
             and {READ_PRICE:.2f} for as many read units (eu-north-1: 0.67 and 0.13):
@@ -712,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         one.add_argument("--out", type=Path, default=Path(), help="the directory for the results")
     policy = commands.add_parser("iam-policy", help="print the IAM policy that a run on AWS needs")
     policy.add_argument("--account", default="<account-id>")
-    cleanup = commands.add_parser("cleanup", help="delete the tables that a killed run left")
+    cleanup = commands.add_parser("cleanup", help="delete the tables and backups that a killed run left")
     cleanup.add_argument("--target", default="aws", choices=["aws", "ministack"])
     cleanup.add_argument("--endpoint")
     cleanup.add_argument("--region", default=os.environ.get("AWS_REGION"))
