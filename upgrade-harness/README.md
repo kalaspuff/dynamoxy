@@ -19,3 +19,4 @@ to try scripts/probe_aws.py with (its docstring). Pickles of "new" fail in "old"
 for ADR 0066 and other announced changes, or as test_scripts.py needs the repository.
 Known limits, the same in both versions: a cut update() without a version() counts twice when it is made again after another writer wrote the item; processes
 whose model lacks a version() that others have declared change items unseen (their updates can be lost to a save()).
+shared: shared_soak.py and orders/ (orders.py of session 1358) look for writes that tasks sharing an instance lose or repeat.

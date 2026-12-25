@@ -2,7 +2,7 @@
 # Repeats session 1257's checks for a release on the commit checked out in $SRC (/home/agent/workspace), 0.10.0 being "old".
 #   mkdir -p /tmp/up && cd /home/agent/workspace && git fetch origin fctl/1009-upgrade-harness &&
 #   git archive FETCH_HEAD upgrade-harness | tar x -C /tmp/up && rm -rf /tmp/up/h && mv /tmp/up/upgrade-harness /tmp/up/h
-#   /tmp/up/h/release_check.sh setup && /tmp/up/h/release_check.sh upgrade ; ... suites ; apps ; long ; hostile ; fuzz ; probe ; packages ; stop
+#   /tmp/up/h/release_check.sh setup && /tmp/up/h/release_check.sh upgrade ; ... suites ; apps ; long ; hostile ; shared ; fuzz ; probe ; packages ; stop
 # One part at a time (4 CPUs). Each prints what must be 0 or passed. OLD=0.10.0 may name another release from PyPI.
 export SRC=${SRC:-/home/agent/workspace} OLD=${OLD:-0.10.0}; V=$SRC/.venv/bin; H=/tmp/up/h
 export PATH=$V:$PATH; cd /tmp/up
@@ -42,6 +42,9 @@ long) # 25 min (the differential test fails about once in 60,000 examples, see t
     xargs -P3 -I{} bash -c 'echo "{}: $(python -m pytest -q --timeout=0 -p no:logging -p no:cacheprovider {} 2>&1 | tail -1)"' ;;
 hostile) # 7 min: a proxy that breaks connections; histories and journals of cut calls; memory must stay level
   clone /tmp/long; cd /tmp/long; PYTHONPATH=/tmp/long/python HYPOTHESIS_PROFILE=long DYNAMOXY_HOSTILE_SECONDS=300 python -m pytest -q --timeout=0 -p no:logging --show-capture=no -p no:cacheprovider tests/integration/test_hostile_network.py -k "leave_nothing_behind or histories" 2>&1 | tail -4 ;;
+shared) # 10 min: tasks that share instances (ADR 0066): random rounds, then every order of requests, answers and cuts of short scripts
+  clone /tmp/soak; R=$RANDOM; for p in 1 2 3 4; do python $H/shared_soak.py /tmp/soak $p${R}0000 ${SOAK:-300} & done; wait
+  for a in "--cuts 0" "--cuts 1" "--cuts 2" "--cuts 0 --three"; do for p in 0 1 2; do PYTHONPATH=/tmp/soak/python python $H/orders/orders.py $p 3 $a --seconds 60 2>&1 | tail -n 1 | sed "s/^/$a: /" & done; wait; done ;;
 fuzz) # 11 min: three targets, 600 s each at once
   clone /tmp/fuzzrun; cd /tmp/fuzzrun/fuzz; for t in expr partiql number; do mkdir -p corpus/$t; cargo +nightly fuzz build --debug-assertions $t > /tmp/fuzz-$t.log 2>&1; done
   for t in expr partiql number; do cargo +nightly fuzz run --debug-assertions $t corpus/$t seeds/$t -- -max_total_time=600 -timeout=2 -rss_limit_mb=1500 -dict=dict/$t.dict -print_final_stats=1 > /tmp/fuzz-$t.log 2>&1 & done; wait
