@@ -923,6 +923,9 @@ async def rename(user_id: str, name: str) -> User:
 
 Three tries suit an item that people edit. On one that many writers change (a balance), try more often and wait a random moment longer each time.
 
+Adding a `version()` to a model in use: processes that still run the older model leave the version as it is, so a `save()` of a newer one can undo their
+changes. Deploy the field first and change items by `update()`; deploy code that relies on `save()` once no process runs the older model.
+
 `update()`, `delete()` and the `add()`/`increment()` of an instance check the version too, and for an item
 stored before the model had one, loaded with `version` `None`, that it still has none;
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
@@ -1650,12 +1653,16 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
   instance's next write (not one in a transaction or batch) settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
-  condition too; two different `token=` make two updates) returns without applying it twice, another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
+  condition too; two different `token=` make two updates) returns without applying it twice (but see the next point), another write is made on the item it left, with your unsaved changes on top. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
   An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next `create()`, `put()`,
   `save()`, `update()` or `patch()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) before
   it is sent: `refresh()` the instance. A `delete()` and batch puts are sent.
+- **An `update()` in a retry loop counts twice when another writer wrote the item after the attempt that was cut** (any write of it, also of other
+  attributes), without an error, in a model without a `version()`. For a counter, make one `token=` for all attempts, before the first:
+  `token = str(uuid.uuid4())` above the loop, then `await users.update(user, User.visits.add(1), token=token)` in it. With a `version()` the
+  repeat raises `VersionConflictError`, which does not say whether the first attempt was applied. An `update()` by key always needs the token.
 - Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
   made again, and none that another task's answer or `refresh()` brought into the instance meanwhile. Write by key with a `token=`, or make one `update()`.
   Two overlapping `put()` calls may be applied in either order. Give each task an instance of its own.

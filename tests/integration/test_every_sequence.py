@@ -738,7 +738,8 @@ class DeletedSequence:
             case "delete" if self.item is not None:
                 await self.delete()
             case "delete, assign" if self.item is not None:
-                await self.delete("")
+                # Its default, or, after another one that was not saved, back to what is stored.
+                await self.delete(self.item["note"] if self.held["note"] != self.item["note"] else "")
             case "renew" if self.item is None:
                 await self.reader.create(self.new(clicks=value, note="theirs", tags=[value]))
                 self.item, self.knows, self.unknown = await self.stored(), False, False

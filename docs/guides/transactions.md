@@ -108,7 +108,8 @@ Every instance is updated before the first `after_*` hook runs. When the commit 
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
 all the same: an instance whose read was cut forgets its stored copy, and so do the ones after
 it, which are not read; the `after_*` hooks that had not run yet do not run. The writes stay
-pending on their instances, so that the same `update()` made again is not applied twice (a model with `write_ids=False` cannot tell). A commit cancelled
+pending on their instances, so that the same `update()` made again is not applied twice (a model with `write_ids=False` cannot tell, nor can one without a `version()`
+[once another writer wrote the item](errors-and-retries.md#an-update-made-again-after-another-writers): give all attempts one `token=`). A commit cancelled
 (or failing in a `before_*` hook) while it plans, before it sends its request, can be committed
 again: nothing was written. One cancelled later (waiting for a connection slot, or after its
 request left) raises "committed already": commit a new transaction, with the same `token=` to

@@ -52,8 +52,7 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
 * **An answered `delete()` ends what the instance held**, alone, in a transaction or in a batch. The values that the instance held as the delete was called are no changes, and those that are assigned since are
   (`ModelState.emptied`). An update that finds an item later, of another writer or of an earlier put that arrives after the delete, carries only these along, and so does the answer of such a put. A put stores the
   whole instance all the same, as there is no item that the values could be compared with. A delete that was cut changes nothing until a later call finds that it was applied.
-  Two limits, accepted as they are ([#558](https://github.com/kalaspuff/dynamoxy/issues/558)): a field that is set back to its stored value while the delete waits counts as unchanged, as nothing tells it from
-  one that another answer gave the instance. What another task assigns while an async `before_delete` hook waits counts as the hook's, as nothing tells who assigned it.
+  One limit, accepted as it is ([#558](https://github.com/kalaspuff/dynamoxy/issues/558)): what another task assigns while an async `before_delete` hook waits counts as the hook's, as nothing tells who assigned it.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
   The `before_save` hooks of a put run again on that view, as they may encrypt a value that a hook decrypted when the item was read, or make one field from another. The changes are those
