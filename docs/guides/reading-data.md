@@ -194,6 +194,42 @@ Queries are immutable: every builder method returns a new query.
 `ValidationError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
 
+**A range of a field in a templated sort key**, such as the time in `"ENTRY#{at}#{entry_id}"`, is a range of the key's text: `where()` on the field
+itself is refused, and a `filter()` would read, and pay for, every entry. Write the bounds as the key begins, with times in UTC:
+
+<!-- example: setup
+from datetime import UTC, datetime
+
+
+class LogEntry(dynamoxy.Model, table="log-entries"):
+    pk: Attr[str] = partition_key(template="LOG#{log_id}")
+    sk: Attr[str] = sort_key(template="ENTRY#{at}#{entry_id}")
+    log_id: Attr[str]
+    at: Attr[datetime]
+    entry_id: Attr[str]
+
+
+await client.create_tables(LogEntry)
+for day in (1, 7, 8):
+    await LogEntry.create(client, log_id="l1", at=datetime(2026, 5, day, tzinfo=UTC), entry_id="e")
+start, end = datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 5, 8, tzinfo=UTC)
+-->
+
+```python
+def bound(at: datetime) -> str:
+    return f"ENTRY#{at.astimezone(UTC).isoformat(timespec='microseconds')}"  # as the template renders `at`
+
+
+# From start up to, but without, end: the key of an entry at `end` goes on after its time, so it sorts behind the bound.
+week = await LogEntry.query(client, LogEntry.log_id.eq("l1")).where(LogEntry.sk.between(bound(start), bound(end))).all()
+```
+
+<!-- example: setup
+assert [entry.at.day for entry in week] == [1, 7]
+-->
+
+`LogEntry.sk.begins_with("ENTRY#2026-05")` is a whole month. Numbers sort so only when the template pads them (`{seq:08d}`).
+
 What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that names
 the field and says what to write instead: a `where()` on another attribute than the sort key of what
 the query reads (a field that is the sort key of a local or global index with the same partition key

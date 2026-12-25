@@ -167,9 +167,9 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 
 **Costs and requirements.**
 
-- Writes of unique models are transactional: 2x write capacity on the table (index writes are
-  not doubled), plus a guard write per changed
-  value. A delete or change of an instance that was not loaded first reads the stored item to
+- A write that sets, changes or removes a unique value is a transaction: 2x write capacity on the table (index writes are
+  not doubled), plus a guard write per changed value. So are the `create()` and `delete()` of an item that has one. A `save()` or `update()` that leaves the unique values of a
+  loaded instance as they are is a plain `PutItem` or `UpdateItem` at the usual price. A delete or change of an instance that was not loaded first reads the stored item to
   find the old values (one consistent read); a write of a loaded instance whose unique values
   changed meanwhile costs that read and a second transaction.
 - The table's partition key must be a string attribute (guards share it).

@@ -580,6 +580,8 @@ to write instead:
   `begins_with()` (combine bounds with `between()`); on a templated sort key it replaces the
   prefix condition dynamoxy adds. Another attribute, `is_in()`, `!=`, `|` or a second condition
   there raise `ValidationError` (naming the `index=` whose sort key the attribute is, if any).
+- A range of a field in a templated sort key (`"ENTRY#{at}#{id}"`) is a range of the key's text, `.where(Entry.sk.between("ENTRY#2026-05-01", "ENTRY#2026-05-08"))`
+  (1 to 7 May, UTC): not a `filter()`, which reads everything.
 - Conditions on other attributes go in `filter()`, which takes no key attribute of what the query
   reads (`ValidationError`). A filter only reduces what is returned, not what is read and paid.
 - A query by an index's partition key needs `index=` (`users.query(User.email.eq(...),
@@ -866,8 +868,8 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
-- Writes of unique models are transactions: twice the write capacity, plus one guard write per
-  changed value. Batch writes are refused for them.
+- A write that creates or deletes an item with a unique value, or changes the value, is a transaction: twice the write capacity, plus one guard write per
+  changed value. Other writes cost as usual. Batch writes are refused for them.
 - When another writer changed the unique values of a loaded instance, `put()`, and `save()`,
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
@@ -914,6 +916,8 @@ async def rename(user_id: str, name: str) -> User:
             await user.refresh()  # somebody else saved it meanwhile: reload and re-apply
     raise RuntimeError("too much contention")
 ```
+
+Three tries suit an item that people edit. On one that many writers change (a balance), try more often and wait a random moment longer each time.
 
 `update()`, `delete()` and the `add()`/`increment()` of an instance check the version too;
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
@@ -1253,7 +1257,7 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   (`ItemDecodeError`).
 - `changes()` ends with the first record that does not decode (its old image counts too), and Lambda retries that record
   until it expires, with the shard's later ones waiting; `MaximumRetryAttempts` alone gives up the rest of its batch with it. Call
-  `changes(record, ...)` for each record, put aside what raises `StreamRecordError`, and report the first other failure by its sequence number.
+  `changes([record], ...)` for each record, put aside what raises `StreamRecordError`, and report the first other failure by its sequence number.
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
   marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},
