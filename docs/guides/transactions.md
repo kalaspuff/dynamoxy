@@ -66,6 +66,8 @@ async with client.transaction() as tx:
     tx.check(Coupon, Coupon.code.eq(code), Coupon.redeemed == False)  # noqa: E712 - an expression
 ```
 
+A key of several fields is a tuple in every step by key: `tx.check(Order, (Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ...)`.
+
 The transaction commits when the block ends without an exception; an exception in the block
 discards it. Without the block, call `await tx.commit()`. Registering an operation does no I/O:
 validation, hooks and planning run at commit, in order.

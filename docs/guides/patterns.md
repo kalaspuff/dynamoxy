@@ -313,6 +313,10 @@ Catch `TransactionCanceledError` and check whether the `Processed` create failed
 Maintain aggregates when writing instead of counting when reading: an `update(..., add(1))` on a
 summary item in the same transaction as the write keeps them consistent and makes reads O(1).
 
+One item takes one transaction at a time: writers that meet on a summary item are canceled with `TransactionConflict`, and retried. Where many
+write at once (a counter of a whole queue or tenant), split it: key the summary by its name and a shard from 0 to 7, chosen from a hash of
+the written item's id, and add up the shards in one `query()` ([a hot item](errors-and-retries.md#a-hot-item)).
+
 ## Evolving data
 
 - Adding a field: give it a default; old items decode with it. `X | None` and set fields read

@@ -220,7 +220,9 @@ assert await users.scan(consistent=True).all() == []
   guard (see above). An error of your `before_delete` hook: the hook kept the item. `.error` of the report itself is set
   when the call stopped early, for a reason that all items share; the items it did not try have the error `None`.
 - **Making the same call again is safe**, also after an unknown outcome, a cancellation or a crash: keys whose item is gone
-  count as deleted, and so do the instances that the first call deleted. An item whose outcome is unknown is
+  count as deleted, and so do the instances that the first call deleted. An instance with a `version()` that **another** call deleted is reported
+  with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
+  whose `.error` is a `ConditionalCheckFailedError` with `.item` `None`. An item whose outcome is unknown is
   reported with `WriteOutcomeUnknownError`, never as deleted; the same call again tells. `.retryable` says whether
   that can delete more.
 - `before_delete` and `after_delete` hooks run for each instance, as for `delete()`. An `after_delete` hook that fails does not stop
@@ -233,6 +235,11 @@ assert await users.scan(consistent=True).all() == []
 
 [ADR 0062](../adr/0062-delete-many-items-with-their-guards.md) has the reasons and the measurements, and the single-table guide
 [a recipe that deletes an item collection](single-table-design.md#deleting-an-item-collection).
+
+**Who holds a value.** `UniqueConstraintError` says that a value is taken, not by which item. Where the answer to a duplicate is the item that is there
+(a job that is queued already), read it by an index on the field, which may lag behind by a moment, or make the claim an item of your own: a
+`Claim` keyed by the value, with the owner's id as a field, that is created and deleted in the transactions that create and finish the
+owner. It can be read consistently, and checked with `tx.check()`.
 
 **Case-insensitive uniqueness.** Normalize the value before it is stored, with a validator:
 `email: Attr[str] = field(unique=True, validators=(str.lower,))`. Lookups by the value run the

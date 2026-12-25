@@ -133,7 +133,7 @@ values are stored (see `dynamoxy.codecs`):
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
 | `Any` | as given (`None` only with `default=None` or as `Any \| None`); numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
-| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
+| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` when whole (a stored `2.0` as `2`), else as `float` |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
 `int` field, `"false"` in a `bool` field), raises `ItemDecodeError` instead of being converted.
@@ -874,10 +874,11 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
   a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
 - **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
-  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, missing ones too. One
+  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, keys of missing items too. One
   conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
-  When its `.error` is set, the call stopped early (throttling, network, permission): make it again later. Else the
-  items changed (`VersionConflictError`): read them again, then delete those. The same call again is always safe. Never delete
+  When its `.error` is set, the call stopped early (throttling, network, permission; `.failed` items it did not try have the error `None`): make it again
+  later. Else the items changed (`VersionConflictError`): read them again, then delete those. An instance with a `version()` whose item another
+  call deleted is reported so too, with `.error.item` `None`: nothing is left to do (a query of an index may still return such items). The same call again is always safe. Never delete
   such items with `table.batch_write()` or `delete_item()`: their values would stay taken. To delete a partition of several models,
   query a `client.collection(...)`, `batch_delete()` the models without unique fields, `delete_many()` the others, and
   repeat until the query is empty.
@@ -949,7 +950,7 @@ order = Order(customer_id="c1", order_id="o3", total=Decimal(30))
 async with client.transaction() as tx:  # commits when the block ends without an exception
     tx.create(order)
     tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-    tx.check(Inventory, Inventory.sku.eq("sku-1"), Inventory.stock > 0)
+    tx.check(Inventory, Inventory.sku.eq("sku-1"), Inventory.stock > 0)  # a key of two fields: a tuple
     tx.delete(cart)
     tx.put_item("audit", {"pk": "order#o1", "sk": "created"})  # dict-level operations work too
 ```
@@ -1433,8 +1434,9 @@ first result rather than an error. A token names one write (`f"{key}:debit"` for
 the item since, or that it was refused: never answer that it was made, read the item. A write that may be
 refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
 item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
-Bound handlers with `dynamoxy.deadline()`, half of the time there is, rather than
-`asyncio.timeout()`: a write it cuts is settled, for as long again.
+Bound handlers with `dynamoxy.deadline()` rather than `asyncio.timeout()`, as it settles a write that it cuts, by a read that may take the
+client's `RetryPolicy(total_timeout=)` more (without one, or in a shorter block, as long as the block). So give it the time there is, less
+`total_timeout` and the time to answer; without a `total_timeout`, half of the time (docs/guides/deployment.md has a Lambda handler).
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
 
