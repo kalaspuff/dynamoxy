@@ -791,3 +791,29 @@ async def test_no_sequence_around_a_delete_carries_what_it_ended_along(model: An
                 HELD_BACK.clear()
                 MEANWHILE.clear()
     assert not failed, f"{len(failed)} of {count}, such as {dict(itertools.islice(failed.items(), 8))}"
+
+
+async def test_an_item_without_a_version_refuses_what_one_with_a_version_does() -> None:
+    """While nobody else writes the item: a refusal that says another writer changed it would be wrong (#559)."""
+    # (A transaction whose answer was lost, and whose item could not be read, knows no version for the next one.)
+    steps = [step for step in STEPS if step != "in transaction~"]
+    sequences = itertools.chain(itertools.product(steps, repeat=2), itertools.product(CUTS, repeat=LENGTH + 1))
+    differ: list[tuple[str, ...]] = []
+    cut = Cut()
+    async with (
+        testing.memory_client(tables=(VersionedSheet, EarlierSheet), retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as other,
+    ):
+        client.use(cut)
+        for played in sequences:
+            refused: list[list[int]] = []
+            for model in (VersionedSheet, EarlierSheet):
+                sequence = Sequence(client, other, cut, model)
+                await sequence.begin("loaded")
+                refused.append([])
+                for number, step in enumerate((*played, "save+")):
+                    await sequence.step(step, 3 * 10**number + number)
+                    refused[-1].append(sequence.refused)
+            if refused[0] != refused[1]:
+                differ.append(played)
+    assert not differ, f"{len(differ)}, such as {differ[:5]}"
