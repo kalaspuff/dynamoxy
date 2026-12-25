@@ -510,7 +510,7 @@ field is the stored key (`Order.pk.eq("CUSTOMER#c1")`): it must have the templat
 (`field(validators=(str.lower,))` makes `User.email.eq("Ada@Example.com")` find `ada@example.com`),
 and a value the field refuses raises `ValidationError` before any request; conditions (`where()`,
 `filter()`) compare the value as given. Pydantic models run the field's pydantic validators on key
-values and on values `update()` sets, except validators that take a `ValidationInfo` and model
+values and on values `update()` sets (also inside a field: an element, a map's member, what is appended), except validators that take a `ValidationInfo` and model
 validators.
 
 Stored keys (`{"user_id": "u1"}`, `User.key(User.user_id.eq("u1"))`) are used as they are by the
@@ -1667,6 +1667,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
 - Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
   made again, and none that another task's answer or `refresh()` brought into the instance meanwhile. Write by key with a `token=`, or make one `update()`.
   Two overlapping `put()` calls may be applied in either order. Give each task an instance of its own.
+  Never save one instance from two tasks at the same time when its `before_save` hooks change it (they may store a value unencrypted): give each task a copy, or load it anew. Nor assign to it while an async `before_save` hook of any of its writes waits: the value can be lost.
 - One instance that `save()` would refuse refuses its whole `batch_put()`, before anything is sent. A type whose codec writes another text each time needs an `__eq__`.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
   writes made since, and a cut `update()` can count beside the same one made again with a `token=`, without an error.

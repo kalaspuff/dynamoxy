@@ -496,6 +496,8 @@ and the instance is [behind its item](#an-instance-behind-its-item): `save()` is
 applied after another task's `refresh()` or update was answered. That is all it notices. A `save()` of one task
 that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can. Two `put()` calls that overlap may be applied in either order,
 and no answer says in which: the instance holds what the later call stored, and the table may hold the other one's item.
+Don't save one instance from two tasks at the same time at all when its `before_save` hooks change it: the hooks of the two calls work on the same values, so a value that a hook
+encrypts can be stored as it is, or a cut `patch()` be undone. Give each task a copy, or load the item anew ([#569](https://github.com/kalaspuff/dynamoxy/issues/569)).
 
 A few more cases are rare, and telling them apart would make every write slower or harder to follow:
 

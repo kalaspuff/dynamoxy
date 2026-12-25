@@ -4019,6 +4019,34 @@ def at_steps(codec: Any, steps: Iterable[str | int]) -> tuple[Any, FieldSpec | N
     return codec, field
 
 
+def rules_at(spec: FieldSpec, steps: Iterable[str | int]) -> tuple[Any, Callable[[Any], Any] | None]:
+    """The codec of what ``steps`` lead to from a value of ``spec``, and pydantic's validators of it.
+
+    ``None`` for either when it is unknown, and for the validators where pydantic checks nothing.
+
+    Raises:
+        ValueError: A step is the key of a map whose keys pydantic checks, and it refuses this one.
+    """
+    codec: Any = spec.codec
+    rules = getattr(spec.outside_validator, "rules", None)
+    rules = rules(nested=False) if rules is not None else None
+    for step in steps:
+        while isinstance(codec, (OptionalCodec, RootModelCodec)):
+            if isinstance(codec, RootModelCodec):
+                rules = codec.rules
+            codec = codec.inner
+        if isinstance(codec, DocumentCodec):  # it validates its fields itself, whatever surrounds it
+            field = schema_of(codec.model).attributes.get(step) if isinstance(step, str) else None
+            rules = getattr(field.outside_validator, "rules", None) if field is not None else None
+            rules = rules(nested=True) if rules is not None else None
+        elif rules is not None:
+            rules = rules.inside(step)
+        codec = codec.element() if isinstance(step, int) else codec.member(step)
+        if not isinstance(codec, Codec):
+            return None, None
+    return codec, rules
+
+
 def unreadable_value(codec: Any, value: Any, *, part: bool = False) -> str | None:
     """Why ``codec`` could not read back a stored ``value`` (see :func:`unreadable_document`; ``None``: it can)."""
     problem = unreadable_document(codec, value, part=part)

@@ -204,6 +204,10 @@ jobs:
         if: matrix.python == '3.15'
         timeout-minutes: 15
         run: uv run pytest -n auto --dist worksteal --durations=15
+      - name: Count the ports that closed connections still keep on Windows
+        if: always() && runner.os == 'Windows'
+        run: (Get-NetTCPConnection -State TimeWait -ErrorAction SilentlyContinue | Measure-Object).Count
+        shell: pwsh
 
   package:
     name: Packaging (sdist + cross-built wheel)

@@ -76,7 +76,17 @@ from dynamoxy.attributes import (
 from dynamoxy.client import Client
 from dynamoxy.client import _current as _current_client
 from dynamoxy.errors import FieldError, ValidationError, validation_error
-from dynamoxy.expressions import Arithmetic, Condition, IfNotExists, KeyValue, ListAppend, Path, UpdateAction, Value
+from dynamoxy.expressions import (
+    Arithmetic,
+    Condition,
+    IfNotExists,
+    KeyValue,
+    ListAppend,
+    Path,
+    UpdateAction,
+    Value,
+    encoded_value,
+)
 from dynamoxy.schema import (
     _SHARED_DEFAULTS,
     LIBRARY_BASES,
@@ -1533,7 +1543,7 @@ def _add_action(instance: Any, path: Path[Any], value: Any) -> UpdateAction:
             raise _invalid(where, message, value)
         if not elements:
             raise ValueError(f"{where}: add() needs at least one element to add to a set")
-        return UpdateAction("ADD", path, Value(_checked(where, codec, elements)))
+        return UpdateAction("ADD", path, encoded_value(codec, _checked(where, codec, elements)))
     if kind == "L":
         element_codec = codec.element() if codec is not None else None
         element = _checked(where, element_codec, value, "add() appends one element: ")
