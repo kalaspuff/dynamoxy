@@ -501,6 +501,92 @@ async def test_a_put_that_waits_in_its_hooks_keeps_what_those_of_a_failed_one_ma
     assert card.number == "5678"
 
 
+async def test_a_put_called_first_keeps_what_the_hook_of_a_later_one_that_failed_made(
+    client: dynamoxy.Client,
+) -> None:
+    """It found the number sealed by the later one, whose failure opened it while the first was in its next hook."""
+    await client.create_tables(Card)
+    tasks: list[asyncio.Task[Any]] = []
+    waits, sealed, failed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def before(_: Any, __: HookContext) -> None:
+        if asyncio.current_task() is tasks[0]:
+            waits.set()
+            await sealed.wait()
+
+    async def behind(_: Any, __: HookContext) -> None:
+        if asyncio.current_task() is tasks[0]:
+            goes_on.set()
+            await failed.wait()
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "PutItem" and asyncio.current_task() is tasks[-1] is not tasks[0]:
+            sealed.set()
+            await goes_on.wait()
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    goes_on = asyncio.Event()
+    for hook in (before, encrypt, behind):
+        client.hooks.add("before_save", hook, model=Card)
+    client.hooks.add("after_save", decrypt, model=Card)
+    client.use(fail)
+    cards, card = client.model(Card), Card(id="1", number="5678")
+    tasks.append(asyncio.create_task(cards.put(card)))
+    await waits.wait()
+    tasks.append(asyncio.create_task(cards.put(card)))
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await tasks[1]
+    failed.set()
+    await tasks[0]
+    item = await cards.table.get(ID, consistent=True)
+    assert item is not None
+    assert (item["number"], card.number) == ("#8765", "5678")
+
+
+async def test_many_puts_at_once_that_fail_leave_nothing_of_their_hooks(client: dynamoxy.Client) -> None:
+    cards = Cards(client, Card)
+    card = await cards.loaded(Card)
+    goes_on = asyncio.Event()
+
+    async def fail(_: dynamoxy.Request, __: dynamoxy.CallNext) -> dynamoxy.Response:
+        await goes_on.wait()
+        raise dynamoxy.ThrottlingError("too many")
+
+    client.use(fail)
+    puts = [asyncio.create_task(cards.repository.put(card)) for _ in range(12)]
+    await asyncio.sleep(0)
+    goes_on.set()
+    for one in await asyncio.gather(*puts, return_exceptions=True):
+        assert isinstance(one, dynamoxy.ThrottlingError)
+    assert card.number == "1234"
+
+
+@pytest.mark.parametrize("key", ["same", "another"])
+async def test_a_batch_writer_that_gives_up_two_puts_of_an_instance_leaves_nothing_of_their_hooks(
+    client: dynamoxy.Client, key: str
+) -> None:
+    await client.create_tables(Card)
+    client.hooks.add("before_save", encrypt, model=Card)
+    client.hooks.add("after_save", decrypt, model=Card)
+
+    async def leave(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "BatchWriteItem":
+            response.output["unprocessed"] = request.params["requests"]
+        return response
+
+    client.use(leave)
+    card, writer = Card(id="1", number="1234"), client.batch_writer()
+    await writer.put(card)
+    if key == "another":
+        card.id = "2"
+    await writer.put(card)
+    with pytest.raises(dynamoxy.UnprocessedItemsError):
+        await writer.flush()
+    assert card.number == "1234"
+
+
 class Numbered(Model, table="numbered-cards"):
     id: Attr[str] = partition_key()
     number: Attr[str] = field(default="")
