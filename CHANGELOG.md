@@ -8,7 +8,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-### Breaking
+## [0.11.0] - 2026-12-25
+
+This release changes what an instance holds: it is the stored item with your unsaved changes on top, by one rule for every write, also when calls are cut or tasks share it.
+Key templates that can give two items one key are refused, and values that no read could decode are refused before they are stored.
+It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0110) first, and the [known bugs](CHANGELOG.md#known-bugs-in-0110) before you rely on it in production.
+
+### Upgrading to 0.11.0
+
+These notes start from 0.10.0. From an older version, follow [those of 0.10.0](CHANGELOG.md#upgrading-to-0100) first. Python 3.12 or newer and pydantic 2.7 or newer are needed, as before.
+
+- **No migration is needed**, but for key templates that you decide to change. Items, guard items, versions, write ids, tokens and cursors have the same form in 0.10.0 and 0.11.0. Both versions can work on one table while you deploy,
+  and you can roll back. Only [pickled instances](CHANGELOG.md#breaking-in-0110) go one way: 0.10.0 does not read those of 0.11.0.
+- **Before the deploy**, run the [check of your key templates](CHANGELOG.md#ambiguous-key-templates), and look for the code that the first two points of the next list describe. That code raises no error: it stores something else than before.
+- **During the deploy**, 0.10.0 processes still do what is fixed here, so repair items (`rewrite()`, `repair_unique()`) once none of them is left.
+- **Do not add a `version()` to a model in this same deploy.** That takes [two deployments of its own](docs/guides/constraints-and-concurrency.md#optimistic-locking), with any version of dynamoxy: processes that run the model without the field
+  do not change an item's version, and a `save()` of the others can undo what they wrote.
+
+### Breaking in 0.11.0
 
 - **An `update()` or `patch()` of an instance keeps what you assigned to it and did not save**, in every field that it did not write itself, and the
   next `save()` stores it ([#505](https://github.com/kalaspuff/dynamoxy/issues/505), [ADR 0066](docs/adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)).
@@ -56,8 +73,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 - **With a `version()`, every write of an instance whose item has no version yet checks that it still has none** ([#559](https://github.com/kalaspuff/dynamoxy/issues/559)). These are items
   stored before the model had the field. Only `save()` checked it: `update()`, `patch()`, `delete()`, `delete_many()` and those of a transaction went through over what another writer had
-  stored. They raise `VersionConflictError` now (`ItemNotFoundError` for an update of an item that is gone), as they do for any other item of the model, so handle it where you add a `version()` to
-  a model with stored items: `refresh()` the instance and try again. Writes by key, and of an instance that you made and never loaded, are not concerned.
+  stored. They raise `VersionConflictError` now (`ItemNotFoundError` for an update of an item that is gone; `delete_many()` raises `ItemsNotDeletedError` and a transaction `TransactionCanceledError`),
+  as they do for any other item of the model, so handle it where you add a `version()` to a model with stored items: `refresh()` the instance and try again. Writes by key, and of an instance that you made and never loaded, are not concerned.
 
 ### Values refused that were stored or converted before
 
@@ -77,7 +94,7 @@ What the guides promised, and the code did not keep. Each raises an error now, b
 - An unsealed cursor whose key values are of another type raises `InvalidCursorError`, and an empty key value in a read `ValidationError`.
 - **`streams.changes()` of records without images** (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream) gives a record to the model whose key templates could have rendered its key, and skips it when that model was not given:
   with `ORDER#{order}` and `ORDER#{order}#LINE#{n}` in one table, a handler of orders got the removals of lines as removals of orders ([#563](https://github.com/kalaspuff/dynamoxy/issues/563)).
-- `field(min_length=1.5)`, and `inject_fault(unprocessed=True)` for an operation that is no batch, raise when they are called.
+- `field(min_length=1.5)` raises `TypeError` when its model is first used, and `inject_fault(unprocessed=True)` for an operation that is no batch raises `ValueError` when it is called.
 
 ### Ambiguous key templates
 
@@ -146,6 +163,52 @@ under the old ones, which only scans return. Stop the writers while you move the
   Of a model with `unique` fields, delete the old item in a call of its own first, as it holds the values (keep a copy until the new one is written).
 - Of an index or a `unique` value only: `await members.rewrite(lambda member: member)` renders both again and moves the guards. Queries of the index miss the items
   that it has not reached yet, and the old and the new form of a unique value do not keep each other out meanwhile.
+
+### Known bugs in 0.11.0
+
+We know of these and ship with them. 0.10.0 has each of them too, unless it says otherwise. Most need **one instance that two tasks use at the same time**. An application that gives each task instances of its own can lose a value only
+by [#562](https://github.com/kalaspuff/dynamoxy/issues/562) and [#570](https://github.com/kalaspuff/dynamoxy/issues/570), and only with hooks of the kind that is named there.
+
+**An acknowledged change can be lost without an error:**
+
+- **New in 0.11.0: a value assigned while an async `before_save` hook waits** ([#576](https://github.com/kalaspuff/dynamoxy/issues/576)). A task calls `save()` of an instance whose async hook awaits something, another task assigns to the
+  same instance meanwhile, and the `save()` fails (or follows a write that was cut). The value is taken back with the hook's own changes, and the next `save()` stores the old one. Assign before the call or once it is answered.
+- **An attribute beside the fields that an `after_load` hook makes and a `before_save` hook writes back into a field** ([#562](https://github.com/kalaspuff/dynamoxy/issues/562)). **This needs no second task.** `refresh()` and an answered `update()` leave the attribute as it was,
+  so the next `save()` stores the older value over the newer one. Make it in a property from the field, or assign it again before the `save()`.
+- **A cut `update()`, then two `put()` calls of the instance at once** ([#577](https://github.com/kalaspuff/dynamoxy/issues/577)), or two `save()` calls without a `version()`: they can undo the update, which had been applied, though both are answered. Await one before the other, or `refresh()` after the cut call.
+- **Two `save()` calls of one instance at once whose `before_save` hooks change it** ([#569](https://github.com/kalaspuff/dynamoxy/issues/569)): when an async hook follows one that encrypts a field, **the open value can be stored**, and a cut `patch()` can be undone. If you encrypt in hooks, give each task a copy of its own,
+  and put async hooks before the one that encrypts.
+- **A field set back to its stored value while a `delete()` of the instance waits** ([#580](https://github.com/kalaspuff/dynamoxy/issues/580)), if an `update()` of it is answered meanwhile and another writer then creates the item again: the next `update()` gives the instance the other writer's value. A `version()` ends it with a refused delete.
+- **An assigned number after three cut calls in a row** (a `patch()`, an `update()` in a transaction, a `save()`) of an instance that was never loaded, in a model with hooks that change a field ([#570](https://github.com/kalaspuff/dynamoxy/issues/570)): an `add()` to it is made rather than refused, and the assigned number can be dropped.
+  The stored number is right. 0.10.0 always drops it. `refresh()` after a cut call.
+
+**A write is refused although nothing is wrong:**
+
+- New in 0.11.0: an `update()` is answered while a `put()` of the same instance is under way whose hook changes a field that another writer changed as well ([#561](https://github.com/kalaspuff/dynamoxy/issues/561)). The next `save()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`). Nothing is lost, and `refresh()` ends it.
+
+**An item is stored that no read decodes, or the in-memory backend differs** ([#579](https://github.com/kalaspuff/dynamoxy/issues/579)):
+
+- **In a `PydanticModel`, an update that changes a part of a value can take it out of the field's own bounds**: `add()` or `increment()` past a number's `ge` or `le` (a stock with `ge=0` that goes below zero), `append()`, `add()` or a new map key past a
+  `max_length`, `delete()` or `remove()` of an element below a `min_length`. In any model, `add()` of an `IntEnum` field to a number that is no member. The call raises `ItemDecodeError` after it was applied, **and so does every read of the item** until an update by key
+  sets the value right. Give such an update a condition that says the rule (`condition=attr(Stock.available) >= 3` for `add(-3)`). Other models read a number, list, set or map that is out of bounds, and refuse the next `save()` until it is set right.
+- pydantic 2.11.0 does not check the members of a strict `Mapping`. Later and earlier versions that we tried do.
+- The in-memory backend reads and deletes with keys longer than DynamoDB takes, and counts the bytes of a `token=`: keep tokens to 36 ASCII characters.
+- The in-memory backend takes some PartiQL that DynamoDB refuses ([#584](https://github.com/kalaspuff/dynamoxy/issues/584)): a `?` within a list or map in `list_append()`, `if_not_exists()` or a condition (pass the whole list as a parameter), more than 50 keys of one statement
+  named by partition and sort key together, an empty bound or prefix of a sort key, and a map with one key twice outside `INSERT`.
+
+### Using 0.11.0 in production
+
+- **Give a model whose items have several writers a `version()`.** Without one, a `save()` replaces what others stored since the instance was read, as before. For counters use `update()` with `add()`.
+- **Make one `token=` for each request**, before its first attempt, where a repeat must not count twice.
+- **Bound handlers with `dynamoxy.deadline()`** or the client's `total_timeout`, which settle a write that they cut, rather than `asyncio.timeout()`, which leaves open whether it was applied.
+- **One instance for each task**, and nothing on an instance that must not be stored.
+- **How far our evidence goes**: the tests run against an emulator and the in-memory backend, with random orders of calls, cuts and other writers. The code of this release (commit f5cab5b) also ran on DynamoDB for 25 minutes, with a
+  [workload that checks its results](docs/parity/README.md#a-workload-that-checks-its-results) while connections broke, answers were lost and tables were throttled: 48,262 requests, and 11,552 writes, 385 of which ended without telling the caller whether they were made. The checks
+  found nothing wrong. That is not long, and the first version is from October 2026, so nobody has run dynamoxy in production for long. Start with data that you can restore: turn on point-in-time recovery, and alert on `WriteOutcomeUnknownError` and `ItemDecodeError`.
+
+### Added
+
+- `restore_backup()` and `restore_to()` take a `timeout=`, and `KeyTemplate` takes `allow_ambiguous=`.
 
 ### Fixed
 
@@ -236,16 +299,17 @@ under the old ones, which only scans return. Stop the writers while you move the
   - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
 - `execute_transaction()` with a token that another transaction used raises `IdempotentParameterMismatchError` in the in-memory backend also when the two differ in the
   bytes of a binary value alone. It took the second for a repeat of the first, and wrote nothing.
-- An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
-
+- `dynamoxy.to_wire()` takes an item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) that nests as deep as a `dict` may: it refused the 32nd level.
 - Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name before the request; it was sent, and
   DynamoDB answered `Empty attribute name`. A `where()` on a field inside a templated sort key (`"ENTRY#{at}#{id}"`) shows the range of the key to write; it
   advised a filter, which reads everything. An ambiguous template of an index key says to filter the index's queries, as items may share such a key.
 
 ### Performance
 
-- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
-- `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` of 100 items.
+- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, about 40% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
+- `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` and for `batch_get()` of 100 items.
+- Some calls take a little longer than in 0.10.0: decoding an item of a `PydanticModel` about 0.45 µs (2.4 µs rather than 2.0), `create()` and `update()` 2 to 4 µs, and a cold start (import to first read) 5 ms (58 ms rather than 53). `GetItem`, `PutItem` and `Query`
+  against an emulator cost the same within 3%.
 
 ## [0.10.0] - 2026-12-24
 

@@ -230,7 +230,8 @@ Values you `set()` are validated like constructor arguments (type, constraints s
 `pattern`, validators; for pydantic models the field's pydantic validators, see
 [pydantic](pydantic.md)), and removing a required field is refused, all before any I/O. Arithmetic
 (`add`, `increment`, `set(path + n)`) happens in DynamoDB and cannot be checked locally: guard it
-with a condition (`condition=Account.balance >= amount`).
+with a condition (`condition=Account.balance >= amount`). The same goes for the length of a list, set or map that `append()`, `add()`, `delete()` or a path changes.
+Without the condition, an item outside the constraints is stored: a pydantic model cannot read it (`ItemDecodeError`), and other models refuse its next `save()`.
 
 `update()` checks each value alone, since it trusts the code that calls it: rules of several fields
 (`@dynamoxy.validator`, pydantic's model validators and validators that take a `ValidationInfo`) and
@@ -275,7 +276,9 @@ refuses its whole `batch_put()`, before anything is sent. A default that another
 An answered `delete()` ends what the instance held, in a transaction or a batch too. A `put()` directly after it still stores the whole instance, and so does a `save()` of a
 model without a `version()`. But once another writer created the item again, an `update()` or `patch()` of the instance gives it that item, and only what you assigned since
 you called the `delete()` stays on top, for the next `save()`. What
-another task assigns before an async `before_delete` hook has returned counts as the hook's, which ends with the delete.
+another task assigns before an async `before_delete` hook has returned counts as the hook's, which ends with the delete. A field that
+is set back to its stored value while the `delete()` waits counts as unchanged if another call of the instance is answered meanwhile
+([#580](https://github.com/kalaspuff/dynamoxy/issues/580)): leave an instance alone until its `delete()` is answered.
 
 So do not put values on an instance that must not be stored. Two kinds of code did so safely while an update dropped them, and now store them
 with the next `save()` of that instance:

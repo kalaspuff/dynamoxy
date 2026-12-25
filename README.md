@@ -160,12 +160,12 @@ results, error codes and messages, size limits, transaction payload sizes and ta
 
 | | Answers like DynamoDB | Used for |
 | --- | --- | --- |
-| In-memory backend | Every probed fact that is not arbitrary | Your tests, and dynamoxy's |
+| In-memory backend | Nearly every probed fact that is not arbitrary; accepts [a few PartiQL statements](https://github.com/kalaspuff/dynamoxy/issues/584) that DynamoDB refuses | Your tests, and dynamoxy's |
 | [MiniStack](https://pypi.org/project/ministack/) | Most results; accepts some of what DynamoDB refuses (the size limits of transactions and local indexes, changes to a table being created) | dynamoxy's end-to-end tests and CI |
 | [LocalStack](https://www.localstack.cloud/) | Closer than MiniStack (DynamoDB Local inside); its free edition lacks backups and point-in-time recovery | dynamoxy's end-to-end tests, locally |
 
-So a request DynamoDB would refuse fails in your tests on the in-memory backend too, while an
-emulator that accepts a request is no proof that DynamoDB will. Every answer, with the probe that asked it, is
+So a request DynamoDB would refuse fails in your tests on the in-memory backend too, but for those
+statements, while an emulator that accepts a request is no proof that DynamoDB will. Every answer, with the probe that asked it, is
 in [docs/parity](https://github.com/kalaspuff/dynamoxy/blob/main/docs/parity/README.md).
 
 ## How it works
@@ -194,17 +194,17 @@ return DynamoDB JSON):
 
 | | dynamoxy | boto3 | aiobotocore |
 | --- | ---: | ---: | ---: |
-| `GetItem`, one item | 0.11 ms | 0.41 ms | 0.39 ms |
-| `PutItem`, one item | 0.13 ms | 0.41 ms | 0.40 ms |
-| `Query`, 100 items | 0.44 ms | 1.31 ms | 1.32 ms |
+| `GetItem`, one item | 0.11 ms | 0.41 ms | 0.40 ms |
+| `PutItem`, one item | 0.14 ms | 0.42 ms | 0.39 ms |
+| `Query`, 100 items | 0.45 ms | 1.32 ms | 1.30 ms |
 
-- **Cold start** (import and first read): 52 ms, against 101 ms for boto3.
-- **In memory**, a `get()` takes about 10 µs, so large test suites run in seconds.
+- **Cold start** (import and first read): 58 ms, against 115 ms for boto3.
+- **In memory**, a `get()` takes about 11 µs, so large test suites run in seconds.
 
 Why it is fast: signing, HTTP, JSON and retries run in Rust outside the GIL; each model plans its
 encoding once, when the class is created; and features you do not use cost nothing.
 
-Measured with dynamoxy 0.10.0, boto3 1.43, aiobotocore 3.10 on Python 3.14, aarch64 Linux,
+Measured with dynamoxy 0.11.0, boto3 1.43, aiobotocore 3.10 on Python 3.14, aarch64 Linux,
 December 2026. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/dynamoxy/blob/main/scripts/benchmark.py)
 measures it on yours.

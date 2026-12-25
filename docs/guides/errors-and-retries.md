@@ -496,6 +496,9 @@ and the instance is [behind its item](#an-instance-behind-its-item): `save()` is
 applied after another task's `refresh()` or update was answered. That is all it notices. A `save()` of one task
 that is sent together with another write of the instance can still replace what that one stored, as the save of any other writer can. Two `put()` calls that overlap may be applied in either order,
 and no answer says in which: the instance holds what the later call stored, and the table may hold the other one's item.
+After an `update()` or `patch()` of the instance that was cut, two `put()` calls that overlap, or two `save()` calls without a `version()`, can also undo that update,
+though both are answered and the instance still shows it ([#577](https://github.com/kalaspuff/dynamoxy/issues/577)). Await one before the other, or `refresh()` the instance after the cut call. With a `version()`, such
+a `save()` is refused.
 Don't save one instance from two tasks at the same time at all when its `before_save` hooks change it: the hooks of the two calls work on the same values, so a value that a hook
 encrypts can be stored as it is, or a cut `patch()` be undone. Give each task a copy, or load the item anew ([#569](https://github.com/kalaspuff/dynamoxy/issues/569)).
 
@@ -506,6 +509,8 @@ A few more cases are rare, and telling them apart would make every write slower 
 | Without a `version()`, another writer changes a value and changes it back: a `save()` cannot see that it was changed. | A `version()` |
 | Without a `version()`, a copy or pickle of an instance, made after a `save()` or `batch_put()` of it was cut, does not know of that write. A field that is set back to its old value on the copy, and then an `update()` of the copy, leave the cut write's value in the field. | A `version()`, or `refresh()` the copy first |
 | Without a `version()`, a `save()` is refused, though nothing is lost, after three calls of one instance overlapped, or two that changed the same attribute. | `refresh()`, or an instance for each task |
+| A `save()` is refused, though you assigned nothing, after an `update()` of the instance was answered while a `put()` or `save()` of it was under way whose `before_save` hook changes a field, and another writer had changed that field ([#561](https://github.com/kalaspuff/dynamoxy/issues/561)). Nothing is lost. | `refresh()`, or an instance for each task |
+| In a model whose `before_save` and `after_load` hooks change a field, three calls in a row of an instance that was made and never loaded are cut: a `patch()`, an `update()` in a transaction and a `save()`. An `add()` to a field that you assigned is then made, not refused. The stored number is right, but the next answered `update()` can drop the assigned one ([#570](https://github.com/kalaspuff/dynamoxy/issues/570)). | `refresh()` the instance after a cut call, then assign again |
 | Without a `version()`, in a model with `unique` fields, the first `update(token=...)` after a cut `save()` that arrives meanwhile raises `IdempotentParameterMismatchError`. The update was not applied. | `refresh()` the instance after the cut `save()`. After the error too, and then give the update a new token |
 | A codec writes another text each time (it encrypts, say) for a type without `__eq__`: once another writer changed the field, a `save()` after an `update()` is refused, though you assigned nothing. | An `__eq__` of the type that compares the value |
 
@@ -523,8 +528,8 @@ being applied twice, both by the request's idempotency key (an `Idempotency-Key`
   below. It lasts, tells a repeat from another request with the same key, and is what a repeat is
   answered from. It is there exactly when the work was done: a request that was refused (too little money)
   leaves none, and can be sent again with the same key once it can be done. Prefer it for money, orders and queues.
-- **A token**: `token=key` of `update()`, `delete()` and `client.transaction()` (1 to 36 characters;
-  hash a longer key). It needs no item, but holds for 10 minutes, cannot tell another payload, and does not
+- **A token**: `token=key` of `update()`, `delete()` and `client.transaction()` (1 to 36 characters
+  of ASCII; hash another key). It needs no item, but holds for 10 minutes, cannot tell another payload, and does not
   always tell a write that was applied from one that was refused ([below](#a-used-token)). It
   is DynamoDB's `ClientRequestToken`, unique across the account, and names one write or one
   transaction: another write with it is refused with `IdempotentParameterMismatchError`, so give the

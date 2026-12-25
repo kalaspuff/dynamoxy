@@ -126,7 +126,7 @@ values are stored (see `dynamoxy.codecs`):
 | `datetime` | `S`: fixed-width ISO 8601 in UTC (`2026-10-13T08:48:47.966937+00:00`), so text order is time order. Naive datetimes are rejected. Formats: see "Timestamp formats" below. |
 | `date` | `S` (`YYYY-MM-DD`) |
 | `timedelta` | `N` (seconds) |
-| `Enum`, `Literal[...]` | the member value |
+| `Enum`, `Literal[...]` | the member value (`set()` an `IntEnum` field: `add()` can store a number that is no member and does not read) |
 | `list[X]`, `tuple[X, ...]` | `L` |
 | `set[X]`, `frozenset[X]` | `SS` / `NS` / `BS` (empty sets are not stored, and read back empty) |
 | `dict[str, X]` | `M` |
@@ -429,6 +429,9 @@ To store an existing pydantic model without changing it, subclass it together wi
 (`class ContactRecord(Contact, dynamoxy.PydanticModel, table="contacts")` with
 `contact_id: Annotated[str, dynamoxy.PartitionKey()]`). Fields, defaults and validators are
 inherited.
+
+An update of a part of a value cannot check the field's own bounds: `add(-3)` below `ge=0`, or `append()` past `max_length`, is applied, and a
+`PydanticModel` then cannot read the item at all (`ItemDecodeError`). Always give it the rule as a condition: `condition=attr(Stock.available) >= 3`.
 
 ## 4. Reading
 
@@ -1440,7 +1443,7 @@ else:
 assert (await Account.get_or_raise(client, Account.account_id.eq("a1"))).balance == 90
 -->
 
-For a write that needs no record, pass the key as `token=` (1 to 36 characters) to `update()`,
+For a write that needs no record, pass the key as `token=` (1 to 36 ASCII characters) to `update()`,
 `delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
 write units). It holds for 10 minutes only, and the same key with another amount returns the
 first result rather than an error. A token names one write (`f"{key}:debit"` for a second one).
@@ -1665,7 +1668,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   repeat raises `VersionConflictError`, which does not say whether the first attempt was applied. An `update()` by key always needs the token.
 - Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
   made again, and none that another task's answer or `refresh()` brought into the instance meanwhile. Write by key with a `token=`, or make one `update()`.
-  Two overlapping `put()` calls may be applied in either order. Give each task an instance of its own.
+  Two overlapping `put()` calls may be applied in either order, and (as two `save()` calls without a `version()`) can undo an `update()` of the instance that was cut before. Give each task an instance of its own.
   Never save one instance from two tasks at the same time when its `before_save` hooks change it (they may store a value unencrypted): give each task a copy, or load it anew. Nor assign to it while an async `before_save` hook of any of its writes waits: the value can be lost.
 - One instance that `save()` would refuse refuses its whole `batch_put()`, before anything is sent. A type whose codec writes another text each time needs an `__eq__`.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
