@@ -230,6 +230,15 @@ class BackupDescriptionDict(BackupDetailsDict):
     table_id: str | None
     key_schema: KeySchemaTuple | None
     item_count: int | None
+    billing_mode: str | None
+    global_secondary_indexes: list[BackupIndexDict]
+
+class BackupIndexDict(TypedDict):
+    index_name: str
+    key_schema: KeySchemaTuple
+    projection: ProjectionTuple
+    provisioned_throughput: Throughput | None
+    on_demand_throughput: OnDemand | None
 
 class BackupSummaryDict(BackupDetailsDict):
     table_name: str
@@ -556,6 +565,7 @@ class CoreClient:
         *,
         billing_mode: str | None = None,
         provisioned_throughput: Throughput | None = None,
+        global_secondary_indexes: list[dict[str, Any]] | None = None,
         sse_specification: tuple[bool, str | None, str | None] | None = None,
     ) -> Awaitable[tuple[TableDescriptionDict, Stats]]: ...
     def restore_table_to_point_in_time(
@@ -567,6 +577,7 @@ class CoreClient:
         restore_date_time: float | None = None,
         billing_mode: str | None = None,
         provisioned_throughput: Throughput | None = None,
+        global_secondary_indexes: list[dict[str, Any]] | None = None,
         sse_specification: tuple[bool, str | None, str | None] | None = None,
     ) -> Awaitable[tuple[TableDescriptionDict, Stats]]: ...
     def set_event_filter(self, kinds: list[str]) -> None: ...

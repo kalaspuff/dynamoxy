@@ -772,7 +772,10 @@ async fn backups() {
         "TableName": "t", "TableArn": "arn:t", "TableId": "id", "KeySchema": keys_json("p", "s"), "ItemCount": 22,
         "TableCreationDateTime": 1.5, "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 2},
     });
-    let answer = json!({"BackupDescription": {"BackupDetails": details_json(), "SourceTableDetails": source}});
+    let features = json!({"GlobalSecondaryIndexes": [global_json()]});
+    let answer = json!({"BackupDescription": {
+        "BackupDetails": details_json(), "SourceTableDetails": source, "SourceTableFeatureDetails": features,
+    }});
     let expected = BackupDescription {
         details: details(),
         table_name: "t".into(),
@@ -780,7 +783,22 @@ async fn backups() {
         table_id: Some("id".into()),
         key_schema: Some(keys("p", Some("s"))),
         item_count: Some(22),
+        billing_mode: Some(BillingMode::Provisioned), // no BillingMode, but a capacity
+        global_secondary_indexes: vec![global()],
     };
+    // An on-demand table: 0/0 is no capacity.
+    let none = json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0});
+    let mut on_demand = answer.clone();
+    let description = &mut on_demand["BackupDescription"];
+    description["SourceTableDetails"]["BillingMode"] = "PAY_PER_REQUEST".into();
+    description["SourceTableDetails"]["ProvisionedThroughput"] = none.clone();
+    description["SourceTableFeatureDetails"]["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"] = none;
+    let (backend, _) = answering(on_demand).await;
+    let described = backend.describe_backup("arn:b").await.unwrap();
+    assert_eq!(described.billing_mode, Some(BillingMode::PayPerRequest));
+    let index = GlobalSecondaryIndex { provisioned_throughput: None, ..global() };
+    assert_eq!(described.global_secondary_indexes, [index]);
+
     let (backend, canned) = answering(answer.clone()).await;
     assert_eq!(backend.describe_backup("arn:b").await.unwrap(), expected);
     assert_sent(&canned, "DescribeBackup", json!({"BackupArn": "arn:b"}));
@@ -850,11 +868,13 @@ async fn point_in_time_recovery_and_restores() {
     let overrides = || RestoreOverrides {
         billing_mode: Some(BillingMode::Provisioned),
         provisioned_throughput: Some(throughput(1, 2)),
+        global_secondary_indexes: Some(vec![global()]),
         sse_specification: Some(sse()),
     };
     let common = json!({
         "TargetTableName": "restored", "BillingModeOverride": "PROVISIONED",
         "ProvisionedThroughputOverride": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 2},
+        "GlobalSecondaryIndexOverride": [global_json()],
         "SSESpecificationOverride": {"Enabled": true, "SSEType": "KMS", "KMSMasterKeyId": "key"},
     });
     let (backend, canned) = answering(json!({"TableDescription": table_json()})).await;

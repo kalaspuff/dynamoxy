@@ -1374,6 +1374,50 @@ async fn an_on_demand_table_restored_as_provisioned_needs_capacity_for_all_of_it
     assert_eq!(message(&error), format!("{missing} for index by_status"));
     let restored = restore(&plain, capacity).await.unwrap();
     assert_eq!((restored.billing_mode, restored.provisioned_throughput), (BillingMode::Provisioned, capacity));
+
+    // With a capacity for the index it is restored, items and entries included.
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("status", s("open"))])).await;
+    let with_index = backend.create_backup("items", "with-item").await.unwrap().backup_arn;
+    let described = backend.describe_backup(&with_index).await.unwrap();
+    assert_eq!(described.billing_mode, Some(BillingMode::PayPerRequest));
+    let [index] = described.global_secondary_indexes.as_slice() else { panic!("one global index") };
+    assert_eq!((index.index_name.as_str(), index.provisioned_throughput), ("by_status", None));
+    let restore = |target: &str, indexes: Vec<GlobalSecondaryIndex>, billing_mode| {
+        backend.restore_table_from_backup(RestoreTableFromBackupInput {
+            target_table_name: target.to_owned(),
+            backup_arn: with_index.clone(),
+            overrides: RestoreOverrides {
+                billing_mode: Some(billing_mode),
+                provisioned_throughput: capacity.filter(|_| billing_mode == BillingMode::Provisioned),
+                global_secondary_indexes: Some(indexes),
+                ..RestoreOverrides::default()
+            },
+        })
+    };
+    let own = Some(ProvisionedThroughput { read_capacity_units: 7, write_capacity_units: 3 });
+    let given = GlobalSecondaryIndex { provisioned_throughput: own, ..index.clone() };
+    let copy = restore("copy", vec![given.clone()], BillingMode::Provisioned).await.unwrap();
+    assert_eq!(copy.provisioned_throughput, capacity);
+    assert_eq!(copy.global_secondary_indexes[0].provisioned_throughput, own);
+    assert_eq!(copy.global_secondary_indexes[0].item_count, 1);
+    let error = restore("bare", vec![index.clone()], BillingMode::Provisioned).await.unwrap_err();
+    assert_eq!(message(&error), format!("{missing} for index by_status"));
+
+    // An index that is not named is left out, and one that the source lacks is refused.
+    let without = restore("without", vec![], BillingMode::PayPerRequest).await.unwrap();
+    assert!(without.global_secondary_indexes.is_empty());
+    assert!(!without.attribute_definitions.iter().any(|definition| definition.name == "status"));
+    for other in [
+        GlobalSecondaryIndex { index_name: "other".into(), ..given.clone() },
+        GlobalSecondaryIndex { key_schema: keys("pk", None), ..given.clone() },
+        GlobalSecondaryIndex {
+            projection: Projection { projection_type: ProjectionType::KeysOnly, non_key_attributes: vec![] },
+            ..given
+        },
+    ] {
+        let error = restore("other", vec![other], BillingMode::Provisioned).await.unwrap_err();
+        assert!(message(&error).starts_with("GlobalSecondaryIndexOverride does not match"), "{error}");
+    }
 }
 
 #[tokio::test]

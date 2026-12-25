@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 
 import dynamoxy
 from dynamoxy import _core
+from dynamoxy.table import definitions_for
 from tests import stored_items
 from tests.stored_items import Color, Everything, Order
 
@@ -37,8 +39,9 @@ def stored(request: pytest.FixtureRequest) -> dict[str, Any]:
 
 @pytest.fixture
 async def shop(client: dynamoxy.Client, stored: dict[str, Any]) -> dynamoxy.Client:
-    """A client whose tables hold a release's items."""
-    await client.create_tables(*stored_items.MODELS)
+    """A client whose tables hold a release's items, without Time to Live: some expired, and MiniStack deletes those."""
+    for definition in definitions_for(stored_items.MODELS):
+        await client.table(definition.name).create_from(replace(definition, ttl_attribute=None))
     for table, items in stored["tables"].items():
         await client.table(table).batch_write(puts=[_core.from_wire(item) for item in items])
     return client

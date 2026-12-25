@@ -1358,7 +1358,7 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
 
 
 async def test_ttl_attribute_is_epoch_seconds(client: dynamoxy.Client, events: dynamoxy.Repository[Event]) -> None:
-    moment = datetime(2030, 1, 1, tzinfo=UTC)
+    moment = datetime(2066, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="t", seq=1, kind="k", expires_at=moment))
     raw = await client.table("events").get(Event.key(Event.stream.eq("t"), Event.seq.eq(1)))
     assert raw is not None
@@ -1687,7 +1687,7 @@ class Pass(Model, table="passes"):
 async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> None:
     await client.create_tables(Pass)
     passes = client.model(Pass)
-    start = datetime(2026, 1, 1, tzinfo=UTC)
+    start = datetime(2066, 1, 1, tzinfo=UTC)  # not expired: MiniStack deletes items that are
     created = await Pass.create(client, pass_id="p1", starts_at=start)
     assert (created.expires_at, created.label) == (start + timedelta(days=60), "pass p1")
     stored = await passes.table.get({"pass_id": "p1"})
@@ -1695,7 +1695,7 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
     assert stored["expires_at"] == int((start + timedelta(days=60)).timestamp()), "a TTL in epoch seconds"
     # An item written before the field existed computes it from its stored values, also when an
     # update refreshes an instance from the item it returns.
-    await passes.table.put({"pass_id": "p2", "starts_at": "2026-01-01T00:00:00.000000+00:00", "holder": "ada"})
+    await passes.table.put({"pass_id": "p2", "starts_at": "2066-01-01T00:00:00.000000+00:00", "holder": "ada"})
     old = await passes.get_or_raise(Pass.pass_id.eq("p2"))
     assert (old.label, old.expires_at) == ("pass p2", None), "a missing TTL attribute is no expiry"
     renamed = await passes.update(old, Pass.holder.set("bob"))
@@ -1706,12 +1706,12 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
     assert (made.label, made.expires_at) == ("pass p3", None)
     # A factory that reads a value the upsert does not know leaves the attribute to the reads.
     late = await passes.update(Pass.key(Pass.pass_id.eq("p4")), Pass.starts_at.set_if_not_exists(start), upsert=True)
-    assert (late.starts_at, late.year, late.label) == (start, "2026", "pass p4"), "read from the stored starts_at"
+    assert (late.starts_at, late.year, late.label) == (start, "2066", "pass p4"), "read from the stored starts_at"
     late_item = await passes.table.get({"pass_id": "p4"})
     assert late_item is not None
     assert "year" not in late_item, "the upsert did not know starts_at"
     assert late_item["label"] == "pass p4", "label knew its values"
-    assert (await passes.get_or_raise(Pass.pass_id.eq("p4"))).year == "2026"
+    assert (await passes.get_or_raise(Pass.pass_id.eq("p4"))).year == "2066"
     with pytest.raises(ValueError, match="nothing sets the required field"):
         await passes.update(Pass.key(Pass.pass_id.eq("p5")), Pass.holder.set("cy"), upsert=True)
 
@@ -1738,11 +1738,11 @@ class Lease(Model, table="leases"):
 async def test_a_ttl_field_declared_without_none_keeps_items_expiring(client: dynamoxy.Client) -> None:
     await client.create_tables(Stay, Lease)
     stays, leases = client.model(Stay), client.model(Lease)
-    start = datetime(2026, 11, 1, tzinfo=UTC)
+    start = datetime(2066, 11, 1, tzinfo=UTC)  # not expired: MiniStack deletes items that are
     expiry = int((start + timedelta(days=60)).timestamp())
     # An item without the attribute (written by an older version, or by another writer) reads the
     # default from its stored values, and the next write stores it: the item expires.
-    await stays.table.put({"stay_id": "s1", "starts_at": "2026-11-01T00:00:00.000000+00:00"})
+    await stays.table.put({"stay_id": "s1", "starts_at": "2066-11-01T00:00:00.000000+00:00"})
     old = await stays.get_or_raise(Stay.stay_id.eq("s1"))
     assert old.expires_at == start + timedelta(days=60)
     await old.save()
@@ -2137,7 +2137,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client) -> None
     assert [(item.count, item.note) for item in await by_group.hydrate().all()] == [(42, "important")]
     assert await by_group.project("counter_id").all() == [{"counter_id": "c1"}]
     events = client.model(Event)
-    expires = datetime(2030, 1, 1, tzinfo=UTC)
+    expires = datetime(2066, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="x", seq=1, kind="k", payload={"a": 1}, expires_at=expires))
     local = await events.query(Event.stream.eq("x"), index="by_kind_local").all()
     projected = await events.query(Event.stream.eq("x"), index="by_kind_local").project("kind", "expires_at").all()
@@ -2432,7 +2432,7 @@ class PydanticExpiring(dynamoxy.PydanticModel, table="pydantic-expiring-357", da
 
 async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client) -> None:
     await client.create_tables(Expiring, PydanticExpiring)
-    when = datetime(2030, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
+    when = datetime(2066, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
     item = Expiring(item_id="e1", expires_at=when, seen_ms=when)
     assert item.expires_at == when.replace(microsecond=0), "rounded down when validated"
     assert item.seen_ms == when.replace(microsecond=987000)

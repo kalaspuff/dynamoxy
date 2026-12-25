@@ -368,13 +368,25 @@ fn statement_to_sdk(statement: ParameterizedStatement) -> Result<sdk::Parameteri
         .map_err(build_error)
 }
 
-fn restore_settings(
-    overrides: &RestoreOverrides,
-) -> Result<(Option<sdk::ProvisionedThroughput>, Option<sdk::SseSpecification>)> {
-    Ok((
-        overrides.provisioned_throughput.as_ref().map(convert::throughput_to_sdk).transpose()?,
-        overrides.sse_specification.as_ref().map(convert::sse_to_sdk),
-    ))
+/// The settings of a restore for the SDK.
+struct RestoreSettings {
+    billing_mode: Option<sdk::BillingMode>,
+    throughput: Option<sdk::ProvisionedThroughput>,
+    global_indexes: Option<Vec<sdk::GlobalSecondaryIndex>>,
+    sse: Option<sdk::SseSpecification>,
+}
+
+fn restore_settings(overrides: &RestoreOverrides) -> Result<RestoreSettings> {
+    Ok(RestoreSettings {
+        billing_mode: overrides.billing_mode.map(|mode| sdk::BillingMode::from(mode.as_str())),
+        throughput: overrides.provisioned_throughput.as_ref().map(convert::throughput_to_sdk).transpose()?,
+        global_indexes: overrides
+            .global_secondary_indexes
+            .as_ref()
+            .map(|indexes| indexes.iter().map(convert::global_index_to_sdk).collect())
+            .transpose()?,
+        sse: overrides.sse_specification.as_ref().map(convert::sse_to_sdk),
+    })
 }
 
 fn ttl_description(status: Option<&sdk::TimeToLiveStatus>, attribute: Option<&str>) -> TimeToLiveDescription {
@@ -835,22 +847,8 @@ impl Backend for AwsBackend {
     }
 
     async fn create_table(&self, input: CreateTableInput) -> Result<TableDescription> {
-        let globals = input
-            .global_secondary_indexes
-            .iter()
-            .map(|index| {
-                sdk::GlobalSecondaryIndex::builder()
-                    .index_name(&index.index_name)
-                    .set_key_schema(Some(convert::key_schema_to_sdk(&index.key_schema)?))
-                    .projection(convert::projection_to_sdk(&index.projection))
-                    .set_provisioned_throughput(
-                        index.provisioned_throughput.as_ref().map(convert::throughput_to_sdk).transpose()?,
-                    )
-                    .set_on_demand_throughput(index.on_demand_throughput.as_ref().map(convert::on_demand_to_sdk))
-                    .build()
-                    .map_err(build_error)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let globals =
+            input.global_secondary_indexes.iter().map(convert::global_index_to_sdk).collect::<Result<Vec<_>>>()?;
         let locals = input
             .local_secondary_indexes
             .iter()
@@ -1204,15 +1202,16 @@ impl Backend for AwsBackend {
     }
 
     async fn restore_table_from_backup(&self, input: RestoreTableFromBackupInput) -> Result<TableDescription> {
-        let (throughput, sse) = restore_settings(&input.overrides)?;
+        let settings = restore_settings(&input.overrides)?;
         let output = self
             .client
             .restore_table_from_backup()
             .target_table_name(input.target_table_name)
             .backup_arn(input.backup_arn)
-            .set_billing_mode_override(input.overrides.billing_mode.map(|mode| sdk::BillingMode::from(mode.as_str())))
-            .set_provisioned_throughput_override(throughput)
-            .set_sse_specification_override(sse)
+            .set_billing_mode_override(settings.billing_mode)
+            .set_provisioned_throughput_override(settings.throughput)
+            .set_global_secondary_index_override(settings.global_indexes)
+            .set_sse_specification_override(settings.sse)
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "RestoreTableFromBackup", error, no_extra))?;
@@ -1223,7 +1222,7 @@ impl Backend for AwsBackend {
     }
 
     async fn restore_table_to_point_in_time(&self, input: RestoreTableToPointInTimeInput) -> Result<TableDescription> {
-        let (throughput, sse) = restore_settings(&input.overrides)?;
+        let settings = restore_settings(&input.overrides)?;
         let output = self
             .client
             .restore_table_to_point_in_time()
@@ -1231,9 +1230,10 @@ impl Backend for AwsBackend {
             .target_table_name(input.target_table_name)
             .use_latest_restorable_time(input.use_latest_restorable_time)
             .set_restore_date_time(input.restore_date_time.map(DateTime::from_secs_f64))
-            .set_billing_mode_override(input.overrides.billing_mode.map(|mode| sdk::BillingMode::from(mode.as_str())))
-            .set_provisioned_throughput_override(throughput)
-            .set_sse_specification_override(sse)
+            .set_billing_mode_override(settings.billing_mode)
+            .set_provisioned_throughput_override(settings.throughput)
+            .set_global_secondary_index_override(settings.global_indexes)
+            .set_sse_specification_override(settings.sse)
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "RestoreTableToPointInTime", error, no_extra))?;
