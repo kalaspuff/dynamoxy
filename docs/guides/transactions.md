@@ -97,8 +97,8 @@ read: the version proves that nobody wrote the item in between. Other updated in
 models without a version, or never loaded) read their item after the commit, one consistent
 `GetItem` each, since other clients may have written it between your read and the commit: the
 instance then holds what is stored, and a later `save()` of a versioned one cannot replace
-values it never saw. The commit succeeded either way, so `commit()` does not raise for this: if
-that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
+values it never saw. The commit succeeded either way, so `commit()` does not raise for this (but for an item that does not decode, an
+`ItemDecodeError` that says that the update was applied): if that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
 loaded. After a read that failed it holds values from before the commit, so that `save()`, `put()`, a batch
 put, or a put or save in another transaction raises `ConditionalCheckFailedError`, or
 `VersionConflictError` for a model with a version, until you `refresh()` it
@@ -108,7 +108,7 @@ Every instance is updated before the first `after_*` hook runs. When the commit 
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
 all the same: an instance whose read was cut forgets its stored copy, and so do the ones after
 it, which are not read; the `after_*` hooks that had not run yet do not run. The writes stay
-pending on their instances, so that the same `update()` made again is not applied twice. A commit cancelled
+pending on their instances, so that the same `update()` made again is not applied twice (a model with `write_ids=False` cannot tell). A commit cancelled
 (or failing in a `before_*` hook) while it plans, before it sends its request, can be committed
 again: nothing was written. One cancelled later (waiting for a connection slot, or after its
 request left) raises "committed already": commit a new transaction, with the same `token=` to
@@ -216,7 +216,8 @@ so that a repeat stays the same request) rather than replace what the update did
   transactional read of more than 4 MB: "Payload in response is too large."), and each item at
   most once per transaction. Guard items count: two steps that take one unique value, or free a
   value another step takes, write its guard item twice. `commit()` refuses such a transaction
-  before any request, with a `ValidationError` naming the steps and the item; split it in two.
+  before the write, with a `ValidationError` naming the steps and the item (DynamoDB refuses two raw steps on one
+  item, naming none); split it in two.
 - `commit()` plans the steps one after the other, and reads the item of each `delete()` or `update()` by key that may
   change a unique value: a transaction over 100 operations is refused only once it is planned, one of more than 200 steps before the
   first hook and read. Bound a list of ids that a client sends before you add a step for each.

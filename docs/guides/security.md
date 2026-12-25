@@ -9,7 +9,7 @@ application must do. To report a vulnerability, see
 
 | Who | Controls | dynamoxy's position |
 | --- | --- | --- |
-| API clients | Request data that becomes key values, field values, values in `where()`, `filter()` and update actions, PartiQL parameters, and cursors they hand back | Untrusted input: validated, never written into expressions, and refused before any request when it cannot be right |
+| API clients | Request data that becomes key values, field values, values in `where()`, `filter()` and update actions, PartiQL parameters, and cursors they hand back | Untrusted input: validated, and never written into expressions |
 | The application's developers | Model definitions (field names, `attribute_name=`, templates, entities, indexes), expression text given to `dynamoxy.condition()`, PartiQL statements, the client's configuration and credentials | Trusted: dynamoxy checks them for mistakes, not for malice |
 | Whoever reads logs, traces and error reports | Event records, log lines, span attributes and statuses, exception messages | Should learn operations, tables, counts and error codes, never item contents or key values |
 | The AWS account | IAM policies, tables, backups, streams, exports | Holds everything dynamoxy stores, guard items of unique values included |
@@ -30,14 +30,14 @@ send and expensive to handle), or code that runs in the build of the wheels (the
 - **Validation before I/O.** Model values are validated as the constructor does, and key values a
   field refuses raise `ValidationError` before any request. Numbers outside DynamoDB's range are
   refused before anything writes their digits out, nesting deeper than 32 levels before any
-  request, expressions over DynamoDB's size and operator limits before they are sent.
+  request. DynamoDB refuses keys and expressions over its size and operator limits (`ValidationError`).
 - **Unique values hold.** Guard items share the model's table under `_unique#...` partition keys;
   model writes refuse a partition key value with that prefix (`ValidationError`), and reads find
   nothing at a guard's key, so no read or write of a model tells whether a value is taken or
   changes a guard ([ADR 0032](../adr/0032-writes-refuse-keys-of-guard-items.md)).
 - **Cursors are checked.** `after()` refuses, with `InvalidCursorError` before any request, a
   cursor longer than any key needs, one that does not decode, one of another partition, one whose
-  key is outside the query's sort key condition (another entity's listing of the partition), and
+  key is outside the query's sort key condition (another entity's listing of the partition; model reads, DynamoDB refuses it in dict-level ones), and
   (model reads) one without the key attributes of the query. With `Client(cursor_secret=...)` cursors are
   sealed: encrypted and authenticated, bound to the operation (query or scan) and the query's
   table, index and partition (and a sort key value its key condition fixes)
@@ -108,7 +108,8 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
 - **Say which fields a request may change.** `users.patch(key, body, fields=[User.name, User.nickname])`
   refuses the others, and in any case keys, automatic, derived and immutable fields, unknown names, and
   values that the model's validators refuse for the item as stored.
-  `save()` of an instance whose attributes were set in a loop over the body checks none of that
+  `save()` of an instance whose attributes were set in a loop over the body refuses a changed key or immutable field and
+  invalid values only: it stores any other field the body names
   ([partial updates](writing-data.md#partial-updates-from-a-dict)).
 - **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a
   query string can name any stored attribute (`_wid`, another entity's data), and a filter on it
@@ -155,7 +156,8 @@ assert await list_articles("a1", ["title"]) == []
 - **Key template values hold no separator.** A text value, or a list or map with text, that holds the template's separator (`#`)
   could render another item's key (`order_id="5#LINE#1"`, the key of a line of order 5): dynamoxy
   refuses such text values with `ValidationError` before any request, and refuses values of a key
-  field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
+  field itself (`Order.sk.eq(...)`) without the template's form. Such a value is taken as stored, separators included, and
+  may name another entity's item: give the fields (`Order.order_id.eq(...)`) what comes from requests, not the key. A template that must take them
   names the field in `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
   Ids that people choose freely, such as a tenant's name, need [an encoded form](patterns.md#multi-tenancy) there.
 - **A key says its values.** A template that can give two sets of values one key (`"T{tenant_id}U{user_id}"`) raises `TypeError` when the
@@ -174,7 +176,7 @@ assert await list_articles("a1", ["title"]) == []
 - **Send nothing in clear text.** Use `http://` endpoints only for local emulators; proxies from
   `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured, as the AWS SDKs do.
 - **Map errors to answers.** `ValidationError` (`InvalidCursorError` included) is invalid input
-  (400 or 422), whichever operation the value reached: a single write, a transaction, a batch or
-  a PartiQL statement; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
+  (400 or 422), in a single write, a transaction, a batch or a PartiQL statement. What only DynamoDB refuses (a key over
+  2,048 bytes) raises `TransactionCanceledError` from a transaction (which a write that sets a `unique` value is) and `UnprocessedItemsError` from a batch; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
   stored item that does not fit its model, 500; `WriteOutcomeUnknownError` 504 (the write may have been
   applied), `AfterHookError` 500 (it was applied, its hook failed), and others 503 when `.retryable`. Do not return `str(error)` of other errors to clients.

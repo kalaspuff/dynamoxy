@@ -73,8 +73,8 @@ mutable state dynamoxy keeps on purpose), and raise `RuntimeError` before any I/
 ([ADR 0029](adr/0029-a-default-client-for-model-calls.md),
 [ADR 0043](adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
 
-1. **Python, `repository.py`**: validate the instance (`ModelSchema.validate`: codecs,
-   constraints, validators), run `before_*` hooks (model methods, then client hooks), compute
+1. **Python, `repository.py`**: run `before_*` hooks (model methods, then client hooks), validate the
+   instance (`ModelSchema.validate`: codecs, constraints, validators), compute
    automatic fields (`created_at`, `updated_at`, `version`) and derived (templated) attributes.
    A write of a loaded instance refuses a changed key or immutable value, and keeps the
    attributes of the stored item that no field declares. Updates render derived attributes from
@@ -112,8 +112,8 @@ mutable state dynamoxy keeps on purpose), and raise `RuntimeError` before any I/
    when the attempts run out, or a refusal that says nothing about that attempt (credentials, a missing
    table, a limit: `answers_nothing`, [ADR 0055](adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)), is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
    settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
-   own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
-   again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
+   own table exists, is gone, shows the change), and `CreateBackup` and restores are not sent
+   again after an attempt that may have been applied. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
 7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend. Credentials of the
    chain come from `aws/credentials.rs`, in place of the SDK's cache: a call starts their renewal well before they
    expire and does not wait for it, one detached task loads them for all calls, and there is no timer
@@ -121,10 +121,9 @@ mutable state dynamoxy keeps on purpose), and raise `RuntimeError` before any I/
    and says what its failures mean.
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the
-   instance (assign the returned item, record it and the repository in its `ModelState`), run
-   `after_*` hooks (a dynamoxy error of one is an `AfterHookError`: the write was applied,
-   [ADR 0054](adr/0054-an-after-hooks-error-is-not-the-writes.md)), deliver buffered events, record the `OperationRecord` (collectors,
-   OpenTelemetry metrics).
+   instance (assign the returned item, record it and the repository in its `ModelState`), deliver buffered events,
+   record the `OperationRecord` (collectors, OpenTelemetry metrics), run `after_*` hooks (a dynamoxy error of one is an
+   `AfterHookError`: the write was applied, [ADR 0054](adr/0054-an-after-hooks-error-is-not-the-writes.md)).
 
 ### What an instance holds
 
@@ -171,7 +170,7 @@ pickles drop the repository.
 
 Operations are registered without I/O. `commit()` plans each one with the same `_plan_*`
 functions as the repository (so hooks, validation, guards and versions behave identically),
-refuses two operations on one item (a guard item included) before any request, checks the
+refuses two operations on one item (a guard item included) before the transaction is sent, checks the
 100-operation limit, and sends one `TransactWriteItems` with an idempotency token (reused by the
 core's retries). An application's token that a canceled transaction used up is sent as one derived from it
 (`_tokens.py`, [ADR 0056](adr/0056-what-a-used-token-says.md)). On cancellation, each reason is mapped back to the operation that produced it and
@@ -180,7 +179,7 @@ commit checked is refreshed by evaluating the update on the item as loaded with 
 evaluator (`_core._apply_update`), without an extra read: the item was the one loaded. Any other
 updated instance (unversioned, or never loaded, whose item another writer may have changed since)
 is read as stored now; if that read fails or finds nothing, the instance forgets its stored copy.
-The transaction was applied, so none of this makes `commit()` raise.
+The transaction was applied, so a failed read does not make `commit()` raise (an item read back that does not load does).
 
 ### A query (`repository.query(...)`)
 
@@ -235,14 +234,14 @@ the delete as pending when the call raises, so that the same call again finds it
 ### An edit: read, change, save (`_editing.Edit`)
 
 `rewrite()`, for each item, and `patch()`, for a model with rules or hooks of the whole item, share one loop
-([ADR 0057](adr/0057-edits-write-what-changed.md)). `Edit.run()` gives the item as stored to a function, puts a `Basis`
-(that item) into the state of the instance it returns, and calls the public `Repository.save()`. While the basis is
-open, `Repository._plan_put()`, alone or in a transaction, plans with `_plan_changes()`: the item is prepared as for every `save()`, and
-`render()` makes an `UpdateItem` of the attributes that differ from the basis, on condition that the stored item is
+([ADR 0057](adr/0057-edits-write-what-changed.md)). `Edit.run()` gives the item as stored to a function, and
+calls the public `Repository.save()` of the instance it returns with the condition `Unchanged`, which holds that item. For
+it `Repository._plan_put()`, alone or in a transaction, plans with `_plan_changes()`: the item is prepared as for every `save()`, and
+`render()` makes an `UpdateItem` of the attributes that differ from that item, on condition that the stored item is
 `unchanged()`, which compares the write id, what is written, the fields and the other attributes (100 at most). Nothing is sent when
 nothing differs; changes that do not fit into an expression become a put on the same condition. A failed condition reads the
 item again (consistently) and starts over; one that finds the item as it was read is the caller's condition, and is raised.
-`Basis.written` tells an error that came after the write from the write's own.
+`Unchanged.written` tells an error that came after the write from the write's own.
 
 ### A partial update (`repository.patch(target, values)`, `dynamoxy.changes(instance)`)
 
@@ -260,9 +259,9 @@ in place show.
 ### Events
 
 The core records events in a bounded buffer (`events.rs`) only for kinds the Python layer
-enabled (`set_event_filter`: what logging and hooks want). Python drains the buffer
+enabled (`set_event_filter`: what the `LoggingConfig` and hooks want). Python drains the buffer
 synchronously after every call and in the event pump task (which waits for a signal, then
-drains), and routes events to loggers and hooks (`events.py`). Rust threads never call Python.
+drains), and routes events to loggers and hooks (`events.py`). Rust threads run no Python code.
 
 ## Invariants
 
@@ -270,9 +269,9 @@ These are relied upon across layers; tests cover each of them.
 
 1. **Fail fast before I/O.** Model validation, key rendering, expression building, limits
    (100 transaction operations, 25/100 batch requests, 100 `IN` values) and option combinations
-   are checked locally, with messages that say what to change.
+   are checked locally, with messages that say what to change (PartiQL's statements and their number by DynamoDB).
 2. **No hidden I/O on import or construction.** Importing does nothing; a `Client` connects on
-   first use or in `async with`. `pydantic` and `opentelemetry` are imported only when used.
+   first use or in `async with`. `pydantic` is imported only when used, and `opentelemetry` by the first `Client`.
 3. **Everything is bounded.** The event buffer (`event_buffer`), batch concurrency
    (`batch_concurrency`), unprocessed-item rounds (`batch_max_rounds`), retries
    (`RetryPolicy`: attempts, `total_timeout`, the retry `budget`) and requests in flight and
@@ -280,13 +279,14 @@ These are relied upon across layers; tests cover each of them.
    `batch.incomplete`, `request.gave_up`, `UnprocessedItemsError`), never silent.
 4. **Nothing is silently dropped.** Every batch item ends written or reported in
    `UnprocessedItemsError.unprocessed`, also when a chunk's request fails (a batch never fails
-   as a whole while some of its chunks were written); every failed call raises with its attempts and duration;
-   every transaction cancellation explains each operation. Retries never apply a write twice,
-   and never report a failure that an earlier attempt of the same call may have caused.
+   as a whole while some of its chunks were written); every failed request raises with its attempts and duration;
+   every transaction cancellation explains each operation. Retries never apply a write twice
+   that would then have another effect (they store the same values again, also over another writer's write made in
+   between), and never report a failure that an earlier attempt of the same call may have caused.
 5. **Values never appear in expressions.** All user values travel as expression attribute
    values and all names as placeholders, so reserved words and injection are non-issues.
 6. **Unique guards stay consistent.** Every write that sets, changes or removes a unique value,
-   and every delete, updates the item and its guard items in one transaction. Batch writes of
+   and every delete of an item that has one, updates the item and its guard items in one transaction. Batch writes of
    such models are refused.
 7. **Optimistic locking is checked on every write of a loaded versioned instance** (`save`,
    `update`, `delete`, in repositories and transactions alike). One loaded from an item that has
@@ -295,9 +295,9 @@ These are relied upon across layers; tests cover each of them.
    error codes and capacity; integration tests run every scenario on both it and MiniStack
    (Python) and the Rust parity scenarios run on both (`tests/emulator.rs`).
 9. **Events are cheap when unused.** A disabled kind costs one atomic load in Rust; Python
-   builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
+   builds one of its own only when logging or a hook wants it (`EventDispatcher.wants`).
 10. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime, and
-    clients created before the fork refuse to work in the child.
+    clients used before the fork refuse to work in the child.
 11. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/unit/test_lifecycle.py`).
 12. **Instances know where they are stored.** Every read and write through a repository
@@ -309,12 +309,12 @@ These are relied upon across layers; tests cover each of them.
     that needs an ADR, a migration path and a changelog entry.
 14. **Secrets and payloads are never logged.** Events carry operation names, table names,
     counts, codes and durations; `Credentials` hide secrets in `repr`; spans record expressions
-    only on request and never values. Error messages name models, fields and types, never keys
+    only on request (the names of a projection always) and never values. Error messages name models, fields and types, never keys
     or values: errors carry those as attributes (`.key`, `.value`, `.item`, `FieldError.value`).
 15. **Cancellation is safe at every await.** A cancelled call raises its cancellation (never
     swallows it: `asyncio.timeout()` and `TaskGroup` depend on it) and leaves no task, slot,
-    lock or scope behind. Instances change only once their write is known to be applied, and
-    every instance of an applied write is final before the first await after it (`after_*`
+    lock or scope behind. Beyond what `before_*` hooks assign (a refused `save()` or `put()` puts it back), instances change only once their write is known to be applied, and
+    every instance of an applied write is final, or has forgotten its stored copy, before the first await after it (`after_*`
     hooks, read-backs: `_WritePlan.apply` before `.after`). What is not sent yet can be sent
     again (`commit()`, batch writers requeue). `tests/integration/test_cancellation.py` cancels
     the operations at their await points.
@@ -324,7 +324,7 @@ These are relied upon across layers; tests cover each of them.
 - **One Tokio multi-thread runtime per process** (`runtime.rs`), created lazily, reset after
   `fork()`, shut down at exit. Every awaitable from `_core` runs there and resolves on the asyncio
   loop that awaited it ([ADR 0010](adr/0010-asyncio-bridge.md)).
-- **The asyncio bridge** (`runtime.rs`): runtime threads never take the GIL. A finished call's
+- **The asyncio bridge** (`runtime.rs`): runtime threads never take the GIL (but for loops without `add_reader`, below). A finished call's
   outcome (a `Deferred` that builds the Python result) is queued on the `Port` of its event loop;
   the first one after a drain writes a byte to a socket pair the loop watches (`add_reader`),
   and the loop's thread builds the queued results and resolves the futures, about a
@@ -334,7 +334,7 @@ These are relied upon across layers; tests cover each of them.
   pairs, also when something keeps such a loop alive. Loops without
   `add_reader` are woken with `call_soon_threadsafe` from a blocking thread. In-memory clients
   poll each call once on the calling thread (without the GIL); a call that finishes there needs
-  no thread at all, and its awaitable (`Ready`) still yields to the loop once, like real I/O.
+  no other thread, and its awaitable (`Ready`) still yields to the loop once, like real I/O.
   Cancelling an awaitable aborts its task.
 - **The core client is `Send + Sync`**: the backend is shared behind `Arc`, metrics are atomics,
   the event buffer is a `parking_lot::Mutex<VecDeque>` held only for push/drain (never across

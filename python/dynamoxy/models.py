@@ -129,7 +129,8 @@ def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
 def validator[F: Callable[..., Any]](function: F) -> F:
     """Marks a method as a model validator: ``def check(self) -> None`` raising ``ValueError``.
 
-    Validators run after field validation, on construction and before every write.
+    Validators run after field validation, on construction (not of a ``PydanticModel``: use pydantic's
+    ``model_validator`` there) and before every write of the whole item (not an ``update()``).
     """
     return _mark(function, "validator")
 
@@ -778,7 +779,7 @@ class _Persistence:
     through ``client.model(Model)``.
     The client is optional: without one they use the current client, the innermost
     :func:`dynamoxy.use` scope's, else the process-wide :func:`dynamoxy.set_default_client`, and
-    raise ``TypeError`` before any I/O when there is none.
+    raise ``RuntimeError`` before any I/O when there is none.
     An instance remembers the repository that last read or wrote it, next to the stored copy;
     the instance methods call that repository's public methods (``save``,
     ``update``, ``delete``, ``refresh``), so they behave exactly like them (validation, hooks,
@@ -1553,8 +1554,8 @@ class Model(Document, _Persistence):
             tells the model's items apart by the start of their sort key, and
             ``dynamoxy.FieldValue("record_type", "plan")`` by an attribute of their own, which may
             be a field (an index key).
-        type_attribute: The attribute holding the entity name (``"_type"`` by default when
-            several models share a table; ``None`` to not store one).
+        type_attribute: The attribute holding the entity name (``"_type"`` by default with an
+            ``entity``, which needs one; else ``None``: none is stored, and models that share the table mix).
         abstract: A base class with shared fields, not a table item type itself.
         datetime_format: How ``datetime`` fields (also in lists, sets and maps, and automatic
             timestamps) are stored unless they choose a codec: ``"iso"``

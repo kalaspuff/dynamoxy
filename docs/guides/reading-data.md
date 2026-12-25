@@ -156,7 +156,7 @@ total = await orders.count(Order.customer_id.eq("c1"), consistent=True)
 ```
 
 Global secondary indexes are only eventually consistent: `consistent=True` on one raises
-`ValidationError` before any request, as DynamoDB would. The table and local secondary indexes support it, and
+`ValidationError` before any request (a dict-level read's: from DynamoDB). The table and local secondary indexes support it, and
 `.hydrate()` reads the full items consistently when its query is consistent.
 
 ## Queries
@@ -230,7 +230,7 @@ assert [entry.at.day for entry in week] == [1, 7]
 
 `LogEntry.sk.begins_with("ENTRY#2026-05")` is a whole month. Numbers sort so only when the template pads them (`{seq:08d}`).
 
-What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that names
+What DynamoDB refuses in the conditions of a query is refused before the request, with a `ValidationError` that names
 the field and says what to write instead: a `where()` on another attribute than the sort key of what
 the query reads (a field that is the sort key of a local or global index with the same partition key
 gets the `index=` to query it with), `is_in()`, `!=`, `|`, `~` or conditions joined with `&` in
@@ -271,7 +271,7 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 - `limit(n)` caps the items returned in total. `page()` evaluates at most `n` items (like
   `page_size(n)`), so a page never holds more than the limit. Iteration, `all()`, `first()` and
   `pages()` request what the limit still needs, also with filters: after a page that filters left
-  short, the next request asks for four times what is still missing (at most `page_size(n)` when
+  short, the next request asks for four times what is still missing, and four times more after each other such page (at most `page_size(n)` when
   it is set), so a selective filter takes a few requests where a whole 1 MB page would evaluate,
   and charge for, far more items than the limit returns. Only the items returned are decoded. The
   page `pages()` cuts at the limit gets a cursor right after its last item, so continuing with it
@@ -282,8 +282,8 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   tenant's, say), or, in a model read, one whose key does not hold the key attributes of what
   the query reads raises `InvalidCursorError` (a `ValidationError`) before any request: answer
   it as invalid input (400). A cursor of another query of the same partition (a users listing's
-  cursor given to the projects listing of one tenant) raises it too, when the query runs: its
-  key is outside the query's sort key condition. Dict-level reads leave the key attributes to DynamoDB (their key
+  cursor given to the projects listing of one tenant) raises it too, when the query runs, if its
+  key is outside the query's sort key condition (an index whose sort key does not tell them apart accepts it). Dict-level reads leave the key attributes to DynamoDB (their key
   names would take a `DescribeTable` request). Cursors longer than any key needs (65,536 characters) are refused before they are
   decoded.
 - By default, cursors are base64url JSON of the last evaluated key: URL-safe, but anyone can read
@@ -298,7 +298,7 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 Give the client a `cursor_secret` and it seals every cursor it hands out: encrypted and
 authenticated (AES-256-GCM-SIV), and bound to the operation (query or scan), the query's table,
 index and partition (and a sort key value its key condition fixes, and a scan's segment). Clients can no longer read the key values in a cursor (an
-email address in a key), forge one, or take one to another query; `after()` refuses anything
+email address in a key), forge one, or take one to another partition or index; `after()` refuses anything
 else, unsealed cursors included, with `InvalidCursorError`
 ([ADR 0031](../adr/0031-sealed-cursors.md)).
 
@@ -385,7 +385,7 @@ A partial instance is bound to its repository but not loaded, and keeps the key 
 read. `update()`, `delete()` and `refresh()` work on it by that key (unique guards and derived
 attributes are read from the stored item, and the version is checked when it was read);
 `update()` and `refresh()` leave it complete, with the item as stored, also in transactions,
-while after `delete()` it stays partial. `create()`, `put()`, `save()`, upserts, batch writes,
+while after `delete()` it stays partial. `create()`, `put()`, `save()`, upserts, batch puts,
 transaction writes (`batch_writer().put()` at once), `copy()` and `copy.replace()` of it raise
 `ValueError`, since they would store (or copy and validate) made-up values of the fields it did
 not read; `copy.copy()` duplicates it, still partial. `after_load` hooks do not run for partial
@@ -451,7 +451,8 @@ before any request (an unsealed cursor records its segment, a sealed one is boun
 
 Stored values decode exactly or not at all ([ADR 0015](../adr/0015-stored-values-decode-exactly.md)):
 an item written with another type, or without a required field, raises `ItemDecodeError`, and a
-query, scan or `batch_get()` that meets one stops there, before it returns any item of that page.
+query, scan or `batch_get()` that meets one stops there, before it returns any item of that page
+(`.project(...)` to dicts returns such a value as stored).
 A migration, an export or a report that must read the others gives such items to a handler:
 
 <!-- example: setup

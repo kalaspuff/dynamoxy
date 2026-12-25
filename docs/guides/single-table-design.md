@@ -118,7 +118,8 @@ await client.model(Run).get(Run.run_id.eq(run_id))  # None where run_id is "sett
 ```
 
 Writes by key are not checked against the entity before they are made: an update of another
-model's key is applied, and then raises `ItemDecodeError` saying so. A model without an entity
+model's key is applied, and then raises `ItemDecodeError` saying so. In a transaction, `batch_delete()` and `delete_many()` (of a
+model without `unique` fields), such an update or delete by key raises nothing. A model without an entity
 refuses the keys that another model's sort key prefix claims (below).
 
 A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
@@ -182,9 +183,9 @@ assert [reply.body for reply in replies] == ["Hello"]
   `Header`, which reads of `Reply` leave out. A key holds no type attribute, so a write by key
   cannot tell an item that another model claims by its entity name or `FieldValue`: as for models
   with an entity, an update or delete by key of such an item is applied, and then raises
-  `ItemDecodeError` saying so.
+  `ItemDecodeError` saying so, or nothing in a transaction or batch.
 - `dynamoxy.streams.changes()` gives it the items that no other model of the table claims, also a
-  model that was not given, and `verify_unique()` audits its own items only.
+  model that was not given (an entity name that no model has is skipped when a model with `entity=` is given too), and `verify_unique()` audits its own items only.
 - The other models are those defined for the table: a model defined later claims its items from
   then on. Two models without an entity in one table still read each other's items.
 
@@ -348,7 +349,7 @@ assert set((await devices.scan().all())[1]) == {"pk", "sk", "celsius"}
   (`Reading.sk.begins_with(...)`, `between()`), or the instances in Python. A `unique` field, an index key and
   `Projection.include()` need an attribute, and are refused when the class is defined. For an index on such a value,
   add an attribute that is stored: `device: Attr[str] = field(template="{device_id}")`.
-- **Templates that leave doubt are refused** when the model is first used, with a `TypeError` that says why: a separator must always stand
+- **Templates that leave doubt are refused** when the class is defined, with a `TypeError` that says why: a separator must always stand
   between any two values, at most one of a key's values may hold a separator (`allow_separators`, or the `:` of a
   datetime in `"{at}:{seq}"`), and a format must not lose a part of the value (`{at:%Y-%m}`).
 - **Keys must have the form that the model writes.** A key that does not match the template, or that holds a

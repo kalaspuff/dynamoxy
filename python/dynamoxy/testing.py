@@ -356,8 +356,8 @@ def inject_fault(
 
     The arguments are checked before anything is stored: a misspelt operation or error, a count
     below 1 or a table name DynamoDB would refuse raises ``ValueError`` with what to write, so a
-    fault never waits for a call that cannot come. Faults belong to the store (every client
-    sharing it meets them) and match in the order they were injected.
+    mistake leaves no fault waiting (an unknown code in CamelCase is taken as it is). Faults belong to
+    the store (every client sharing it meets them) and match in the order they were injected.
 
     Example::
 
@@ -635,7 +635,8 @@ def advance_time(target: Client | MemoryStore, seconds: float | timedelta) -> No
 
     A clock set with :func:`set_time` stands still at its new time; the system clock moved by
     ``seconds`` keeps running. A transaction repeated with its token after
-    ``advance_time(client, timedelta(minutes=10))`` is a new transaction, as in DynamoDB.
+    ``advance_time(client, timedelta(minutes=10))`` is a new transaction, as in DynamoDB
+    (a model write finds its write id while the item still holds it, and is not applied again).
     """
     if isinstance(seconds, timedelta):
         seconds = seconds.total_seconds()
