@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from dynamoxy.repository import Repository, _WritePlan
-    from dynamoxy.schema import ModelState
+    from dynamoxy.schema import ModelState, _Left
 
 __all__ = ["DeleteMany"]
 
@@ -61,7 +61,9 @@ class _Job:
     instance: Any  # the target, when it is an instance
     state: ModelState | None
     known: list[_WritePlan]  # the instance's pending writes as the call began
-    others: list[Any] = field(default_factory=list)  # more instances of the same item
+    left: _Left | None  # what the instance held then
+    #: More instances of the same item, and what they held then.
+    others: list[tuple[Any, _Left | None]] = field(default_factory=list)
     write: _WritePlan | None = None
     deleted: bool = False
     error: Exception | None = None
@@ -91,10 +93,16 @@ class DeleteMany:
             if known is None:
                 state = repository.schema.state(instance) if instance is not None else None
                 jobs[identity] = _Job(
-                    target, key, identity, instance, state, list(state.pending or ()) if state else []
+                    target,
+                    key,
+                    identity,
+                    instance,
+                    state,
+                    list(state.pending or ()) if state else [],
+                    repository._leaves(target),
                 )
             elif instance is not None and instance is not known.instance:
-                known.others.append(instance)
+                known.others.append((instance, repository._leaves(instance)))
         self._jobs = list(jobs.values())
         self._waiting = deque(self._jobs)
         self._planned: deque[_Job] = deque()
@@ -206,7 +214,7 @@ class DeleteMany:
         for job in window:
             if job.instance is not None and hooks.has("before_delete", type(job.instance)):
                 try:
-                    await hooks.run("before_delete", job.instance, repository._context("delete"))
+                    await repository._run_before_delete(job.instance, "delete", job.left)
                 except Exception as error:  # noqa: BLE001 - the hook refuses this item: reported
                     job.error = error
                     continue
@@ -233,7 +241,9 @@ class DeleteMany:
             try:
                 # One that was not read, as its instance was loaded, may be so no more: another task wrote it meanwhile.
                 found = item if job.identity in unread else MISSING
-                job.write = await repository._plan_delete(job.target, None, standalone=True, hooked=True, found=found)
+                job.write = await repository._plan_delete(
+                    job.target, None, standalone=True, hooked=True, found=found, left=job.left
+                )
             except Exception as error:  # noqa: BLE001 - a hook changed the instance's key, say
                 job.error = error
                 continue
@@ -377,7 +387,7 @@ class DeleteMany:
         repository = self._repository
         try:
             if job.write is None:
-                job.write = await repository._plan_delete(job.target, None, fresh=True, standalone=True)
+                job.write = await repository._plan_delete(job.target, None, fresh=True, standalone=True, left=job.left)
             await repository._delete(job.target, None, planned=job.write)
         except ConditionalCheckFailedError as error:
             if error.item is None and job.earlier is not None:
@@ -419,7 +429,7 @@ class DeleteMany:
         job.write = earlier
         _end_pending(job.state, job.known, deleted=True)
         self._repository._emit_settled("delete")
-        earlier.puts, earlier.left = job.state.puts, None
+        earlier.puts, earlier.left = job.state.puts, job.left
         await earlier.apply(None)
         await self._applied([job])
 
@@ -427,11 +437,11 @@ class DeleteMany:
         """Counts items as deleted, then runs the ``after_delete`` hooks: every one, also after one that failed."""
         for job in jobs:
             job.deleted, job.error = True, None
-            for other in job.others:
+            for other, left in job.others:
                 state = self._repository.schema.state(other)
                 if state is not None:
                     state.note_write(job.key, state.puts)
-                self._repository._apply(other, {}, None)
+                self._repository._apply(other, {}, None, left=left)
         for _, write in _writes(jobs):
             after, write.after = write.after, None  # once, also when the call is made again
             if after is None:

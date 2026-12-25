@@ -2346,6 +2346,9 @@ class ModelSchema:
             get = lambda name, _=None: self.adapter.get(instance, name)  # noqa: E731
         if given and type(given) is _Encoded:
             given = self._decoded(given)
+        if item is None and given:  # its item was deleted: the changes are what is not as it was then
+            names = given if only is None else [self.attributes[one].name for one in only if one in self.attributes]
+            return {name for name in names if name in given and not self._is_same(name, get(name), given[name])}
         stored = item if item is not None else {}
         unsaved: set[str] = set()
         fields: Iterable[tuple[str, str, Callable[[Any], Any], bool]]
@@ -2519,8 +2522,9 @@ class ModelSchema:
             calls, held = left
             if any(map(operator.is_not, map(held.get, names), given.values())):
                 since = {name for name in names if self.differs(name, get(name), held.get(name))}
-                # (An answer gave the instance the others since.)
-                given |= {name: held.get(name) for name in since & self.unsaved(instance, state.last, self.gave(state))}
+                if state.last is not None:  # an answer gave the instance the others since
+                    since &= self.unsaved(instance, state.last, self.gave(state))
+                given |= {name: held.get(name) for name in since}
         for name in self._other_names:  # the values of the others cannot change in place
             given[name] = _copied(given[name])
         state.stored, state.forgotten, state.put, state.ended = None, None, None, calls

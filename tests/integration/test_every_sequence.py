@@ -542,7 +542,7 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
 
 #: Calls of one instance and what others do around its delete(). "late": a put() is called, and its request held back;
 #: "lands": it arrives once the item was deleted, and is answered, with "!" it is cut then. "renew": another writer
-#: creates the item again. "delete, assign": the note is assigned while the delete() waits for its answer.
+#: creates the item again. "delete, assign": the note is assigned its default while the delete() waits for its answer.
 DELETED = ("assign", "assign note", "late", "lands", "lands!", "delete", "renew", "set", "add views", "patch note")
 DELETED += ("save", "put", "delete, assign")
 DELETES = ("delete", "delete_many", "with token", "in transaction", "batch_delete", "batch_writer")
@@ -628,9 +628,9 @@ class DeletedSequence:
             case "delete" if self.item is not None:
                 await self.delete()
             case "delete, assign" if self.item is not None:
-                await self.delete(f"note {value}")
+                await self.delete("")
             case "renew" if self.item is None:
-                await self.reader.create(self.new(clicks=value, tags=[value]))
+                await self.reader.create(self.new(clicks=value, note="theirs", tags=[value]))
                 self.item, self.knows, self.unknown = await self.stored(), False, False
             case "set" | "add views" | "patch note" | "save" | "put":
                 await self.write(step, value)
