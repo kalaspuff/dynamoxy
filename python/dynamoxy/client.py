@@ -244,6 +244,10 @@ def _items_of(operation: str, params: Mapping[str, Any], output: Any) -> int:
         return len(params.get("transact_items", ()))
     if operation == "ExecuteStatement":
         return len(output.get("items", ()))
+    if operation == "BatchExecuteStatement":
+        return sum(response["item"] is not None for response in output.get("responses", ()))
+    if operation == "ExecuteTransaction":
+        return sum(item is not None for item in output.get("responses", ()))
     return 0
 
 
@@ -252,7 +256,7 @@ _PARTIQL = frozenset({"ExecuteStatement", "BatchExecuteStatement", "ExecuteTrans
 
 #: Operations whose items are returned rows (``db.client.response.returned_rows``): reads, and
 #: PartiQL ``SELECT`` statements. The items of writes are not rows.
-_RETURNS_ROWS = frozenset({"GetItem", "Query", "Scan", "BatchGetItem", "TransactGetItems", "ExecuteStatement"})
+_RETURNS_ROWS = frozenset({"GetItem", "Query", "Scan", "BatchGetItem", "TransactGetItems", *_PARTIQL})
 
 
 def _returns_rows(operation: str, params: Mapping[str, Any]) -> bool:

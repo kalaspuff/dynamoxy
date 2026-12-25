@@ -898,7 +898,8 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   `.duplicates`, `.invalid`, `.ok`); `await repo.repair_unique()` creates missing guards and
   deletes or reassigns orphaned ones, each on condition that the data is unchanged (`.skipped`
   otherwise: verify again). Values held by several items make it raise `ValueError` unless
-  `skip_duplicates=True`: change the data. Do not log reports (they hold values).
+  `skip_duplicates=True`: change the data. When their guard is stale, every write of these items is refused
+  until `repair_unique(skip_duplicates=True)` deleted it. Do not log reports (they hold values).
 
 ## 7. Optimistic locking
 
@@ -1586,8 +1587,8 @@ print(result.read, result.written, result.skipped, result.failed)
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
 
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
-field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
-`repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.
+field's stored name): deploy the model, run `repair_unique(skip_duplicates=True)`, then `verify_unique()`,
+resolve its `duplicates` (an `.owner` first), then `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.
 Values are compared as stored: where a validator normalizes them (lower case), `rewrite()` the items first, with a function
 that assigns the field again (`user.email = user.email`): reads do not run `field(validators=...)`.
 

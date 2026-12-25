@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 
 import dynamoxy
 from dynamoxy import Attr, GlobalIndex, KeyTemplate, LocalIndex, Model, PydanticModel, field, partition_key, sort_key
-from dynamoxy._ambiguity import _Language, _of_pattern, _texts, collision
+from dynamoxy._ambiguity import _Language, _of_pattern, _texts, collision, renders
 from dynamoxy._patching import _checked
 from dynamoxy.codecs import Codec, DateTimeCodec, UseCodec
 from dynamoxy.schema import schema_of
@@ -544,11 +544,13 @@ def test_a_template_is_refused_exactly_when_two_sets_of_values_have_one_key(
         limit = {2: 160, 3: 30}[len(fields)]
         values = {name: valid(model, name, candidates[name])[:limit] for name in fields}
         seen: dict[str, tuple[str | None, ...]] = {}
+        rendered_by = renders(template, schema.fields)
         for one in itertools.product(*values.values()):
             chosen = dict(zip(values, one, strict=True))
             if None not in texts(chosen):
                 key = template.render(chosen, codecs)
                 assert key is not None
+                assert rendered_by(key), (template, fields, key)
                 assert seen.setdefault(key, texts(chosen)) == texts(chosen), (template, fields, key)
     elif found.text is not None:
         assert found.values[0] != found.values[1]

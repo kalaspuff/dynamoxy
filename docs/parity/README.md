@@ -52,7 +52,7 @@ uv run python scripts/probe_backends.py compare probe-aws.json probe-memory.json
 uv run python scripts/probe_backends.py iam-policy --account <account-id>  # what a run on AWS needs
 ```
 
-A run on AWS takes 15 to 35 minutes and costs cents; its tables are named `dynamoxy-probe-*` and
+A run on AWS takes 15 to 35 minutes and costs cents; its tables, and the two backups it makes, are named `dynamoxy-probe-*` and
 deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The runs are kept here:
 DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
 [run 2](probe-aws-eu-north-1-2026-10-31-run2.json) and [run 3](probe-aws-eu-north-1-2026-10-31-run3.json)),
@@ -627,24 +627,46 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 
 ### Open questions
 
-Run 6 answered what was open. Its answers leave these, which nothing asks yet. The next round holds them all: add them to the scenarios `partiql_rules`,
-`sizes`, `table_settings` and `restore_provisioned` of `scripts/probe_backends.py`.
+Run 6 answered what was open. Its answers leave these, and the next run of `scripts/probe_backends.py` asks all of them. Each names the facts that will
+answer it (`scenario.fact`; `*` stands for any text), and `tests/unit/test_scripts.py` checks that the script records them.
 
-- Whether `list_append(l, [?])` takes the parameter in its list, which `SET l = [?]` does not. The in-memory backend and MiniStack take it, and so they do in a
-  condition (`l = [?]`). Pass the whole list as a parameter (`list_append(l, ?)`) to be sure.
-- Whether the values of the sort key count toward the 50 reads of a statement (`pk = 'a' AND sk IN [...]` of 51 keys, `pk IN [...] AND sk IN [...]` of 10 by 6). The in-memory
-  backend counts partition key values alone, as the documentation does, though DynamoDB reads, and charges, each key.
-- An empty bound or prefix of a key (`sk > ''`, `begins_with(sk, '')`), an empty binary key, and an empty key of a `SELECT` in a transaction. The in-memory backend takes the
-  first and refuses the others, with the messages of the empty string.
-- A map with a key given twice outside `INSERT` (`SET m = {'a': 1, 'a': 2}`), which keeps the last value in the in-memory backend.
-- What a `SELECT` without a key costs of an index, and what a native `Scan` does of a small on-demand table: 0.5 units in the in-memory backend. dynoxide-rs captured 2.0 for
-  both.
-- Whether a name behind a `#placeholder` counts toward the payload of a transaction as often as it is named, or once.
-- Whether a restore as `PROVISIONED` needs a capacity also when the source table is provisioned already, as the message says. The in-memory backend takes over the source's.
-- That a restore as `PROVISIONED` is taken with a capacity for each global index (`GlobalSecondaryIndexOverride`), as `restore_backup(billing=...)` sends it since run 6 showed the
-  refusal without, and how DynamoDB refuses an index in it that the source lacks. The in-memory backend follows the API reference, with a message of its own.
-- Whether the tags of `CreateTable` are refused like those of `TagResource`, and which characters a tag's value may hold. The in-memory backend holds the tags
-  of a new table to the same rules, and takes any character in a value.
+Restores:
+
+- Whether DynamoDB takes a restore as `PROVISIONED` with a capacity for each global index (`GlobalSecondaryIndexOverride`), as `restore_backup(billing=...)` sends it since run 6
+  showed the refusal without, and whether the new table has that capacity and its indexes their entries: `restore_backups.as_provisioned`, `restore_backups.as_provisioned_items`.
+  The request is made of what `DescribeBackup` says of the backup's billing and indexes: `restore_backups.describe_*`.
+- How DynamoDB refuses an index that the backup lacks, or has with another key or projection: `restore_backups.index_unknown`, `restore_backups.index_of_another_*`. And whether an index
+  that is not named is left out, also when none is: `restore_backups.index_left_out*`, `restore_backups.every_index_left_out*`. The in-memory backend follows the API reference, with a
+  message of its own.
+- Whether a restore as `PROVISIONED` needs a capacity also when the source table is provisioned already, as the message says, and whether the indexes keep theirs when only the
+  table is given one: `restore_backups.provisioned_*`. The in-memory backend takes over the source's.
+
+PartiQL:
+
+- Whether `list_append(l, [?])` takes the parameter in its list, which `SET l = [?]` does not, and `if_not_exists(q, [?])`: `partiql_open.list_append_*`,
+  `partiql_open.if_not_exists_of_parameter`. The in-memory backend takes it; MiniStack refuses it, and `list_append` altogether. Both take one in a condition (`l = [?]`, `m = {'x': ?}`): `partiql_open.list_of_parameter_*`,
+  `partiql_open.map_of_parameter_compared`. Pass the whole list as a parameter (`list_append(l, ?)`) to be sure.
+- Whether the values of the sort key count toward the 50 reads of a statement (`pk = 'a' AND sk IN [...]` of 51 keys, `pk IN [...] AND sk IN [...]` of 10 by 6): `partiql_open.reads_*`. The
+  in-memory backend counts partition key values alone, as the documentation does, though DynamoDB reads, and charges, each key.
+- An empty bound or prefix of a key (`sk > ''`, `begins_with(sk, '')`): `partiql_open.empty_bound_*`, `partiql_open.empty_prefix`. An empty binary key: `partiql_open.empty_binary_*`. An
+  empty key of a `SELECT` in a transaction or a batch: `partiql_open.empty_key_*`. The in-memory backend takes the first and refuses the others, with the messages of the empty string.
+- A map with a key given twice outside `INSERT` (`SET m = {'a': 1, 'a': 2}`), which keeps the last value in the in-memory backend: `partiql_open.set_map_key_twice*`,
+  `partiql_open.map_key_twice_compared`.
+
+Capacity and sizes:
+
+- What a `SELECT` without a key costs of an index, and what a native `Scan` does of a small on-demand table: `partiql_open.units_select_of_*`, `partiql_open.units_scan_of_*`. 0.5 units in
+  the in-memory backend. dynoxide-rs captured 2.0 for both.
+- Whether a name behind a `#placeholder` counts toward the payload of a transaction as often as it is named, or once: `sizes.payload_updates_placeholder_used_*`.
+- Which of the keys that `BatchGetItem` leaves cost something, 19 of 39 in run 6: `batch_get.60_items_by_quarter` asks four times, and says which items were read in each quarter of the
+  hashes, which a storage partition of a new table holds; `batch_get.each_quarter_alone` asks for each quarter by itself, and `batch_get.one_partition` for 3 to 34 items of one partition
+  key. The units above 37 for each item read are those of the keys left. The in-memory backend charges for each.
+
+Tags:
+
+- Whether the tags of `CreateTable` are refused like those of `TagResource`: `table_settings.create_tag_*`. The in-memory backend holds the tags of a new table to the same rules.
+- Which characters a tag's value may hold, and which its key: `table_settings.tag_value_characters`, `table_settings.tag_key_characters`. The in-memory backend takes any character in a
+  value.
 
 ### What no probe settles
 

@@ -55,6 +55,24 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
+### Values refused that were stored or converted before
+
+What the guides promised, and the code did not keep. Each raises an error now, before any request unless it says otherwise:
+
+- `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`, or untyped, `F("limits", "tries").set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
+  (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
+  stores it under another, is refused. So is, through an untyped path of a whole field, a `None`, an appended element or an added number that the field cannot read back
+  (`F("score").set(None)`, `F("names").append([5])`).
+- An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **Reads of a `JsonValue` field** raise `ItemDecodeError` for a set or binary data that another writer stored. A `PydanticModel` turned them into a list and text, and the next `save()`
+  stored that. Declare the field `Any` to read them.
+- A model with `entity=FieldValue(...)` leaves the items of models that a `_type` names to them: `get()` returns `None` for one, and an `update()` by key raises `ItemDecodeError`. Scans, counts, `rewrite()` and
+  `delete_many()` of a model without an entity leave out the guard items of the other models' unique values, which they returned as items.
+- An unsealed cursor whose key values are of another type raises `InvalidCursorError`, and an empty key value in a read `ValidationError`.
+- **`streams.changes()` of records without images** (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream) gives a record to the model whose key templates could have rendered its key, and skips it when that model was not given:
+  with `ORDER#{order}` and `ORDER#{order}#LINE#{n}` in one table, a handler of orders got the removals of lines as removals of orders ([#563](https://github.com/kalaspuff/dynamoxy/issues/563)).
+- `field(min_length=1.5)`, and `inject_fault(unprocessed=True)` for an operation that is no batch, raise when they are called.
+
 ### Ambiguous key templates
 
 **Breaking:** a template that can give two items the same table key, index key or `unique` value raises `TypeError` when its model is
@@ -125,6 +143,11 @@ under the old ones, which only scans return. Stop the writers while you move the
 
 ### Fixed
 
+- **A `unique` value that several items hold can be resolved when the guard item's owner is gone** ([#555](https://github.com/kalaspuff/dynamoxy/issues/555)): deleted by another tool or
+  Time to Live, or changed by another tool. Every write that would change one of these items raised `UniqueConstraintError`, and no repair helped.
+  `repair_unique(skip_duplicates=True)` deletes such a guard now, and `verify_unique()` lists it as `orphaned`, so an alert on `.orphaned` may see more than before.
+  [The guide's steps](docs/guides/constraints-and-concurrency.md#unique-values) start with that call. A guard whose `_owner` is no key of the table is repaired too:
+  one with a value of another type failed the whole repair, and one with more than the key was always `skipped`.
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
   ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
@@ -187,6 +210,8 @@ under the old ones, which only scans return. Stop the writers while you move the
   - Tags with a key that is empty, too long, reserved (`aws:`) or of other characters, a value that is too long, and a call without tags.
   - A restore of an on-demand table as a provisioned one without a capacity for the table or for one of its global indexes.
   - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
+- `execute_transaction()` with a token that another transaction used raises `IdempotentParameterMismatchError` in the in-memory backend also when the two differ in the
+  bytes of a binary value alone. It took the second for a repeat of the first, and wrote nothing.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 - Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name before the request; it was sent, and

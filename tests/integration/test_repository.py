@@ -135,6 +135,15 @@ async def test_create_get_and_automatic_fields(users: dynamoxy.Repository[User])
         await users.get_or_raise(User.user_id.eq("missing"))
 
 
+async def test_an_update_of_no_item_raises_with_the_attempts_and_duration_of_its_call(
+    users: dynamoxy.Repository[User],
+) -> None:
+    with pytest.raises(dynamoxy.ItemNotFoundError) as caught:
+        await users.update(User.user_id.eq("missing"), User.name.set("Ada"))
+    assert (caught.value.attempts, caught.value.operation) == (1, "UpdateItem")
+    assert caught.value.duration is not None
+
+
 async def test_create_refuses_existing_keys(users: dynamoxy.Repository[User]) -> None:
     await users.create(make_user())
     with pytest.raises(dynamoxy.ItemAlreadyExistsError) as caught:
@@ -2745,3 +2754,49 @@ async def test_records_count_the_items_of_transactions(client: dynamoxy.Client) 
         ("TransactWriteItems", 2),
         ("TransactGetItems", 2),
     ]
+
+
+class Lookup(Model, table="lookups"):
+    lookup_id: Attr[str] = partition_key()
+    part: Attr[str] = dynamoxy.sort_key()
+    email: Attr[str | None] = field(default=None)
+
+    by_email = dynamoxy.GlobalIndex(partition_key=email)
+
+
+async def test_reads_refuse_an_empty_key_value_before_any_request(client: dynamoxy.Client) -> None:
+    await client.create_tables(Lookup)
+    lookups = client.model(Lookup)
+    fine = (Lookup.lookup_id.eq("1"), Lookup.part.eq("a"))
+    await lookups.create(Lookup(lookup_id="1", part="a"))
+    for key in ((Lookup.lookup_id.eq(""), Lookup.part.eq("a")), (Lookup.lookup_id.eq("1"), Lookup.part.eq(""))):
+        with dynamoxy.collect() as usage:
+            for call in (
+                lambda key=key: lookups.get(*key),
+                lambda key=key: lookups.exists(*key),
+                lambda key=key: lookups.batch_get([fine, key]),  # one empty id does not fail the others' request
+                lambda key=key: lookups.query(*key).all(),
+                lambda key=key: client.transact_get(dynamoxy.Get(Lookup, *key)),
+                lambda key=key: lookups.query(key={"lookup_id": key[0].value, "part": key[1].value}).all(),
+            ):
+                with pytest.raises(dynamoxy.ValidationError, match=r"must not be empty.*\(give it a value\)$"):
+                    await call()
+        assert usage.calls == 0
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Lookup\.email: must not be empty.*\(give it a value\)$"):
+        lookups.query(Lookup.email.eq(""), index=Lookup.by_email)
+
+
+async def test_a_limited_count_reads_what_the_limit_needs(client: dynamoxy.Client) -> None:
+    await client.create_tables(Lookup)
+    lookups = client.model(Lookup)
+    await lookups.batch_put([Lookup(lookup_id="1", part=f"{n:03}", email=f"{n % 10}@x") for n in range(200)])
+    partition = lookups.query(Lookup.lookup_id.eq("1"))
+    with dynamoxy.collect() as usage:
+        assert await partition.limit(3).count() == 3
+    assert usage.read_capacity_units == 0.5
+    with dynamoxy.collect() as usage:
+        assert await partition.filter(Lookup.email == "9@x").limit(3).count() == 3
+    assert 1 < usage.calls < 6, "asks for more after pages that the filter left short"
+    assert await partition.filter(Lookup.email == "9@x").limit(50).count() == 20
+    assert await partition.count() == 200
+    assert await lookups.scan().segments(2).limit(3).count() == 3

@@ -50,7 +50,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `.on_decode_error(handler)` (`batch_get(keys, on_decode_error=handler)`).
 7. **Invariants** (6-8): `field(unique=True)`, `version()` for concurrent edits, `condition=` for
    business rules, `client.transaction()` for multi-item changes. After making a field with stored
-   items unique, run `verify_unique()` and `repair_unique()`. Delete many items of a model with unique fields with
+   items unique, run `repair_unique(skip_duplicates=True)`, resolve the `duplicates` of `verify_unique()`, then run `repair_unique()`. Delete many items of a model with unique fields with
    `delete_many()` (guard items included; `ItemsNotDeletedError.failed` says what is left), never one by one or raw. Backfills and migrations of stored
    items (12): `repository.rewrite(transform, on_decode_error=..., on_progress=...)`, never a scan
    loop that saves (on a model without a version it loses updates and brings deleted items back).

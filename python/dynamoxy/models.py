@@ -633,6 +633,8 @@ def _plain(value: Any) -> Any:
         return value.to_dict()
     if isinstance(value, list):
         return [_plain(element) for element in value]
+    if type(value) is tuple:
+        return tuple(_plain(element) for element in value)
     if isinstance(value, dict):
         return {key: _plain(element) for key, element in value.items()}
     return value

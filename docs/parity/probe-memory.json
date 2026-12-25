@@ -11,10 +11,84 @@
       "1_mib_less_1_and_a_small_item": {
         "found_at_least": 5
       },
+      "60_items_by_quarter": [
+        {
+          "read": [
+            "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr----",
+            "",
+            "",
+            ""
+          ],
+          "units": 2074.0
+        },
+        {
+          "read": [
+            "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr----",
+            "",
+            "",
+            ""
+          ],
+          "units": 2074.0
+        },
+        {
+          "read": [
+            "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr----",
+            "",
+            "",
+            ""
+          ],
+          "units": 2074.0
+        },
+        {
+          "read": [
+            "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr----",
+            "",
+            "",
+            ""
+          ],
+          "units": 2074.0
+        }
+      ],
       "60_items_of_300_kb": {
         "found": 56,
         "left": 4,
         "units": 2074.0
+      },
+      "each_quarter_alone": [
+        {
+          "read": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr----",
+          "units": 2074.0
+        }
+      ],
+      "one_partition": {
+        "16": {
+          "read": "rrrr------------",
+          "units": 154.0
+        },
+        "17": {
+          "read": "rrrr------------r",
+          "units": 191.0
+        },
+        "3": {
+          "read": "rrr",
+          "units": 111.0
+        },
+        "34": {
+          "read": "rrrr------------rrrr------------rr",
+          "units": 382.0
+        },
+        "4": {
+          "read": "rrrr",
+          "units": 148.0
+        },
+        "5": {
+          "read": "rrrr-",
+          "units": 148.5
+        },
+        "8": {
+          "read": "rrrr----",
+          "units": 150.0
+        }
       }
     },
     "constraints": {
@@ -316,6 +390,203 @@
             "Duplicate primary key exists in table"
           ]
         ]
+      }
+    },
+    "partiql_open": {
+      "empty_binary_bound": {
+        "ok": {
+          "found": 0,
+          "units": 0.5
+        }
+      },
+      "empty_binary_delete": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty binary value."
+      },
+      "empty_binary_insert": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty binary value. Key: sk"
+      },
+      "empty_binary_select": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty binary value."
+      },
+      "empty_binary_update": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty binary value."
+      },
+      "empty_bound_above": {
+        "ok": {
+          "found": 3,
+          "units": 0.5
+        }
+      },
+      "empty_bound_below": {
+        "ok": {
+          "found": 0,
+          "units": 0.5
+        }
+      },
+      "empty_bound_between": {
+        "ok": {
+          "found": 2,
+          "units": 0.5
+        }
+      },
+      "empty_key_batch_select": {
+        "ok": [
+          [
+            "ValidationError",
+            "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value."
+          ]
+        ]
+      },
+      "empty_key_transaction_select": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"
+          ]
+        ]
+      },
+      "empty_prefix": {
+        "ok": {
+          "found": 3,
+          "units": 0.5
+        }
+      },
+      "if_not_exists_of_parameter": {
+        "ok": {
+          "found": 0,
+          "units": 3.0
+        }
+      },
+      "list_append_of_parameter": {
+        "ok": {
+          "found": 0,
+          "units": 3.0
+        }
+      },
+      "list_append_of_whole_list": {
+        "ok": {
+          "found": 0,
+          "units": 3.0
+        }
+      },
+      "list_append_stored": {
+        "l": [
+          "x",
+          "z",
+          "w"
+        ],
+        "q": [
+          "z"
+        ]
+      },
+      "list_of_parameter_compared": {
+        "ok": {
+          "found": 2,
+          "units": 0.5
+        }
+      },
+      "list_of_parameter_in_update": {
+        "ok": {
+          "found": 0,
+          "units": 3.0
+        }
+      },
+      "map_key_twice_compared": {
+        "ok": {
+          "found": 3,
+          "units": 0.5
+        }
+      },
+      "map_of_parameter_compared": {
+        "ok": {
+          "found": 2,
+          "units": 0.5
+        }
+      },
+      "reads_10_by_5_keys": {
+        "ok": {
+          "found": 0,
+          "units": 25.0
+        }
+      },
+      "reads_10_by_6_keys": {
+        "ok": {
+          "found": 0,
+          "units": 30.0
+        }
+      },
+      "reads_50_sort_keys": {
+        "ok": {
+          "found": 3,
+          "units": 25.0
+        }
+      },
+      "reads_51_sort_keys": {
+        "ok": {
+          "found": 3,
+          "units": 25.5
+        }
+      },
+      "set_map_key_twice": {
+        "ok": {
+          "found": 0,
+          "units": 3.0
+        }
+      },
+      "set_map_key_twice_stored": {
+        "twice": {
+          "a": 2
+        }
+      },
+      "units_scan_of_gsi": {
+        "ok": 0.5
+      },
+      "units_scan_of_lsi": {
+        "ok": 0.5
+      },
+      "units_scan_of_table": {
+        "ok": 0.5
+      },
+      "units_scan_of_table_consistent": {
+        "ok": 1.0
+      },
+      "units_scan_of_table_one_of_4_segments": {
+        "ok": 0.5
+      },
+      "units_select_of_gsi": {
+        "ok": {
+          "found": 5,
+          "units": 0.5
+        }
+      },
+      "units_select_of_gsi_filter": {
+        "ok": {
+          "found": 0,
+          "units": 0.5
+        }
+      },
+      "units_select_of_lsi": {
+        "ok": {
+          "found": 5,
+          "units": 0.5
+        }
+      },
+      "units_select_of_lsi_filter": {
+        "ok": {
+          "found": 0,
+          "units": 0.5
+        }
       }
     },
     "partiql_rules": {
@@ -687,6 +958,149 @@
       },
       "writes_of_two_minutes_missing": []
     },
+    "restore_backups": {
+      "as_provisioned": {
+        "ok": {
+          "billing": "PROVISIONED",
+          "indexes": {
+            "gsi": [
+              2,
+              1
+            ],
+            "other": [
+              2,
+              1
+            ]
+          },
+          "table": [
+            2,
+            1
+          ]
+        }
+      },
+      "as_provisioned_items": {
+        "gsi": 1,
+        "other": 1,
+        "table": 1
+      },
+      "describe_ondemandbackup": {
+        "billing": "PAY_PER_REQUEST",
+        "indexes": {
+          "gsi": null,
+          "other": null
+        },
+        "status": "AVAILABLE"
+      },
+      "describe_provisionedbackup": {
+        "billing": "PROVISIONED",
+        "indexes": {
+          "gsi": [
+            1,
+            2
+          ],
+          "other": [
+            1,
+            1
+          ]
+        },
+        "status": "AVAILABLE"
+      },
+      "every_index_left_out": {
+        "ok": {
+          "billing": "PROVISIONED",
+          "indexes": {},
+          "table": [
+            2,
+            1
+          ]
+        }
+      },
+      "every_index_left_out_items": {
+        "table": 1
+      },
+      "index_left_out": {
+        "ok": {
+          "billing": "PROVISIONED",
+          "indexes": {
+            "gsi": [
+              3,
+              4
+            ]
+          },
+          "table": [
+            2,
+            1
+          ]
+        }
+      },
+      "index_left_out_items": {
+        "gsi": 1,
+        "table": 1
+      },
+      "index_of_another_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "GlobalSecondaryIndexOverride does not match an index of the source table: gsi"
+      },
+      "index_of_another_projection": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "GlobalSecondaryIndexOverride does not match an index of the source table: gsi"
+      },
+      "index_unknown": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "GlobalSecondaryIndexOverride does not match an index of the source table: lacking"
+      },
+      "provisioned_with_capacity": {
+        "ok": {
+          "billing": "PROVISIONED",
+          "indexes": {
+            "gsi": [
+              1,
+              2
+            ],
+            "other": [
+              1,
+              1
+            ]
+          },
+          "table": [
+            2,
+            1
+          ]
+        }
+      },
+      "provisioned_with_capacity_items": {
+        "gsi": 1,
+        "other": 1,
+        "table": 1
+      },
+      "provisioned_without_capacity": {
+        "ok": {
+          "billing": "PROVISIONED",
+          "indexes": {
+            "gsi": [
+              1,
+              2
+            ],
+            "other": [
+              1,
+              1
+            ]
+          },
+          "table": [
+            1,
+            1
+          ]
+        }
+      },
+      "provisioned_without_capacity_items": {
+        "gsi": 1,
+        "other": 1,
+        "table": 1
+      }
+    },
     "restore_provisioned": {
       "without_capacity": {
         "code": "ValidationException",
@@ -938,6 +1352,21 @@
         "error": "ValidationError",
         "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393246"
       },
+      "payload_updates_placeholder_used_1": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4404444"
+      },
+      "payload_updates_placeholder_used_2": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4415719"
+      },
+      "payload_updates_placeholder_used_3": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4426994"
+      },
       "payload_updates_plus_check": {
         "code": "ValidationException",
         "error": "ValidationError",
@@ -988,6 +1417,34 @@
     "table_settings": {
       "capacity_get": 1.0,
       "capacity_put": 3.0,
+      "create_tag_character": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: team#1"
+      },
+      "create_tag_empty_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: "
+      },
+      "create_tag_empty_value": {
+        "ok": true
+      },
+      "create_tag_long_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+      },
+      "create_tag_long_value": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Value provided is invalid, Value: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+      },
+      "create_tag_reserved": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Tag Key cannot be prefixed with aws:, Key: aws:team"
+      },
       "metrics_batch": [
         [
           0.0,
@@ -1019,6 +1476,37 @@
       "tag_empty_value": {
         "ok": true
       },
+      "tag_key_characters": {
+        "refused": {
+          "!": "The Tag Key provided is invalid, Key: k!k",
+          "\"": "The Tag Key provided is invalid, Key: k\"k",
+          "#": "The Tag Key provided is invalid, Key: k#k",
+          "$": "The Tag Key provided is invalid, Key: k$k",
+          "%": "The Tag Key provided is invalid, Key: k%k",
+          "&": "The Tag Key provided is invalid, Key: k&k",
+          "'": "The Tag Key provided is invalid, Key: k'k",
+          "(": "The Tag Key provided is invalid, Key: k(k",
+          ")": "The Tag Key provided is invalid, Key: k)k",
+          "*": "The Tag Key provided is invalid, Key: k*k",
+          ",": "The Tag Key provided is invalid, Key: k,k",
+          ";": "The Tag Key provided is invalid, Key: k;k",
+          "<": "The Tag Key provided is invalid, Key: k<k",
+          ">": "The Tag Key provided is invalid, Key: k>k",
+          "?": "The Tag Key provided is invalid, Key: k?k",
+          "[": "The Tag Key provided is invalid, Key: k[k",
+          "\\": "The Tag Key provided is invalid, Key: k\\k",
+          "]": "The Tag Key provided is invalid, Key: k]k",
+          "^": "The Tag Key provided is invalid, Key: k^k",
+          "`": "The Tag Key provided is invalid, Key: k`k",
+          "{": "The Tag Key provided is invalid, Key: k{k",
+          "|": "The Tag Key provided is invalid, Key: k|k",
+          "}": "The Tag Key provided is invalid, Key: k}k",
+          "~": "The Tag Key provided is invalid, Key: k~k",
+          "\u20ac": "The Tag Key provided is invalid, Key: k\u20ack",
+          "\ud83d\ude00": "The Tag Key provided is invalid, Key: k\ud83d\ude00k"
+        },
+        "taken": " +-=._:/@\t\n\u00e9\u65e5"
+      },
       "tag_long_key": {
         "code": "ValidationException",
         "error": "ValidationError",
@@ -1038,6 +1526,10 @@
         "code": "ValidationException",
         "error": "ValidationError",
         "message": "Tag Key cannot be prefixed with aws:, Key: aws:team"
+      },
+      "tag_value_characters": {
+        "refused": {},
+        "taken": " +-=._:/@,;!?\"'`#$%&*()<>[]{}|\\^~\t\n\u00e9\u65e5\u20ac\ud83d\ude00"
       },
       "ttl_after_created_again": "DISABLED"
     },
