@@ -435,12 +435,12 @@ async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model
     await check(model, start, [tuple(steps.split(", ")) for steps in LOST.splitlines()])
 
 
-@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@pytest.mark.timeout(120)
 @STARTS
 @EACH_MODEL
 async def test_no_sequence_of_calls_whose_hook_is_cut_loses_or_repeats_a_change(model: Any, start: str) -> None:
     """A deadline ends an ``after_*`` hook: the instance holds the item, and what is assigned then is a change."""
-    await check(model, start, itertools.product(HOOKS, repeat=LENGTH + 1), hooks=True)
+    await check(model, start, itertools.product(HOOKS, repeat=3), hooks=True)
 
 
 @pytest.mark.timeout(0 if "DYNAMOXY_SEQUENCES" in os.environ else 600 if LENGTH > 2 else 120)
@@ -454,6 +454,8 @@ async def test_no_long_sequence_of_calls_loses_or_repeats_a_change(model: Any, s
     name = "test_no_long_sequence_of_calls_loses_or_repeats_a_change"
     print("To replay it:", replay(f"'tests/integration/test_every_sequence.py::{name}[{model.__name__}-{start}]'"))
     await check(model, start, sequences)
+    hooked = (tuple(draw.choices(HOOKS, k=draw.randint(4, 6))) for _ in range(DRAWN // 4))
+    await check(model, start, hooked, hooks=True)
 
 
 #: Calls and assignments around the change of another writer, which sets the clicks once in each sequence.

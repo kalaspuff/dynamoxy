@@ -23,8 +23,8 @@ name: Fuzz
 # each round, and a failure names the seed (CONTRIBUTING.md, Hostile network).
 #
 # The sequences job draws long sequences of calls on one instance, and rounds of tasks that share
-# instances (tests/integration/test_every_sequence.py, test_hostile_network.py): ten times as many
-# as the CI workflow, every week.
+# instances (tests/integration/test_every_sequence.py, test_hostile_network.py), every week: the CI
+# workflow draws a few by a fixed seed.
 #
 # What is drawn follows DYNAMOXY_TEST_SEED (tests/draws.py) and --hypothesis-seed: the run's number
 # every week, and 0 on pull requests, which pass or fail by what they change and not by luck. Each
@@ -213,12 +213,12 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: Draw long sequences
-        run: uv run pytest -n auto tests/integration/test_every_sequence.py -k long_sequence
+        run: uv run pytest -v -n auto tests/integration/test_every_sequence.py -k long_sequence
         env:
           HYPOTHESIS_PROFILE: long
           DYNAMOXY_SEQUENCES: "200000"
       - name: Draw rounds of tasks that share instances
         if: success() || failure()
-        run: uv run pytest -n auto tests/integration/test_hostile_network.py -k share_instances
+        run: uv run pytest -v -n auto tests/integration/test_hostile_network.py -k share_instances
         env:
           HYPOTHESIS_PROFILE: long
