@@ -548,9 +548,12 @@ class MemberActor(Actor):
     async def write(
         self, what: str, member: Member, make: Callable[[], Awaitable[Any]], wanted: Callable[[Stored], Stored]
     ) -> Any:
-        """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``."""
+        """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``.
+
+        But an ``update()`` stores nothing of the instance's: an email that a save() did not store stays a change.
+        """
         life = self.life
-        before = {*life.may, (member.email, member.name)}
+        before = {*life.may} if what == "update()" else {*life.may, (member.email, member.name)}
         conflicts = (dynamoxy.VersionConflictError,) if life.unsettled >= self.PENDING else ()
         outcome = await self.call(what, make, *conflicts, write=True)
         life.calls.append(f"{self.calls[-1]} -> {(member.email, member.name)}")
@@ -566,7 +569,15 @@ class MemberActor(Actor):
                 life.late |= after
             return outcome
         life.unsettled = 0
-        stored = wanted((member.email, member.name))
+        held = (member.email, member.name)
+        if what == "update()":
+            changed = {str(change.path) for change in dynamoxy.changes(member)}
+            if "email" in changed:
+                state = self.members.schema.state(member)
+                assert state is not None
+                assert state.stored is not None
+                held = (state.stored["email"], member.name)
+        stored = wanted(held)
         if stored not in after:
             self.problem(f"{what} left the instance as {stored}, not one of {after}: {life.calls}")
         life.may = {stored}
@@ -1454,10 +1465,11 @@ class Cuts:
             raise
 
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        response = await call_next(request)
-        if self.wrote is not None and request.operation in self.WRITES:
-            await self.wrote(call)
-        return response
+        try:
+            return await call_next(request)
+        finally:  # one that is sent again after a lost answer is refused, though it was applied
+            if self.wrote is not None and request.operation in self.WRITES:
+                await self.wrote(call)
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         writes = request.operation in self.WRITES
@@ -1591,6 +1603,8 @@ class SharedCuts(Cuts):
         self.lock = asyncio.Lock()  # one write at a time, each followed by a look at the table
         self.arriving: set[asyncio.Future[Any]] = set()
         self.canceled: dict[str, str] = {}  # by token, on the emulator
+        #: Whose connections break (in memory): the client sends a request again by itself, also one that was applied.
+        self.breaks: random.Random | None = None
 
     async def deliver(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         """Sends a write. DynamoDB keeps the token of a transaction that it canceled for that request; MiniStack not."""
@@ -1612,13 +1626,27 @@ class SharedCuts(Cuts):
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         if request.operation not in self.WRITES:
             response = await call_next(request)
-            if self.client.backend != "memory":
+            if self.client.backend != "memory" or self.breaks is not None:
                 async with self.lock:  # what it read may not have been looked at yet
                     pass
             return response
 
         async def arrive() -> dynamoxy.Response:
             async with self.lock:
+                if self.breaks is not None and self.breaks.random() < 0.3:
+                    # An update that checks no version is applied again, with another one: nothing looks in between.
+                    condition = str(request.params.get("condition_expression"))
+                    checked = {
+                        name
+                        for key, name in (request.params.get("expression_attribute_names") or {}).items()
+                        if key in condition
+                    }
+                    applied = self.breaks.random() < 0.5 and (
+                        request.params.get("version") is None or "version" in checked
+                    )
+                    testing.inject_fault(
+                        self.client, operation=request.operation, lose_response=applied, refuse_connection=not applied
+                    )
                 return await self.deliver(call, request, call_next)
 
         # A caller that is cancelled does not take its request back. Nor does one whose deadline passes, on the
@@ -2199,15 +2227,22 @@ async def run_shared(
     steps: int,
     rate: float = 0.25,
     model: type[Board] | None = None,
+    breaks: bool = False,
 ) -> Round:
-    """A :class:`SharedRound` of ``steps`` steps for each task; ``direct`` reads the same store."""
+    """A :class:`SharedRound` of ``steps`` steps for each task; ``direct`` reads the same store.
+
+    ``breaks``: connections break too, and the in-memory ``client`` sends the requests again within a call.
+    """
 
     async def look(model: type[Any]) -> list[dict[str, Any]]:
         if client.backend == "memory":
             return testing.items(client, model)
         return await direct.model(model).table.scan(consistent=True).all()
 
-    return await SharedRound(client, look, seed=seed, rate=rate, model=model).run(steps)
+    shared = SharedRound(client, look, seed=seed, rate=rate, model=model)
+    if breaks:
+        shared.cuts.breaks = random.Random(f"{seed}/breaks")
+    return await shared.run(steps)
 
 
 # ---- a round --------------------------------------------------------------------------------

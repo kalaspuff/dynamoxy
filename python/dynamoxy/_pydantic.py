@@ -102,6 +102,8 @@ class PydanticAdapter:
 
     #: Field values live in the instance ``__dict__`` (``get`` is ``__dict__.get``).
     dict_backed = True
+    #: Pydantic validates what an item holds: its validators may make other values of it.
+    converts_stored = True
 
     def __init__(self, model: type[BaseModel]) -> None:
         """An adapter of ``model``.

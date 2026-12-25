@@ -467,7 +467,7 @@ class BatchWriter:
             point, operation = ("after_save", "batch_put") if write.kind == "put" else ("after_delete", "batch_delete")
             if hooks.has(point, type(write.instance)):
                 try:
-                    await hooks.run(point, write.written(), write.repository._context(operation))
+                    await write.repository._run_after(point, write.written(), operation)
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if unprocessed:

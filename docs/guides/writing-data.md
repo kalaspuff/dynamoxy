@@ -256,9 +256,9 @@ await users.save(user)                          # stores it
 
 This holds for `update(token=...)` and for the updates of a transaction too. When you assigned a field that the update changes as well:
 
-- **An action that replaces the value wins**: `set(value)`, `remove()` and every field of a `patch()`. The update came after the
+- **An action that replaces the value wins**: `set()` to a value or from other attributes, `remove()` and every field of a `patch()`. The update came after the
   assignment.
-- **An action that depends on the stored value is refused** before anything is sent: `add()`, `increment()`, `append()`, a member of a
+- **An action that depends on the attribute's stored value is refused** before anything is sent: `add()`, `increment()`, `append()`, a member of a
   map or document. The item would hold one of the two changes, and the instance the other. The error is a `ConditionalCheckFailedError`
   (`VersionConflictError` with a `version()`) and names the field: `save()` the instance first, or `refresh()` it to drop your change. Nothing is refused when
   the instance already holds what the update makes of the stored value.

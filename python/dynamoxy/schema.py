@@ -901,6 +901,7 @@ class ModelState:
             (the key of one it deleted). A flush would undo it with one of those puts.
         put_at: The call (``calls``) of the last answered put that checked no version. With a version, an earlier one
             that is answered after it does not take the instance back to its item.
+        put_from: The version that the instance held as that put was called, and the one that the put stored.
         flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
@@ -923,7 +924,8 @@ class ModelState:
     read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
     loose: list[Any] | None = None  # as reads
-    put_at: int = 0  # as reads
+    put_at: int = 0  # as reads, and so is the one below
+    put_from: tuple[Any, Any] | None = None
 
     @property
     def loaded(self) -> bool:
@@ -1597,6 +1599,9 @@ class ModelSchema:
             if spec.role is None and spec.template is None and not spec.set_on_writes and not spec.from_key
         )
         self._changeable_by_attribute = {field[1]: field for field in self._changeable}
+        self._changeable_names = tuple(name for name, *_ in self._changeable)
+        self._changeable_encoders = {name: encode for name, _, encode, _ in self._changeable}
+        self._converts_stored: bool = getattr(self.adapter, "converts_stored", False)
         # Those whose values cannot change in place, with their names and attributes: one that is the very object of
         # the item is unchanged. And the others.
         whole = [_is_whole(self.fields[name].codec) for name, *_ in self._changeable]
@@ -2226,8 +2231,7 @@ class ModelSchema:
             load_stored = self._load_stored
             if load_stored is not None:
                 instance = load_stored(values, stored, repository)
-                if self._remade:
-                    self.note_given(instance, self._remade)
+                self._note_loaded(instance, values)
                 return instance
             instance = self.adapter.load(values)
         except ItemDecodeError:
@@ -2304,7 +2308,7 @@ class ModelSchema:
                 value, was = get(name), stored.get(other[1])
                 if type(value) is not type(was) or type(value) not in _ATOMS:
                     fields = (other, *fields)
-                elif value != was and not (given and name in given and _is_same(value, given[name])):
+                elif value != was and not (given and name in given and self._is_same(name, value, given[name])):
                     unsaved.add(name)
         else:
             fields = [self._changeable_by_attribute[name] for name in only if name in self._changeable_by_attribute]
@@ -2324,11 +2328,29 @@ class ModelSchema:
                     continue
             except Exception:  # noqa: BLE001, S110 - codecs raise anything: no value that a read gives
                 pass
-            if given and name in given and _is_same(value, given[name]):
+            if given and name in given and self._is_same(name, value, given[name]):
                 continue
-            if not _is_same(value, self._read(name, attribute, stored)):
+            if not self._is_same(name, value, self._read(name, attribute, stored)):
                 unsaved.add(name)
         return unsaved
+
+    def differs(self, name: str, value: Any, other: Any) -> bool:
+        """Whether a value of the field ``name`` is another one than ``other``, which the instance held before."""
+        return _differs(value, other) and not self._stores_alike(name, value, other)
+
+    def _is_same(self, name: str, value: Any, other: Any) -> bool:
+        """Whether a value of the field ``name`` is ``other``, and of its type."""
+        return _is_same(value, other) or self._stores_alike(name, value, other)
+
+    def _stores_alike(self, name: str, value: Any, other: Any) -> bool:
+        """Whether two values that Python says differ are stored as one: of a type without ``__eq__``, each copy is."""
+        encode = self._changeable_encoders.get(name)
+        if encode is None or type(value) is not type(other) or type(value) in _ATOMS or encode is type(value):
+            return False
+        try:
+            return _is_stored(encode(value), encode(other), untyped=True)
+        except Exception:  # noqa: BLE001 - codecs raise anything: no value that is stored
+            return False
 
     def _read(self, name: str, attribute: str, item: Mapping[str, Any]) -> Any:
         """What the field ``name`` of ``item`` reads as (``MISSING``: nothing that another read would give too)."""
@@ -2342,6 +2364,34 @@ class ModelSchema:
             return empty if empty is not MISSING else spec.initial() if spec.has_default else None
         except Exception:  # noqa: BLE001 - codecs and default factories raise anything
             return MISSING
+
+    @functools.cached_property
+    def _loads_alike(self) -> Callable[[Mapping[str, Any], Mapping[str, Any]], bool]:
+        """Whether an instance holds the values that it was made of: one expression, as each read asks it."""
+        names = [repr(name) for name in self._changeable_names]
+        same = " and ".join(f"(now[{name}] is was[{name}] or now[{name}] == was[{name}])" for name in names)
+        return eval(f"lambda now, was: {same or True}", {"__builtins__": {}})  # type: ignore[no-any-return]  # noqa: S307
+
+    def _note_loaded(self, instance: Any, values: Mapping[str, Any]) -> None:
+        """Notes what ``instance``, just made of the decoded ``values``, holds beside its item (:meth:`note_given`).
+
+        A default that each read makes anew, and what a model's own validation (pydantic's) made of a value: another
+        one, or one that it derived.
+        """
+        beside = self._remade
+        if self._converts_stored:
+            now = instance.__dict__
+            try:
+                same = self._loads_alike(now, values)
+            except Exception:  # noqa: BLE001 - it lacks one, or an application's type does not compare
+                same = False
+            if not same:
+                names = self._changeable_names
+                beside = beside.union(
+                    name for name in names if _differs(now.get(name, MISSING), values.get(name, MISSING))
+                )
+        if beside:
+            self.note_given(instance, beside)
 
     def note_given(self, instance: Any, only: Iterable[str] | None = None) -> None:
         """Notes what ``instance``, just read, holds beside its item (``ModelState.given``): all of it was given."""
@@ -2434,8 +2484,7 @@ class ModelSchema:
             read_item = item if isinstance(item, dict) else dict(item)
             state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item), read=read)
             instance = load_partial(values, state, unset)
-            if self._remade:
-                self.note_given(instance, self._remade)
+            self._note_loaded(instance, values)
             return instance  # noqa: TRY300
         except ItemDecodeError:
             raise
@@ -3115,6 +3164,16 @@ def _is_same(value: Any, other: Any) -> bool:
         return type(value) is type(other) and bool(value == other) and is_alike(value, other)
     except Exception:  # noqa: BLE001 - an application's type whose comparison fails
         return False
+
+
+def _differs(value: Any, other: Any) -> bool:
+    """Whether a value differs from another (one that cannot be compared differs)."""
+    if value is other:
+        return False
+    try:
+        return bool(value != other) or not is_alike(value, other)
+    except Exception:  # noqa: BLE001 - an application's type whose comparison fails
+        return True
 
 
 def is_alike(value: Any, other: Any) -> bool:

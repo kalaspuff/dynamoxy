@@ -25,8 +25,9 @@ One rule says what an instance holds after a write:
 
 * **The item** comes from a read, or from the answer of a write. When that answer was lost, the next write of the instance finds the
   item stored, and that is the same answer, only later.
-* **A change** is a field whose value is not what the item says, nor what came with the item: an `after_load` hook's value, a default that
-  each read makes anew. dynamoxy compares the values with the item when it needs to know. It records no assignments, so that a list or
+* **A change** is a field whose value is not what the item says, nor what came with the item: an `after_*` hook's value, a default that
+  each read makes anew, what a pydantic model's validators made of a stored value or derived from it. Values of a type without `__eq__` are
+  compared as they are stored. dynamoxy compares the values with the item when it needs to know. It records no assignments, so that a list or
   document that is changed in place counts too. `dynamoxy.changes()` lists the changes.
 * **A write stores** the whole instance if it is a `create()`, `put()` or `save()`, and the attributes that its actions name if it is an
   `update()` or `patch()`. A field that was assigned again after the call is a change still.
@@ -40,8 +41,8 @@ One rule says what an instance holds after a write:
 So an answered `update()` keeps what was assigned to other fields, the instance shows the stored item with it, and the next `save()` stores it.
 The same holds for `patch()`, `update(token=)` and the updates of a transaction. From the rule follows:
 
-* **Both changed one field.** `update()` was called after the assignment. An action that replaces the value (`set()`, `remove()`, every
-  field of a `patch()`) is the later change, and wins. One that depends on the stored value (`add()`, `append()`, a member of a map) is refused
+* **Both changed one field.** `update()` was called after the assignment. An action that replaces the value (`set()`, also from other attributes, `remove()`, every
+  field of a `patch()` and what its `before_save` hook changes) is the later change, and wins. One that depends on the attribute's stored value (`add()`, `append()`, a member of a map) is refused
   before anything is sent, with `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`): the item would hold one change and the
   instance the other, and a `save()` would undo the update. The error says to `save()` first, or to `refresh()`. It is not refused when the
   instance holds just what the update makes of its item, as code does that changes both alike.
@@ -110,10 +111,11 @@ Pickled instances name the values that came with the item by field, as Python va
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
   maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, an `update()`
   takes 16 to 19% longer than before (57 instead of 48 µs, with a `version()` and times 72 instead of 62), 20 to 25% beside an unsaved change, 4% with a list and a map of
-  1,000 values each, and a `patch()` 13 to 16%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before within 4%, and a transaction up to 5% less.
+  1,000 values each, and a `patch()` 13 to 16%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before within 4%, but for items read as pydantic models (0.3 to 0.7 µs each, about 20% of making the instance), and a transaction up to 5% less.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
   and applied, only the later one is recognized.
   An update without `token=` that was cut, and that another task's answer or read brought into the shared instance, counts again when it is made again: nothing tells it from a second one.
   Two `put()` calls that overlap may be applied in the other order than they were called, which no answer tells. The instance may then hold the older one of them.
+  With a `version()`, an `update()` that was made on the one and is answered after the other shows that: `put()` and `save()` are refused until a `refresh()`.

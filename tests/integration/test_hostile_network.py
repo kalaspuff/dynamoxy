@@ -327,13 +327,16 @@ def test_histories_of_instances_lose_and_repeat_nothing(
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 
 
-async def shared(seed: str, steps: int, rate: float, ended: collections.Counter[str]) -> list[str]:
+async def shared(
+    seed: str, steps: int, rate: float, ended: collections.Counter[str], *, breaks: bool = False
+) -> list[str]:
     """A round of tasks that share instances: what it says was lost, repeated or misreported."""
+    again = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0.0001, max_delay=0.0001)
     async with (
-        testing.memory_client(tables=BOARDS, retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(tables=BOARDS, retry=again if breaks else dynamoxy.RetryPolicy.none()) as client,
         testing.memory_client(store=client.store) as direct,
     ):
-        result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate)
+        result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate, breaks=breaks)
         tally = result.tally
         ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
         return result.violations
@@ -376,15 +379,19 @@ def test_tasks_that_shared_instances_and_lost_a_write_lose_none(seed: str, steps
 
 
 @pytest.mark.timeout(900 if LONG else 180)
-def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
-    """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again."""
+@pytest.mark.parametrize("breaks", [False, True])
+def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str], breaks: bool) -> None:
+    """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again.
+
+    ``breaks``: requests are sent again within a call as well, each update with a version of its own.
+    """
     ended: collections.Counter[str] = collections.Counter()
 
     for number in range(10_000 if LONG else 400):
         seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         steps = (3, 6, 12)[number // 3 % 3]
-        violations = loops.run_alone(shared(seed, steps, rate, ended))
-        assert not violations, f"run_shared(seed={seed!r}, steps={steps}, rate={rate}): {violations[:3]}"
+        violations = loops.run_alone(shared(seed, steps, rate, ended, breaks=breaks))
+        assert not violations, f"run_shared(seed={seed!r}, steps={steps}, {rate=}, {breaks=}): {violations[:3]}"
         capsys.readouterr()
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 

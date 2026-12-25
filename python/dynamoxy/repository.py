@@ -139,7 +139,6 @@ from dynamoxy.schema import (
     _KnownValues,
     _makes_value,
     invalid_given,
-    is_alike,
     prefix_of,
     registry_generation,
     schema_of,
@@ -253,16 +252,6 @@ _LOOSE_WRITES = 5
 _PENDING_WRITES = 20
 
 
-def _differs(value: Any, other: Any) -> bool:
-    """Whether a field's value differs from another (a value that cannot be compared differs)."""
-    if value is other:
-        return False
-    try:
-        return bool(value != other) or not is_alike(value, other)
-    except Exception:  # noqa: BLE001 - an application's type whose comparison fails
-        return True
-
-
 def _same_stored(one: Mapping[str, Any], other: Mapping[str, Any], name: str) -> bool:
     """Whether two stored items hold the same value in an attribute, or both have none."""
     if name in one and name in other:
@@ -329,7 +318,7 @@ class _Basis:
         self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held.
         self.checked: bool = checked
-        #: The version that it stores, if any.
+        #: The version that it stores, if any: a later attempt of an update stores another (:func:`_same_version`).
         self.left: Any = None
 
     def on(self, settled: tuple[_Basis, ...]) -> _Basis:
@@ -373,7 +362,7 @@ class _View(NamedTuple):
 
     instance: Any  # of the item, with the changes that the earlier write did not store on top
     found: tuple[_WritePlan, ...]  # the earlier writes, the one whose item it is first
-    values: dict[str, Any]  # what the instance held then
+    values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
 
 
 def _repeat_guard(write_id: str) -> Condition:
@@ -1191,12 +1180,17 @@ class Repository[M]:
         astray = {name for name in state.astray if name in kept} if state.astray else set[str]()
         if schema.version_field is not None:
             if self._holds_newer(instance, basis, item):
-                self._end_changes(instance, basis)
+                if self._is_undecided(state, basis):
+                    self._leave_undecided(instance, basis)
+                else:
+                    self._end_changes(instance, basis)
                 return
             # A write with a token that was made before checks nothing, and another writer may have written the item
             # until a transaction's was read: then it holds another version than the one that this write stored.
             version = item.get(schema.version_field.attribute)
-            its_own = basis.stores is None or (basis.checked and basis.left in (None, version))
+            its_own = basis.stores is None or (
+                basis.checked and (basis.left is None or _same_version(version, basis.left))
+            )
             follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
                 for name in kept:
@@ -1274,7 +1268,7 @@ class Repository[M]:
         for one in basis.settled:  # which name none that a put was made on
             chain += one.settled
         base = (basis.base or {}).get(field.attribute)
-        if version is None or basis.left != version:
+        if not _same_version(version, basis.left):
             return False
         if not all(one.checked and (one.base or {}).get(field.attribute) == base for one in chain):
             return False
@@ -1283,8 +1277,24 @@ class Repository[M]:
         if state.last is None:
             return basis.base is not None  # it was deleted since
         now = state.last.get(field.attribute)
-        known = (base, *(one.left for one in chain))
-        return now is not None and now not in known
+        return now not in (None, base) and not any(_same_version(now, one.left) for one in chain)
+
+    def _is_undecided(self, state: ModelState, basis: _Basis) -> bool:
+        """Whether the item of an instance that :meth:`_holds_newer` may be older than what the write of ``basis`` left.
+
+        A ``put()`` stored it that was called before this write, and on another item than this one: the one that this
+        write was made on came between the two calls, so that the put was applied before that one, or after this write.
+        """
+        field = self.schema.version_field
+        if field is None or state.put_from is None or state.last is None or state.put_at >= basis.at:
+            return False
+        made_on, left = state.put_from
+        return state.last.get(field.attribute) == left and (basis.base or {}).get(field.attribute) != made_on
+
+    def _leave_undecided(self, instance: M, basis: _Basis) -> None:
+        """Ends the changes that the write of ``basis`` stored: nothing tells whether ``instance`` holds its item."""
+        self._end_changes(instance, basis)
+        self._fall_behind(instance)
 
     def _contradicted(
         self, instance: M, names: Iterable[str], item: dict[str, Any], bases: Iterable[_Basis] = ()
@@ -1360,7 +1370,7 @@ class Repository[M]:
             later = set()
             for name, value in (basis.values or {}).items():
                 now = get(instance, name)
-                if now is not value and _differs(now, value) and (basis.base is last or name in unsaved):
+                if now is not value and schema.differs(name, now, value) and (basis.base is last or name in unsaved):
                     later.add(name)
             if not unsaved:
                 return {name: get(instance, name) for name in later} if later else {}
@@ -1393,7 +1403,7 @@ class Repository[M]:
         later = set(then)
         if basis.stores is None:
             later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
-        return {name for name in later if name not in then or _differs(get(name), then[name])}
+        return {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
 
     def _stores(self, basis: _Basis) -> AbstractSet[str]:
         """The fields that the write of ``basis`` stores for sure, if it was applied."""
@@ -2014,7 +2024,7 @@ class Repository[M]:
         lost = schema.unsaved(called, item, given)
         if lost:
             lost -= schema.unsaved(instance, state.last, state.gave())
-        names = sorted(name for name in lost if _differs(called[name], schema.adapter.get(instance, name)))
+        names = sorted(name for name in lost if schema.differs(name, called[name], schema.adapter.get(instance, name)))
         if not names:
             if edited is not None and state.stored is not None and not state.behind:
                 edited.follow(state.stored)
@@ -2083,9 +2093,12 @@ class Repository[M]:
             # When another put gave the instance its item meanwhile, one that was called earlier does not take it back.
             older = self._holds_newer(instance, basis, item) if basis.checked else basis.at < state.put_at
             if older and state.reads is basis.reads and state.last is not basis.base:
+                if basis.checked and self._is_undecided(state, basis):
+                    self._leave_undecided(instance, basis)
                 return
             if not basis.checked:
-                state.put_at = basis.at
+                field = schema.version_field.attribute
+                state.put_at, state.put_from = basis.at, ((basis.base or {}).get(field), item.get(field))
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
         if view is not None and basis is not None and state is not None:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
@@ -2105,7 +2118,7 @@ class Repository[M]:
         adapter = schema.adapter
         if view is not None:
             for name in schema.fields:
-                if adapter.get(instance, name) is view.values.get(name):
+                if not schema.differs(name, adapter.get(instance, name), view.values.get(name)):
                     adapter.set(instance, name, adapter.get(view.instance, name))
             if state is not None:
                 state.reads = object()  # it took values from an item, as by a read
@@ -2741,8 +2754,8 @@ class Repository[M]:
         if version is None or state is None or basis is None or state.last is basis.base:
             return
         held = (state.last or {}).get(version.attribute)
-        its_own = ((basis.base or {}).get(version.attribute), *(one.left for one in basis.settled))
-        if held is None or (held not in its_own and held != item.get(version.attribute)):
+        its_own = held in ((basis.base or {}).get(version.attribute), item.get(version.attribute))
+        if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.settled)):
             raise self._version_conflict(self._write_key(instance), held, item)
 
     def _view(
@@ -2770,7 +2783,8 @@ class Repository[M]:
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
-        return _View(seen, (earlier, *(view.found if view is not None else ())), schema.values(instance))
+        held = {name: _copied(value) for name, value in schema.values(instance).items()}
+        return _View(seen, (earlier, *(view.found if view is not None else ())), held)
 
     def _later_than_put(self, instance: M, basis: _Basis) -> bool:
         """Whether ``instance`` holds anything in its fields that the put of ``basis``, found stored, did not store."""
@@ -2779,7 +2793,9 @@ class Repository[M]:
         later = self.schema.unsaved(instance, basis.item, given)
         get = functools.partial(self.schema.adapter.get, instance)
         then = basis.values
-        return any(then is None or name not in then or _differs(get(name), then[name]) for name in later)
+        return any(
+            then is None or name not in then or self.schema.differs(name, get(name), then[name]) for name in later
+        )
 
     def _check_values(
         self, instance: M, called: _Basis, earlier: _WritePlan, item: dict[str, Any], operation: str
@@ -2835,12 +2851,16 @@ class Repository[M]:
                     continue  # it was not the last write of the item when `earlier` was applied
                 then = write.basis.values or {}
                 older = {
-                    name for name in kept.keys() & self._stores(write.basis) if not _differs(kept[name], then[name])
+                    name
+                    for name in kept.keys() & self._stores(write.basis)
+                    if not schema.differs(name, kept[name], then[name])
                 }
                 if older and write.call is not None:
                     with contextlib.suppress(DynamoxyError):  # unless it stores that very value, as of changes()
                         if write.patch is not None:  # one that saves the whole item has no actions
-                            older = {name for name in older if _differs(kept[name], write.patch[0].get(name))}
+                            older = {
+                                name for name in older if schema.differs(name, kept[name], write.patch[0].get(name))
+                            }
                         else:
                             older &= schema.unsaved(instance, self._evaluate(state.last or {}, write.call[0]))
                 doubtful |= older
@@ -4220,7 +4240,8 @@ class Repository[M]:
         expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
         basis: _Basis | None = None
         if own is not None:
-            held = {name: schema.adapter.get(own, name) for name in given}
+            # What the patch changes, a hook's fields included, is known once it is made (_patched_basis).
+            held = {name: schema.adapter.get(own, name) for name in {**given, **schema._changeable_encoders}}
             basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=bool(expected))
             paths = {name: schema._path(schema.fields[name].attribute) for name in given}
             basis.actions = [
@@ -4272,12 +4293,16 @@ class Repository[M]:
                 raise failure  # noqa: TRY301 - handled as what it raises itself
         except BaseException:
             if own is not None and basis is not None:
-                self._keep_cut_patch(own, basis.on(self._bases(found)), pending, found, edit, call, puts)
+                self._keep_cut_patch(own, basis, pending, found, edit, call, puts)
             raise
         if edit.gone:
             raise self._not_found(key, None, "does not exist")
         if settled is not None and own is not None and state is not None and basis is not None:
             earlier, stored = settled
+            if earlier.basis is not None:  # with what its hook changed
+                basis.stores = {**(earlier.basis.stores or {}), **(basis.stores or {})}
+                basis.actions = earlier.basis.actions
+            basis = self._patched_basis(basis, [], edit)
             self._take(own, self._basis_of_same(basis, earlier), stored, "patch", applied=False)
             await self._end_same(own, state, earlier, puts)
             return own
@@ -4299,14 +4324,25 @@ class Repository[M]:
             _end_pending(state, pending, left)
         return own
 
-    def _patched_basis(self, basis: _Basis, found: list[_WritePlan], edit: Edit[M]) -> _Basis:
-        """``basis`` of a :meth:`patch` that was applied, with all that it changed: a hook changes other fields too."""
+    def _patched_basis(
+        self, basis: _Basis, found: list[_WritePlan], edit: Edit[M], left: dict[str, Any] | None = None
+    ) -> _Basis:
+        """``basis`` of a :meth:`patch`, with all that it changed: a ``before_save`` hook changes other fields too.
+
+        ``left``: the item that it stored, if it is not the one that ``edit`` left.
+        """
         basis = basis.on(self._bases(found))
-        if edit.left is not None:
-            changed = (
-                name for name in edit.left.keys() | edit.item.keys() if not _same_stored(edit.left, edit.item, name)
-            )
-            basis.stores = {**dict.fromkeys(changed, True), **(basis.stores or {})}
+        left = left if left is not None else edit.left
+        stores = basis.stores or {}
+        if left is not None:
+            changed = [name for name in left.keys() | edit.item.keys() if not _same_stored(left, edit.item, name)]
+            basis.stores = stores = {**stores, **dict.fromkeys(changed, True)}
+            basis.actions = [
+                UpdateAction("SET", path, Value(left[attribute])) if attribute in left else path.remove()
+                for attribute, path in ((attribute, self.schema._path(attribute)) for attribute in stores)
+            ]
+        fields = self.schema.fields
+        basis.values = {name: value for name, value in (basis.values or {}).items() if fields[name].attribute in stores}
         return basis
 
     def _keep_cut_patch(
@@ -4351,18 +4387,22 @@ class Repository[M]:
         version = self.schema.version_field
         if version is not None and write.prepared is not None:
             write.new_version = write.prepared[0].get(version.attribute)
-        write.owner, write.after, write.basis, write.known = own, after, basis, pending
+        left = write.prepared[0] if write.prepared is not None else None
+        write.owner, write.after, write.known = own, after, pending
+        write.basis = self._patched_basis(basis, found, edit, left)
         # An update() of an overridden save() is not the whole patch: the same one again is made on its item.
         write.patch = call if write.prepared is not None else None
         self._keep_pending(state, write)
 
-    @staticmethod
     def _same_patch(
-        first: tuple[dict[str, Any], Condition | None], second: tuple[dict[str, Any], Condition | None]
+        self, first: tuple[dict[str, Any], Condition | None], second: tuple[dict[str, Any], Condition | None]
     ) -> bool:
         """Whether two calls of :meth:`patch` give the same values, on the same condition."""
-        return not _differs(first[0], second[0]) and Repository._same_update(
-            ((), first[1], False), ((), second[1], False)
+        values, others = first[0], second[0]
+        return (
+            values.keys() == others.keys()
+            and not any(self.schema.differs(name, value, others[name]) for name, value in values.items())
+            and self._same_update(((), first[1], False), ((), second[1], False))
         )
 
     def patch_actions(
@@ -4477,7 +4517,8 @@ class Repository[M]:
         basis.values = {
             name: value
             for name, value in (basis.values or {}).items()
-            if stores.get(fields[name].attribute, True) or (name in then and not _differs(value, then[name]))
+            if stores.get(fields[name].attribute, True)
+            or (name in then and not self.schema.differs(name, value, then[name]))
         }
         if before is not None:
             basis.settled = before.settled  # it was made on their items, which the instance never took
@@ -5638,7 +5679,7 @@ class Repository[M]:
         for instance in instances:
             if hooks.has(point, type(instance)):
                 try:
-                    await hooks.run(point, instance, self._context(operation))
+                    await self._run_after(point, instance, operation)
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if left:

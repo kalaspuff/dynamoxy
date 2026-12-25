@@ -1059,7 +1059,13 @@ class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
 
     def replaces(self) -> bool:
         """Whether the attribute's whole value is another one after it, whatever it was before."""
-        return len(self.path.elements) == 1 and (self.kind == "REMOVE" or self.literal()[0])
+        if len(self.path.elements) != 1 or self.kind not in ("SET", "REMOVE"):
+            return False
+        if self.kind == "REMOVE" or isinstance(self.operand, Value):
+            return True
+        read: set[str] = set()
+        _operand_roots(self.operand, read)
+        return str(self.path.elements[0]) not in read
 
     def __repr__(self) -> str:
         builder = ExpressionBuilder(shows=True)
