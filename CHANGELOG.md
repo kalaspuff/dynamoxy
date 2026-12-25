@@ -55,6 +55,20 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
+### Values refused that were stored or converted before
+
+What the guides promised, and the code did not keep. Each raises an error now, before any request unless it says otherwise:
+
+- `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
+  (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
+  stores it under another, is refused.
+- An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **Reads of a `JsonValue` field** raise `ItemDecodeError` for a set or binary data that another writer stored. A `PydanticModel` turned them into a list and text, and the next `save()`
+  stored that. Declare the field `Any` to read them.
+- A model with `entity=FieldValue(...)` leaves the items of models that a `_type` names to them: `get()` returns `None` for one, and an `update()` by key raises `ItemDecodeError`.
+- An unsealed cursor whose key values are of another type raises `InvalidCursorError`, and an empty key value in a read `ValidationError`.
+- `field(min_length=1.5)`, and `inject_fault(unprocessed=True)` for an operation that is no batch, raise when they are called.
+
 ### Ambiguous key templates
 
 **Breaking:** a template that can give two items the same table key, index key or `unique` value raises `TypeError` when its model is
