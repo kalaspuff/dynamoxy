@@ -1459,9 +1459,8 @@ class Repository[M]:
             later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
             then = then or basis.called or {}
         later = {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
-        if later and (
-            state.pending or state.loose
-        ):  # a cut put left what its hooks made of a value: that assigns nothing
+        # What the hooks of a cut put made of a value assigns nothing.
+        if later and (state.pending or state.loose):
             for one in self._pending_bases(state):
                 hooked = one.called or {}
                 later -= {
@@ -2526,7 +2525,8 @@ class Repository[M]:
     async def _run_after(self, point: HookPoint, instance: M, operation: str) -> None:
         """Runs the ``after_*`` hooks of a write of ``instance``.
 
-        What they assign to it (a decrypted value) is no change of the application's: the next update may replace it.
+        What they assign to it (a decrypted value) is no change of the application's: the next update may replace it. A
+        value that the application assigned and did not save stays a change, whatever they make of it.
         """
         hooks = self.client.hooks
         if not hooks.has(point, type(instance)):
@@ -2542,7 +2542,8 @@ class Repository[M]:
         finally:
             values = instance.__dict__
             made = {name for name, *_ in schema._changeable if values.get(name) is not before.get(name)}
-            made |= schema.unsaved(instance, state.last, state.gave()) - changed  # in place
+            made |= schema.unsaved(instance, state.last, state.gave())  # in place
+            made -= changed
             if made:
                 schema.give(instance, made)
 

@@ -44,7 +44,7 @@ class Named(Row, table=TABLE, entity="Named"):
 
 
 class Valued(Row, table=TABLE, entity=dynamoxy.FieldValue("kind", "valued")):
-    kind: Attr[str] = field(template="valued")
+    kind: Attr[str] = field(template="valued")  # type: ignore[assignment]  # pyrefly: ignore[bad-override]
 
 
 class Short(Row, table=TABLE, entity=dynamoxy.SortKeyPrefix("p#")):
@@ -60,7 +60,13 @@ class Rest(Row, table=TABLE):
 
 
 MODELS: tuple[type[Row], ...] = (Named, Valued, Short, Long, Rest)
-SORT_KEYS = {Named: ("a", "x"), Valued: ("b", "y"), Short: ("p#1", "p#r"), Long: ("p#q#1", "p#q#2"), Rest: ("c", "z")}
+SORT_KEYS: dict[type[Row], tuple[str, str]] = {
+    Named: ("a", "x"),
+    Valued: ("b", "y"),
+    Short: ("p#1", "p#r"),
+    Long: ("p#q#1", "p#q#2"),
+    Rest: ("c", "z"),
+}
 
 
 INDEXES = ("by_lane", "by_lane_sk", "by_lane_alone", "by_kind", "keys_only", "keys_only_sk", "with_note")

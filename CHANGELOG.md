@@ -161,6 +161,9 @@ under the old ones, which only scans return. Stop the writers while you move the
   answer: it raised `WriteOutcomeUnknownError`, although it could be repeated.
 - `ExecuteTransaction` with an empty `client_request_token` is refused by the in-memory backend, as `TransactWriteItems` is. It took it for a token like any other.
 - A provisioned table that is restored as on-demand (`restore_backup()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
+- `restore_backup(billing=Billing.provisioned(...))` of an on-demand table with a global index gives each global index the table's capacity, as `update_settings()` does
+  ([#550](https://github.com/kalaspuff/dynamoxy/issues/550)). DynamoDB refused it. With provisioned billing it makes one more request before the restore, which needs the permission
+  `dynamodb:DescribeBackup`. The native `restore_table_from_backup` and `restore_table_to_point_in_time` take `global_secondary_indexes=`, and `describe_backup` returns the backup's.
 - **The in-memory backend answers what we asked DynamoDB on 2026-12-25 as DynamoDB did** ([docs/parity](docs/parity/README.md#what-dynamodb-answered-run-6)).
   A test may fail now where the statement or request fails in production:
   - PartiQL: a reserved word as the name of an attribute without quotes (`SELECT size`, `SET count = 1`; write `"size"`), a `?` within the list or map of a
@@ -170,7 +173,7 @@ under the old ones, which only scans return. Stop the writers while you move the
   - Capacity: a `SELECT` costs a read for each key or partition it names, and one for each of an on-demand table's four partitions when it names none (2 units rather than 0.5). A
     transaction's condition check costs 2 write units per KB, and an index entry that gets smaller costs its old size.
   - Tags with a key that is empty, too long, reserved (`aws:`) or of other characters, a value that is too long, and a call without tags.
-  - `restore_backup()` of an on-demand table with a global index as a provisioned one, for which DynamoDB wants the index's capacity too.
+  - A restore of an on-demand table as a provisioned one without a capacity for the table or for one of its global indexes.
   - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 

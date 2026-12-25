@@ -1141,7 +1141,10 @@ class Table:
 
         Args:
             backup_arn: The backup's ``arn``.
-            billing: Billing mode of the new table (default: the backed up table's).
+            billing: Billing mode of the new table (default: the backed up table's). With provisioned billing, a
+                ``DescribeBackup`` request is made before the restore: a table that was on demand gives every global
+                index the table's capacity, as :meth:`update_settings` does, since DynamoDB needs a capacity for
+                each. The indexes of a table that was provisioned keep their own.
             wait: Wait until the table is active, which takes DynamoDB minutes for a small table too, and can take
                 hours for a large one.
             timeout: Seconds to wait at most (an hour by default).
@@ -1157,7 +1160,20 @@ class Table:
         if billing is not None:
             params["billing_mode"] = billing.mode
             if billing.throughput is not None:
-                params["provisioned_throughput"] = (billing.throughput.read, billing.throughput.write)
+                throughput = (billing.throughput.read, billing.throughput.write)
+                params["provisioned_throughput"] = throughput
+                backup = await self.client.call("describe_backup", "DescribeBackup", backup_arn=backup_arn)
+                if backup["billing_mode"] != "PROVISIONED" and backup["global_secondary_indexes"]:
+                    # The override names the new table's global indexes, each in full: one left out is not restored.
+                    params["global_secondary_indexes"] = [
+                        {
+                            "index_name": index["index_name"],
+                            "key_schema": index["key_schema"],
+                            "projection": index["projection"],
+                            "provisioned_throughput": throughput,
+                        }
+                        for index in backup["global_secondary_indexes"]
+                    ]
         output = await self.client.call(
             "restore_table_from_backup", "RestoreTableFromBackup", table=self.physical_name, **params
         )

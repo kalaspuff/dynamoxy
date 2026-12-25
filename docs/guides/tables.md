@@ -169,7 +169,8 @@ don't restore again, which is refused as the table exists, but wait on with `tab
 table. With `wait=False` they return at once.
 
 `restore_backup(billing=...)` gives the new table another billing mode. DynamoDB restores an on-demand table as a provisioned one only with a
-capacity for each global index too, which `restore_backup()` cannot give: restore such a table as it is, and switch it with `table.update_settings(billing=...)` afterwards.
+capacity for each global index too, so `restore_backup()` gives each of them the table's, as `table.update_settings(billing=...)` does. It asks for the
+backup's indexes first (`DescribeBackup`), which the caller must be allowed to do. The indexes of a table that was provisioned keep their capacity.
 
 Restores create new tables; indexes and settings come from the backup, but TTL, tags, streams
 and auto scaling must be configured again. A point-in-time restore reads the table as it was at

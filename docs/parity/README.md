@@ -641,6 +641,8 @@ Run 6 answered what was open. Its answers leave these, which nothing asks yet. T
   both.
 - Whether a name behind a `#placeholder` counts toward the payload of a transaction as often as it is named, or once.
 - Whether a restore as `PROVISIONED` needs a capacity also when the source table is provisioned already, as the message says. The in-memory backend takes over the source's.
+- That a restore as `PROVISIONED` is taken with a capacity for each global index (`GlobalSecondaryIndexOverride`), as `restore_backup(billing=...)` sends it since run 6 showed the
+  refusal without, and how DynamoDB refuses an index in it that the source lacks. The in-memory backend follows the API reference, with a message of its own.
 - Whether the tags of `CreateTable` are refused like those of `TagResource`, and which characters a tag's value may hold. The in-memory backend holds the tags
   of a new table to the same rules, and takes any character in a value.
 

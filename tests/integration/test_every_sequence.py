@@ -360,6 +360,8 @@ class Sequence:
                 assert kind == "in transaction", f"{step} was refused: {refusal}"
                 assert self.unknown, f"{step} was refused: {refusal}"
             assert self.shown() == held, f"{step} was refused, and changed the instance"
+            if self.model is HookedSheet and kind in ("save", "put"):
+                self.sheet.open()  # a refused put leaves what its hook made, which would be sealed twice
             return
         except dynamoxy.WriteOutcomeUnknownError:
             assert end == "~", "only then an answer is lost"

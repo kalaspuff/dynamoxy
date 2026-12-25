@@ -478,6 +478,10 @@ pub struct BackupDescription {
     pub key_schema: Option<KeySchema>,
     /// Number of items in the source table when the backup was taken.
     pub item_count: Option<i64>,
+    /// Billing mode of the source table when the backup was taken.
+    pub billing_mode: Option<BillingMode>,
+    /// Global indexes of the source table when the backup was taken.
+    pub global_secondary_indexes: Vec<GlobalSecondaryIndex>,
 }
 
 /// Continuous backups and point-in-time recovery state of a table.

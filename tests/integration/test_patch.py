@@ -1432,7 +1432,7 @@ class ReadBack(PydanticModel, table="patch-read-back"):
 
     id: Annotated[str, dynamoxy.PartitionKey()]
     meta: Annotated[dict[str, Any], pydantic.AfterValidator(must_be_json)] = pydantic.Field(default_factory=dict)
-    expires: Annotated[datetime | None, dynamoxy.TTL(), pydantic.Field(gt=datetime(2030, 1, 1, tzinfo=UTC))] = None
+    expires: Annotated[datetime | None, dynamoxy.TTL(), pydantic.Field(gt=datetime(2066, 1, 1, tzinfo=UTC))] = None
     tags: Annotated[set[str] | None, pydantic.AfterValidator(not_none)] = pydantic.Field(default_factory=lambda: {"a"})
     name: Annotated[str, pydantic.Field(max_length=5), pydantic.AfterValidator(lambda text: f"{text}!")] = "ab"
 
@@ -1441,7 +1441,7 @@ class ReadBack(PydanticModel, table="patch-read-back"):
     ("body", "what"),
     [
         ({"meta": {"x": 1.5}}, "must be JSON"),
-        ({"expires": "2030-01-01T00:00:00.5Z"}, "greater than"),
+        ({"expires": "2066-01-01T00:00:00.5Z"}, "greater than"),
         ({"tags": []}, "must have a value"),
         ({"name": "12345"}, "at most 5"),
     ],
@@ -1463,7 +1463,7 @@ async def test_a_value_is_validated_as_it_reads_back(client: dynamoxy.Client, bo
         created.meta["x"] = 1.5
         with pytest.raises(dynamoxy.ValidationError, match=what):
             dynamoxy.changes(created)
-    good = {"meta": {"x": 1}, "expires": "2030-01-01T00:00:01.5Z", "tags": ["b"], "name": "abc"}
+    good = {"meta": {"x": 1}, "expires": "2066-01-01T00:00:01.5Z", "tags": ["b"], "name": "abc"}
     patched = await items.patch(key, good, fields=ALL_FIELDS)
     assert patched == await items.get(key, consistent=True)
 
