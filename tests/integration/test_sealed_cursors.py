@@ -298,6 +298,65 @@ async def test_a_cursor_of_another_query_of_the_partition_is_refused(
     assert [member.member_id for member in rest] == ["m1", "m2"]
 
 
+class NumberLine(Model, table="cursor-lines-n"):
+    line: Attr[str] = partition_key()
+    at: Attr[Decimal] = sort_key()
+
+
+class TextLine(Model, table="cursor-lines-s"):
+    line: Attr[str] = partition_key()
+    at: Attr[str] = sort_key()
+
+
+class BytesLine(Model, table="cursor-lines-b"):
+    line: Attr[str] = partition_key()
+    at: Attr[bytes] = sort_key()
+
+
+@pytest.mark.parametrize("secret", [None, SECRET])
+@pytest.mark.parametrize(
+    ("model", "values"),
+    [
+        (NumberLine, [Decimal(-10), Decimal("-9.5"), Decimal(2), Decimal("2.5"), Decimal(10)]),
+        (TextLine, ["a", "ab", "b", "\uffff", "\U0001f600"]),  # by UTF-8 bytes, unlike UTF-16 units
+        (BytesLine, [b"\x00", b"a", b"ab", b"\x80", b"\xff"]),
+    ],
+)
+async def test_every_cursor_of_a_key_condition_continues_it_and_no_other_does(
+    client_factory: ClientFactory, secret: str | None, model: type[Any], values: list[Any]
+) -> None:
+    client = client_factory(cursor_secret=secret)
+    await client.create_tables(model)
+    lines = client.model(model)
+    await lines.batch_put([model(line="l", at=value) for value in values])
+    whole = lines.query(model.line.eq("l")).page_size(1)
+    cursors = {}
+    async for page in whole.pages():
+        if page.items and page.cursor is not None:
+            cursors[page.items[0].at] = page.cursor
+    assert list(cursors) == values
+    low, high = values[1], values[3]
+    conditions = {
+        model.at == low: values[1:2],
+        model.at < high: values[:3],
+        model.at <= high: values[:4],
+        model.at > low: values[2:],
+        model.at >= low: values[1:],
+        model.at.between(low, high): values[1:4],
+    }
+    if model is not NumberLine:
+        conditions[model.at.begins_with(values[1][:1])] = [v for v in values if v[:1] == values[1][:1]]
+    for condition, selected in conditions.items():
+        query = whole.where(condition)
+        for value, cursor in cursors.items():
+            if value in selected:
+                rest = await query.after(cursor).all()
+                assert [item.at for item in rest] == selected[selected.index(value) + 1 :]
+            else:
+                with pytest.raises(dynamoxy.InvalidCursorError, match="outside this query's sort key condition"):
+                    await query.after(cursor).page()
+
+
 class NumberBox(Model, table="sealed-numbers"):
     box: Attr[Decimal] = partition_key()
     seq: Attr[int] = sort_key()

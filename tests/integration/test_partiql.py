@@ -27,6 +27,13 @@ async def test_insert_select_update_delete(client: dynamoxy.Client, table: str) 
         await client.execute(f"INSERT INTO \"{table}\" VALUE {{'pk': ?, 'sk': ?}}", "a", 1)
 
 
+async def test_a_statement_returns_the_rows_of_every_page(client: dynamoxy.Client, table: str) -> None:
+    text = "x" * 300_000  # a page ends at 1 MB
+    await client.table("items").batch_write(puts=[{"pk": "a", "sk": sk, "text": text} for sk in range(8)])
+    rows = await client.execute(f'SELECT * FROM "{table}" WHERE pk = ?', "a")
+    assert [row["sk"] for row in rows] == list(range(8))
+
+
 async def test_order_by(client: dynamoxy.Client, table: str, backend: str) -> None:
     if backend != "memory":
         pytest.skip("MiniStack does not parse ORDER BY, which DynamoDB supports on key attributes")

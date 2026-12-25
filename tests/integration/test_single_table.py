@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 import dynamoxy
+import dynamoxy.testing
 from dynamoxy import Attr, GlobalIndex, IndexDefinition, Model, Projection, field, partition_key, sort_key
 from dynamoxy.schema import schema_of
 from tests.helpers import record_consistent_reads
@@ -1273,6 +1274,91 @@ async def test_a_collection_refuses_an_index_that_none_of_its_models_declares(cl
     assert records.records == []
     assert len(await both.scan(index="by-region").all()) == 3
     assert len(await both.query(Purchase.region.eq("eu"), index="by-region").all()) == 3
+
+
+class Leaf(Model, table="tree", entity="Leaf"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+class Twig(Model, table="tree", entity="Twig", type_attribute="kind"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+class Bark(Model, table="tree", entity=dynamoxy.SortKeyPrefix("bark#")):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+class OldBark(Model, table="tree", entity=dynamoxy.SortKeyPrefix("bark#")):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+class Moss(Model, table="tree", entity=dynamoxy.SortKeyPrefix("moss#")):
+    pk: Attr[str] = partition_key()
+    other: Attr[str] = sort_key()
+
+
+class Untold(Model, table="tree"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+@pytest.mark.parametrize(
+    ("models", "message"),
+    [
+        ((), "needs at least one model"),
+        ((Leaf, Customer), "must share one table"),
+        ((LineItem,), "must share one table"),
+        ((Leaf, Untold), "every model of a collection needs entity="),
+        ((Leaf, Twig), "need the same type_attribute"),
+        ((Bark, OldBark), "have the sort key prefix 'bark#'"),
+        ((Bark, Moss), "need the same sort key attribute"),
+    ],
+)
+async def test_models_that_cannot_be_told_apart_make_no_collection(
+    models: tuple[type[Model], ...], message: str
+) -> None:
+    async with dynamoxy.testing.memory_client() as client:
+        with pytest.raises(TypeError, match=message):
+            client.collection(*models)
+
+
+async def test_a_collection_of_names_and_prefixes_reads_the_items_of_both(client: dynamoxy.Client) -> None:
+    await client.create_tables(Leaf)
+    table = client.model(Leaf).table
+    await client.model(Leaf).put(Leaf(pk="1", sk="a"))
+    await client.model(Bark).put(Bark(pk="1", sk="bark#1"))
+    # Items of no model of the collection: another name, none at all, and a type attribute that is no name.
+    await table.put({"pk": "1", "sk": "b", "_type": "Fruit"})
+    await table.put({"pk": "1", "sk": "c"})
+    await table.put({"pk": "1", "sk": "d", "_type": 5})
+    for models, expected in (((Leaf, Bark), ["a", "bark#1"]), ((Leaf,), ["a"]), ((Bark,), ["bark#1"])):
+        collection = client.collection(*models)
+        assert [item.sk for item in await collection.query(models[0].pk.eq("1")).all()] == expected
+        assert sorted(item.sk for item in await collection.scan().all()) == expected
+        assert await collection.query(models[0].pk.eq("1")).count() == len(expected)
+        assert await collection.scan().count() == len(expected)
+
+
+class Grown(Model, table="grown", entity=dynamoxy.FieldValue("record_type", "grown")):
+    pk: Attr[str] = partition_key()
+    record_type: Attr[str] = field(template="grown")
+    kind: Attr[str | None] = field(default=None)
+    by_kind = GlobalIndex("by_kind", partition_key=kind, projection=Projection.all())
+    by_type = GlobalIndex("by_type", partition_key=record_type, sort_key=pk)
+
+
+async def test_a_collection_reads_an_index_keyed_on_the_type_attribute(client: dynamoxy.Client) -> None:
+    await client.create_tables(Grown)
+    grown = client.model(Grown)
+    await grown.put(Grown(pk="1", kind="k"))
+    await grown.table.put({"pk": "2", "kind": "k", "record_type": "other"})
+    collection = client.collection(Grown)
+    assert [item.pk for item in await collection.scan(index="by_type").all()] == ["1"]
+    assert [item.pk for item in await collection.query(Grown.kind.eq("k"), index="by_kind").all()] == ["1"]
 
 
 async def test_collections_run_after_load_hooks_and_bind_what_they_read(client: dynamoxy.Client) -> None:

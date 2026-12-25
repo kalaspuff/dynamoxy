@@ -531,6 +531,50 @@ async def test_dict_level_items(client: dynamoxy.Client) -> None:
         table.query()
 
 
+async def test_dict_level_writes_hold_to_their_condition(client: dynamoxy.Client) -> None:
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"))
+    stored = {"pk": "a", "owner": "ada", "n": 1}
+    await table.put(stored)
+    key = {"pk": "a"}
+    refused = F("owner") == "bo"
+    for write in (
+        lambda: table.put({"pk": "a", "owner": "bo"}, condition=refused),
+        lambda: table.update(key, F("n").add(1), condition=refused),
+        lambda: table.delete(key, condition=refused),
+    ):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
+            await write()
+        assert caught.value.item == stored
+        assert await table.get(key) == stored
+    assert await table.delete(key, condition=F("owner") == "ada") is None
+    assert await table.get(key) is None
+
+
+async def test_dict_level_batch_reads_return_what_they_project(client: dynamoxy.Client) -> None:
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"))
+    await table.put({"pk": "a", "name": "Ada", "size": 1, "secret": "x"})
+    keys = [{"pk": "a"}]
+    assert await table.batch_get(keys, projection=["pk", "name"]) == [{"pk": "a", "name": "Ada"}]
+    assert await table.batch_get(keys) == [{"pk": "a", "name": "Ada", "size": 1, "secret": "x"}]
+    assert await table.batch_get([]) == []
+    await table.batch_write()
+
+
+async def test_the_options_of_new_tables_of_models_reach_dynamodb(client: dynamoxy.Client) -> None:
+    names = await client.create_tables(User, Event, stream="NEW_IMAGE", deletion_protection=True, tags={"team": "a"})
+    assert len(names) == 2
+    for name in ("users", "events"):
+        table = client.table(name)
+        found = await table.describe()
+        assert (found.stream_view_type, found.deletion_protection) == ("NEW_IMAGE", True)
+        assert await table.tags() == {"team": "a"}
+        with pytest.raises(dynamoxy.DynamoxyError):
+            await table.delete_table()
+        await table.update_settings(deletion_protection=False)
+
+
 async def test_a_batch_write_refuses_two_writes_of_one_key(client: dynamoxy.Client) -> None:
     """Also when they are in different requests, which DynamoDB would make in no set order."""
     table = client.table("plain")
@@ -967,3 +1011,230 @@ async def test_the_table_of_models_that_disagree_can_be_deleted(client: dynamoxy
     await client.delete_tables(Event, Measure, Scaled, Station)
     assert not await client.table("measures").exists()
     assert not await client.table("events").exists()
+
+
+async def test_the_options_of_a_new_table_reach_dynamodb(client: dynamoxy.Client) -> None:
+    sent: list[dict[str, Any]] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "CreateTable":
+            sent.append(dict(request.params))
+        return await call_next(request)
+
+    client.use(record)
+    table = client.table("with-options")
+    await table.create(
+        partition_key=("pk", "S"),
+        stream="NEW_IMAGE",
+        table_class="STANDARD_INFREQUENT_ACCESS",
+        encryption_key="alias/orders",
+        deletion_protection=True,
+        tags={"team": "orders"},
+    )
+    found = await table.describe()
+    assert (found.stream_view_type, found.table_class, found.deletion_protection) == (
+        "NEW_IMAGE",
+        "STANDARD_INFREQUENT_ACCESS",
+        True,
+    )
+    assert found.stream_arn is not None
+    assert await table.tags() == {"team": "orders"}
+    await client.table("plain").create(partition_key=("pk", "S"))
+    plain = await client.table("plain").describe()
+    assert (plain.stream_view_type, plain.deletion_protection) == (None, False)
+    # DescribeTable tells the key's ARN, which this alias has not here: the request holds it.
+    assert [params.get("sse_specification") for params in sent] == [(True, "KMS", "alias/orders"), None]
+    await table.update_settings(deletion_protection=False)
+
+
+@pytest.mark.parametrize(
+    ("mode", "throughput"), [("PROVISIONED", None), ("PAY_PER_REQUEST", dynamoxy.Throughput(1, 1))]
+)
+def test_billing_needs_the_capacity_of_its_mode(mode: Any, throughput: Any) -> None:
+    with pytest.raises(ValueError, match="provisioned billing needs throughput"):
+        dynamoxy.Billing(mode, throughput)
+
+
+class Leaf(Model, table="shared-shape", entity="Leaf"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    size: Attr[int] = field(default=0)
+    color: Attr[str] = field(default="")
+
+    by_color = GlobalIndex("by_color", partition_key=color, projection=Projection.include("size"))
+    by_size = GlobalIndex("by_size", partition_key=size, projection=Projection.keys_only())
+
+
+class Twig(Model, table="shared-shape", entity="Twig"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    size: Attr[int] = field(default=0)
+    color: Attr[str] = field(default="")
+    length: Attr[int] = field(default=0, attribute_name="len")
+
+    by_color = GlobalIndex("by_color", partition_key=color, projection=Projection.include("length"))
+    by_size = GlobalIndex("by_size", partition_key=size)
+
+
+class Bud(Model, table="shared-shape", entity="Bud"):
+    pk: Attr[str] = partition_key()
+
+
+class NumberedBud(Model, table="shared-shape", entity="NumberedBud"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[int] = sort_key()
+
+
+class LocalLeaf(Model, table="shared-shape", entity="LocalLeaf"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    size: Attr[int] = field(default=0)
+
+    by_size = LocalIndex("by_size", sort_key=size)
+
+
+@pytest.mark.parametrize("models", [(Leaf, Twig), (Twig, Leaf), (Leaf, Twig, Leaf)])
+async def test_an_index_that_models_share_holds_what_each_of_them_reads(
+    client: dynamoxy.Client, models: tuple[type[Any], ...]
+) -> None:
+    await client.create_tables(*models)
+    indexes = (await client.table("shared-shape").describe()).indexes
+    assert indexes["by_color"].projection == "INCLUDE"
+    assert sorted(indexes["by_color"].projected_attributes) == ["_type", "len", "size"]
+    assert indexes["by_size"].projection == "ALL", "one of them reads whole items through it"
+    assert await client.ensure_tables(*models) == []
+
+
+@pytest.mark.parametrize(
+    ("models", "what"),
+    [
+        ((Leaf, Bud), "the sort key"),
+        ((Bud, Leaf), "the sort key"),
+        ((Leaf, NumberedBud), "the sort key"),
+        ((Leaf, LocalLeaf), "index 'by_size'"),
+    ],
+)
+async def test_models_that_shape_their_table_differently_are_refused(
+    client: dynamoxy.Client, models: tuple[type[Any], ...], what: str
+) -> None:
+    with pytest.raises(TypeError, match=f"disagree about {what}"):
+        await client.create_tables(*models)
+    assert not await client.table("shared-shape").exists()
+
+
+async def test_models_without_a_table_have_none_to_create(client: dynamoxy.Client) -> None:
+    class Base(Model, abstract=True):
+        pk: Attr[str] = partition_key()
+
+    for create in (client.create_tables, client.ensure_tables, client.delete_tables):
+        with pytest.raises(TypeError, match="Base has no table; declare it with class Base"):
+            await create(Base)
+
+
+async def test_settings_change_one_at_a_time(client: dynamoxy.Client) -> None:
+    table = client.table("settings")
+    created = await table.create(partition_key=("pk", "S"), stream="KEYS_ONLY")
+    assert created.stream_view_type == "KEYS_ONLY"
+    changed = await table.update_settings(table_class="STANDARD_INFREQUENT_ACCESS")
+    assert (changed.table_class, changed.stream_view_type) == ("STANDARD_INFREQUENT_ACCESS", "KEYS_ONLY")
+    changed = await table.update_settings(stream=False)
+    assert (changed.table_class, changed.stream_view_type) == ("STANDARD_INFREQUENT_ACCESS", None)
+    changed = await table.update_settings(deletion_protection=True)
+    assert changed.deletion_protection
+    with pytest.raises(dynamoxy.ValidationError):
+        await table.delete_table()
+    # Another setting leaves the protection on.
+    assert (await table.update_settings(table_class="STANDARD")).deletion_protection
+    await table.update_settings(deletion_protection=False)
+    await table.delete_table()
+
+
+async def test_a_local_index_that_a_table_lacks_is_refused(client: dynamoxy.Client) -> None:
+    await client.table("shared-shape").create(partition_key=("pk", "S"), sort_key=("sk", "S"))
+    with pytest.raises(TypeError, match=r"lacks the local index 'by_size'; local indexes can only be created with"):
+        await client.ensure_tables(LocalLeaf)
+
+
+async def test_a_refused_index_is_reported_unless_another_writer_adds_it(client: dynamoxy.Client) -> None:
+    class Shape(Model, table="refused-index"):
+        pk: Attr[str] = partition_key()
+        size: Attr[int] = field(default=0)
+
+        by_size = GlobalIndex(partition_key=size)
+
+    await client.table("refused-index").create(partition_key=("pk", "S"))
+
+    async def refuse(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "UpdateTable":
+            raise dynamoxy.LimitExceededError("too many indexes")
+        return await call_next(request)
+
+    client.use(refuse)
+    with pytest.raises(dynamoxy.LimitExceededError, match="too many indexes"):
+        await client.ensure_tables(Shape)
+
+
+async def test_every_page_of_backups_and_tables_is_listed(client: dynamoxy.Client) -> None:
+    if client.store is None:
+        pytest.skip("MiniStack answers both lists in one page")
+    await asyncio.gather(*(client.table(f"many-{n:03}").create(partition_key=("pk", "S")) for n in range(101)))
+    assert await client.list_tables() == [f"many-{n:03}" for n in range(101)]
+    table = client.table("many-000")
+    made = {(await table.create_backup(f"backup-{n:03}")).name for n in range(101)}
+    assert {backup.name for backup in await table.backups()} == made
+    assert len(await table.backups()) == 101
+    assert await client.table("many-001").backups() == []
+
+
+async def test_a_restored_table_takes_the_billing_given(client: dynamoxy.Client, target: str) -> None:
+    if target == "localstack":
+        pytest.skip("LocalStack's free edition has no backups (UnknownOperationException)")
+    source = client.table("restore-source")
+    await source.create(partition_key=("pk", "S"))
+    await source.put({"pk": "a"})
+    backup = await source.create_backup("nightly")
+    if client.store is not None:  # MiniStack reads no ProvisionedThroughputOverride, and refuses the mode without it
+        provisioned = client.table("restore-provisioned")
+        made = await provisioned.restore_backup(backup.arn, billing=dynamoxy.Billing.provisioned(7, 3))
+        assert (made.billing_mode, made.read_capacity, made.write_capacity) == ("PROVISIONED", 7, 3)
+        assert await provisioned.get({"pk": "a"}) == {"pk": "a"}
+    await client.table("restore-again").restore_backup(backup.arn, wait=False)
+    again = await client.table("restore-again").wait_until_active()
+    assert again.billing_mode == "PAY_PER_REQUEST"
+    assert await client.table("restore-again").get({"pk": "a"}) == {"pk": "a"}
+    deleted = await source.delete_backup(backup.arn)
+    assert (deleted.name, deleted.arn) == ("nightly", backup.arn)
+    await source.enable_point_in_time_recovery()
+    started = await source.restore_to("restore-point", wait=False)
+    assert started.name == client.table_name("restore-point")
+    assert (await client.table("restore-point").wait_until_active()).active
+
+
+async def test_ensure_tables_creates_with_the_billing_given(client: dynamoxy.Client) -> None:
+    billing = dynamoxy.Billing.provisioned(6, 4)
+    assert await client.ensure_tables(Event, billing=billing) == [client.table_name("events")]
+    made = await client.table("events").describe()
+    assert (made.billing_mode, made.read_capacity, made.write_capacity) == ("PROVISIONED", 6, 4)
+    assert await client.ensure_tables(Event) == [], "an existing table keeps its billing"
+    assert (await client.table("events").describe()).billing_mode == "PROVISIONED"
+
+
+async def test_dict_level_index_reads_continue_after_a_limit(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    table = client.table("events")
+    await table.batch_write(puts=[{"stream": f"s{n % 2}", "seq": n, "kind": "k"} for n in range(9)])
+    query = table.query(F("kind") == "k", index="by_kind")
+    # A filter lets DynamoDB read past the last item returned: the cursor is made of the item's keys.
+    for read in (query, query.filter(F("stream") == "s0"), table.scan(index="by_kind")):
+        expected = [item["seq"] for item in await read.all()]
+        assert len(expected) >= 5
+        cursor, seen = None, []
+        while True:
+            pages = [page async for page in read.after(cursor).page_size(5).limit(2).pages()]
+            seen += [item["seq"] for page in pages for item in page.items]
+            cursor = pages[-1].cursor
+            if cursor is None:
+                break
+        assert seen == expected
+    with pytest.raises((ValueError, dynamoxy.ValidationError), match="nope"):
+        await table.query(F("kind") == "k", index="nope").project("seq").limit(2).all()

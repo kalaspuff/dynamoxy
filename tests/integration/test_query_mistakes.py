@@ -8,6 +8,7 @@ DynamoDB would run. A missing table names itself, and a refused connection is on
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import socket
 from decimal import Decimal
@@ -197,6 +198,8 @@ async def test_a_refused_connection_is_one_short_line() -> None:
         (lambda query: query.where((Entry.seq > 1) & (Entry.seq < 5)), "not several joined with &"),
         (lambda query: query.where((Entry.seq < 1) | (Entry.seq > 5)), "not alternatives joined with |"),
         (lambda query: query.where(~(Entry.seq == 1)), "not a negation (~)"),
+        (lambda query: query.where(F("seq").size() > 3), "compare the sort key seq itself"),
+        (lambda query: query.where(F("seq")["part"] > 3), "take the sort key seq itself, not a path into it"),
         (lambda query: query.where(Entry.seq.exists()), "not attribute_exists()"),
         (lambda query: query.where(Entry.seq > Entry.amount), "with values, not with attributes"),
         (lambda query: query.where(Entry.seq >= 1).where(Entry.seq <= 5), "one sort key condition"),
@@ -235,6 +238,54 @@ async def test_dict_level_queries_check_the_shape_of_where(client: dynamoxy.Clie
     error = refused(lambda: query.where(F("stream") == "t"))
     assert "the key condition has a condition on stream already" in str(error)
     assert await query.where(F("seq") >= 1).all() == []
+
+
+async def test_a_table_without_a_sort_key_takes_no_sort_key_condition(client: dynamoxy.Client) -> None:
+    await client.create_tables(User)
+    error = refused(lambda: client.model(User).query(User.user_id.eq("u1")).where(User.name == "Ada"))
+    assert "the table has no sort key, so where() takes no condition: filter on name" in str(error)
+
+
+async def test_a_hand_written_key_condition_is_sent_as_it_is(entries: dynamoxy.Repository[Entry]) -> None:
+    later = dynamoxy.condition("seq > :seq", values={":seq": 0})
+    assert await entries.query(Entry.account_id.eq("a")).where(later).count() == 1
+    assert await entries.query(Entry.account_id.eq("a")).filter(dynamoxy.condition("amount = label")).count() == 0
+
+
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [(1, "a"), ("a", 1), (b"a", "a"), (True, False), (True, 1), (1, False), (None, None), (Decimal("NaN"), 1)],
+)
+async def test_bounds_that_cannot_be_compared_are_refused_as_input(
+    entries: dynamoxy.Repository[Entry], low: Any, high: Any
+) -> None:
+    read = entries.table.scan().filter(F("other").between(low, high))  # left to DynamoDB: no TypeError of Python's
+    if entries.client.store is None:  # MiniStack compares some of them, and finds nothing
+        with contextlib.suppress(dynamoxy.ValidationError):
+            assert await read.all() == []
+        return
+    with pytest.raises(dynamoxy.ValidationError):
+        await read.all()
+
+
+async def test_bounds_of_between_may_be_attributes(entries: dynamoxy.Repository[Entry]) -> None:
+    found = {
+        "within": F("amount").between(F("seq"), 9),
+        "above": F("amount").between(0, F("seq")),
+        "size": F("label").size().between(1, 1),
+    }
+    counts = {name: await entries.scan().filter(condition).count() for name, condition in found.items()}
+    assert counts == {"within": 1, "above": 0, "size": 1}
+
+
+async def test_filters_given_in_steps_all_apply(entries: dynamoxy.Repository[Entry]) -> None:
+    await entries.create(Entry(account_id="a", seq=2, amount=5, label="y"))
+    both, one = (F("amount") == 5), (F("label") == "y")
+    reads: list[Any] = [entries.query(Entry.account_id.eq("a")), entries.scan(), entries.table.scan()]
+    for read in reads:
+        for filtered in (read.filter(both).filter(one), read.filter(one).filter(both), read.filter(one, both)):
+            assert await filtered.count() == 1
+            assert len(await filtered.all()) == 1
 
 
 # ---- DynamoDB refuses the same requests -------------------------------------------------------

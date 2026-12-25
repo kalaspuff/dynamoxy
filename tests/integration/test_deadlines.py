@@ -77,6 +77,32 @@ def test_the_remaining_time_never_exceeds_the_blocks_length(monkeypatch: pytest.
         assert not block.expired
 
 
+def test_the_remaining_time_counts_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(dynamoxy.client.time, "monotonic", lambda: now)
+    with dynamoxy.deadline(30) as block:
+        now = 110.0
+        assert (block.remaining, block.expired) == (20, False)
+        now = 129.5
+        assert (block.remaining, block.expired) == (0.5, False)
+        now = 130.0
+        assert (block.remaining, block.expired) == (0, True), "a call has no time left"
+        now = 200.0
+        assert (block.remaining, block.expired) == (0, True)
+
+
+async def test_a_settling_read_leaves_the_deadline_as_it_was() -> None:
+    # The read that settles a write may take the block's length again; the calls after it may not.
+    async with testing.memory_client(tables=(User,), retry=dynamoxy.RetryPolicy.none()) as client:
+        users = client.model(User)
+        testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+        with dynamoxy.deadline(30):
+            before = dynamoxy.client._DEADLINE.get()
+            await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
+            assert dynamoxy.client._DEADLINE.get() == before
+        assert dynamoxy.client._DEADLINE.get() is None
+
+
 async def test_nested_deadlines_keep_the_earliest() -> None:
     with dynamoxy.deadline(0), dynamoxy.deadline(60) as inner:
         assert inner.expired, "the outer deadline passed already"

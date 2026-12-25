@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -643,6 +644,69 @@ async def test_a_conversion_cannot_contradict_the_key(client: dynamoxy.Client) -
     assert (item["pk"], item["sk"], item["age"]) == ("USER#Ada@X.com", sort, 41)
 
 
+class Measure(Model, table="rewrite-measures"):
+    pk: Attr[str] = partition_key(template="N#{number}")
+    number: Attr[Decimal]
+    level: Attr[int] = field(default=0)
+
+
+class Reading(Model, table="rewrite-readings"):
+    pk: Attr[str] = partition_key(template="N#{number}")
+    number: Attr[int] = field(from_key=True)
+    level: Attr[int] = field(default=0)
+
+
+async def test_a_conversion_keeps_a_key_that_its_template_would_spell_otherwise(client: dynamoxy.Client) -> None:
+    await client.create_tables(Measure, Reading)
+    measures, readings = client.model(Measure), client.model(Reading)
+    failures: list[Exception] = []
+
+    async def convert(step: int) -> dynamoxy.RewriteResult:
+        def converted(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Measure:
+            number = item["number"] + step if isinstance(item.get("number"), int) else 7
+            return measures.from_item({**item, "number": number, "level": int(item["level"])})
+
+        return await measures.rewrite(
+            lambda measure: None, on_decode_error=converted, on_error=lambda error, measure: failures.append(error)
+        )
+
+    # Another writer's spelling of the number 5: the item is still that of the key.
+    await measures.table.put({"pk": "N#5.00", "number": 5, "level": "3"})
+    assert counts(await convert(1)) == (1, 0, 0, 1)
+    assert counts(await convert(0)) == (1, 1, 0, 0)
+    assert [(item["pk"], item["level"]) for item in await measures.table.scan(consistent=True).all()] == [("N#5.00", 3)]
+    await measures.table.delete({"pk": "N#5.00"})
+    # What does not tell the number that the key was made from cannot say that it is the same.
+    for unclear in ({"pk": "N#7.0"}, {"pk": "N#7.0", "number": "seven"}):
+        await measures.table.put({**unclear, "level": "3"})
+        assert counts(await convert(0)) == (1, 0, 0, 1)
+        assert await measures.table.scan(consistent=True).all() == [{**unclear, "level": "3"}]
+    assert {type(error) for error in failures} == {ValueError}
+
+    await readings.table.put({"pk": "N#7", "level": "3"})
+    result = await readings.rewrite(
+        lambda reading: None,
+        on_decode_error=lambda error, item: readings.from_item({**item, "level": int(item["level"])}),
+    )
+    assert counts(result) == (1, 1, 0, 0)
+
+
+async def test_a_consistent_rewrite_reads_consistently(notes: Repository[Note]) -> None:
+    await store(notes, 1)
+    reads: list[bool] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "Scan":
+            reads.append(request.params["consistent_read"])
+        return await call_next(request)
+
+    remove = notes.client.use(record)
+    await notes.rewrite(raise_level, consistent=True)
+    await notes.rewrite(raise_level)
+    remove()
+    assert reads == [True, False]
+
+
 async def test_a_unique_value_converted_to_another_type_keeps_its_guard(docs: Repository[Doc]) -> None:
     # A number and its text have one guard item: a transaction cannot delete and put it.
     await docs.create(Doc(doc_id="d1", slug="5"))
@@ -910,6 +974,17 @@ async def test_a_result_that_is_not_the_item_is_refused(notes: Repository[Note])
     with pytest.raises(TypeError, match="returned a new Note"):
         await notes.rewrite(lambda note: note.copy(text="x"))
     assert await stored(notes) == before
+    # What a conversion makes is checked too: a new instance would replace the item without its other attributes.
+    await notes.table.put({"note_id": "bad", "level": "high", "legacy": 1})
+    before = await stored(notes)
+    for value, error, message in [*results, (Note(note_id="bad"), TypeError, "returned a new Note")]:
+        with pytest.raises(error, match="on_decode_error " + message):
+            await notes.rewrite(
+                lambda note: None,
+                on_decode_error=lambda error, item, value=value: value,  # type: ignore[misc]
+                on_error=lambda error, note: None,
+            )
+    assert await stored(notes) == before
 
 
 async def test_failures_of_the_service_always_end_the_rewrite() -> None:
@@ -991,6 +1066,28 @@ async def test_a_run_that_stops_anywhere_continues_without_missing_an_item(
         assert "l1" not in cursor
 
 
+async def test_a_continued_run_does_not_read_finished_segments_again(client: dynamoxy.Client) -> None:
+    # A transform that adds something would add it twice to their items.
+    await client.create_tables(Entry)
+    entries = client.model(Entry)
+    logs = [hashlib.sha256(str(n).encode()).hexdigest() for n in range(40)]  # in every segment
+    await entries.batch_put([Entry(log=log, seq=1) for log in logs])
+    segments = [{entry.log for entry in await entries.scan().segment(n, 4).all()} for n in range(4)]
+    assert all(segments)
+    cursors: list[str | None] = []
+    await entries.rewrite(lambda entry: None, segments=4, on_progress=lambda report: cursors.append(report.cursor))
+    assert len(cursors) == 4  # one for each segment that ended
+    left: list[set[str]] = []
+    for cursor in cursors[:-1]:
+        seen: list[str] = []
+        await entries.rewrite(lambda entry, seen=seen: seen.append(entry.log), after=cursor)
+        assert len(seen) == len(set(seen))
+        left.append(set(seen))
+    unfinished = [[n for n in range(4) if segments[n] & logs] for logs in left]
+    assert [len(numbers) for numbers in unfinished] == [3, 2, 1]
+    assert left == [set().union(*(segments[n] for n in numbers)) for numbers in unfinished]
+
+
 async def test_cancelling_a_rewrite_leaves_a_cursor_that_misses_nothing(notes: Repository[Note]) -> None:
     await store(notes, 6)
     cursors: list[str | None] = []
@@ -1052,12 +1149,26 @@ async def test_cursors_are_checked_before_any_request(notes: Repository[Note], d
     scan = (await notes.scan().page_size(1).page()).cursor
     assert scan is not None
     forged = dynamoxy.query.cursor_text(b'{"rewrite":"Note","table":"%s","segments":["x"]}' % notes.table_name.encode())
+    start = b'{"rewrite":"Note","table":"%s"' % notes.table_name.encode()
+    malformed = [
+        dynamoxy.query.cursor_text(start + rest)
+        for rest in (
+            b"}",
+            b',"segments":[]}',
+            b',"segments":{"0":false}}',
+            b',"segments":[1]}',
+            b',"segments":[null]}',
+            b',"segments":[false],"more":1}',
+            b',"segments":[%s]}' % b",".join([b"false"] * 257),
+        )
+    ]
     refused: list[tuple[Repository[Any], str, int | None]] = [
         (docs, cursor, None),
         (notes, cursor, 3),
         (notes, scan, None),
         (notes, "not a cursor", None),
         (notes, forged, None),
+        *((notes, text, None) for text in malformed),
     ]
     with testing.capture_events(notes.client, "operation.*") as events:
         for repository, given, segments in refused:
@@ -1065,6 +1176,25 @@ async def test_cursors_are_checked_before_any_request(notes: Repository[Note], d
                 await repository.rewrite(lambda item: None, after=given, segments=segments)
     assert events == []
     assert (await notes.rewrite(lambda note: None, after=cursor, segments=2)).cursor is None
+
+
+async def test_a_cursor_of_many_segments_and_long_keys_continues(notes: Repository[Note]) -> None:
+    # A page's cursor is refused when it is longer than any key needs; a rewrite's holds one for each segment.
+    keys = {f"{hashlib.sha256(str(number).encode()).hexdigest()}{'k' * 900}" for number in range(300)}
+    await notes.batch_put([Note(note_id=key) for key in keys])
+    cursors: list[str] = []
+
+    def stop_late(progress: dynamoxy.RewriteResult) -> None:
+        assert progress.cursor is not None
+        cursors.append(progress.cursor)
+        if progress.read >= 200:
+            raise RuntimeError("the deploy ends the run")
+
+    with pytest.raises(RuntimeError, match="the deploy ends"):
+        await notes.rewrite(raise_level, segments=100, page_size=1, on_progress=stop_late)
+    assert len(cursors[-1]) > dynamoxy.query.MAX_CURSOR_LENGTH
+    assert (await notes.rewrite(raise_level, after=cursors[-1])).cursor is None
+    assert {item["level"] for item in (await stored(notes)).values()} == {1}
 
 
 async def test_arguments_are_checked(client_factory: ClientFactory, notes: Repository[Note]) -> None:

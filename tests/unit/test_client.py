@@ -928,3 +928,95 @@ def test_inject_fault_names_its_own_parameter() -> None:
         testing.inject_fault(client)
     assert "error=" in str(caught.value)
     assert "error_code" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ({}, None),
+        ({"AWS_ENDPOINT_URL": "http://localhost:8000"}, "http://localhost:8000"),
+        ({"AWS_ENDPOINT_URL": "http://all", "AWS_ENDPOINT_URL_DYNAMODB": "http://db/x"}, "http://db/x"),
+        ({"AWS_ENDPOINT_URL": "http://all", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "True"}, None),
+        ({"AWS_ENDPOINT_URL": "http://all", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "false"}, "http://all"),
+        ({"AWS_ENDPOINT_URL_DYNAMODB": "https://user:secret@db:1/x"}, "https://db:1/x"),
+    ],
+)
+def test_the_endpoint_of_the_environment_is_named_without_its_credentials(
+    monkeypatch: pytest.MonkeyPatch, environment: dict[str, str], expected: str | None
+) -> None:
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_DYNAMODB", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    assert dynamoxy.client._configured_endpoint() == expected
+
+
+def test_the_defaults_are_those_of_the_reference() -> None:
+    # docs/reference/configuration.md: a change of one is a change for every application that does not set it.
+    assert dynamoxy.RetryPolicy().to_core() == {
+        "max_attempts": 4,
+        "base_delay": 0.05,
+        "max_delay": 5.0,
+        "retry_timeouts": True,
+        "total_timeout": None,
+        "throttle_base_delay": 1.0,
+        "throttle_max_delay": 20.0,
+        "budget": 500,
+    }
+    client = dynamoxy.Client(region="eu-west-1")
+    assert (client.timeout, client.connect_timeout, client.connection_idle_timeout) == (10.0, 3.1, 30.0)
+    assert (client.max_connections, client.batch_concurrency, client.batch_max_rounds) == (128, 4, 8)
+    assert (client.event_buffer, client.hook_tasks, client.consumed_capacity) == (10_000, 1000, "TOTAL")
+
+
+async def test_the_hooks_of_events_that_no_call_delivered_are_waited_for() -> None:
+    # The end of a Lambda invocation: what the core reported last is delivered to the hooks before the loop ends.
+    client = testing.memory_client()
+    seen: list[str] = []
+
+    @client.on("table.created")
+    async def audit(event: dynamoxy.Event) -> None:
+        await asyncio.sleep(0)
+        seen.append(event.kind)
+
+    core = await client._core()
+    await core.create_table("plain", attribute_definitions=[("pk", "S")], key_schema=("pk", None))
+    await client.wait_for_hooks()
+    assert seen == ["table.created"]
+    await client.close()
+
+
+@pytest.mark.parametrize("traced", [False, True])
+async def test_the_error_of_a_missing_table_names_it_traced_or_not(traced: bool) -> None:
+    telemetry = dynamoxy.Telemetry(tracer_provider=TracerProvider()) if traced else None
+    async with testing.memory_client(telemetry=telemetry) as client:
+        table = client.table("orders")
+        with pytest.raises(dynamoxy.ResourceNotFoundError, match="orders") as single:
+            await table.get({"pk": "a"})
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as batch:
+            await table.batch_get([{"pk": "a"}])
+        for error in (single.value, batch.value.error):
+            assert isinstance(error, dynamoxy.ResourceNotFoundError)
+            assert error.table == client.table_name("orders")
+            assert "in-memory store" in str(error)
+
+
+async def test_operations_report_how_many_items_they_read_and_wrote() -> None:
+    async with testing.memory_client() as client:
+        table = client.table("plain")
+        await table.create(partition_key=("pk", "S"))
+        with dynamoxy.collect() as records:
+            await table.batch_write(puts=[{"pk": str(n)} for n in range(3)])
+            await table.put({"pk": "3"})
+            await table.batch_get([{"pk": "0"}, {"pk": "1"}, {"pk": "none"}])
+            await table.scan().all()
+            await table.get({"pk": "none"})
+            await table.query(dynamoxy.F("pk") == "0").all()
+        assert [(record.operation, record.items) for record in records.records] == [
+            ("BatchWriteItem", 3),
+            ("PutItem", 1),
+            ("BatchGetItem", 2),
+            ("Scan", 4),
+            ("GetItem", 0),
+            ("Query", 1),
+        ]
