@@ -30,6 +30,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   - A `save()` or `put()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`) when it would undo what another writer changed in a field that
     you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
     without your name before. The error names the fields. Set each with an `update()`, or `refresh()` the instance, change it again and repeat the `save()`.
+    One such instance refuses its whole `batch_put()`, before anything is sent.
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
@@ -96,12 +97,13 @@ under the old ones, which only scans return. Stop the writers while you move the
   `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
   holds after a write is one rule now, in place of one for each case.
 - With a `version()`, an `update()` or `patch()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
-  answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. Two cases are
-  left, both after a call that was cut. A `save()` or `put()` that is made again can still take the instance back, when another task's `update()` was answered while it was made again. So can an
-  `update()` made on the item of a `put()` whose answer was lost, when a later `put()` is answered before it.
+  answered one. So did the older of two `put()` calls, a cut `save()` or `put()` that was made again while another task's `update()` was answered, and an `update()` made on the item of a `put()` whose answer
+  was lost. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. Where nothing tells which is newer, `save()` and `put()` are refused until a `refresh()`.
 - With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
   item had been deleted and created again since the first attempt. The item is read back now.
-- An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again.
+- An `update(token=)` after a cut `update(token=)` of the instance with the same actions and another token is an update of its own, and counts. It was answered as the cut one before.
+- An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again and, with a `version()`, when another task's `update(token=)` is answered then.
+  [What an instance cannot see](docs/guides/errors-and-retries.md#what-an-instance-cannot-see) lists the cases that are left.
 - A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` also after an `update()`, and when an earlier `put()` that was cut had stored the item: the item may hold another one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
 - **An event hook is no longer called for its own calls.** An async `operation.failed` hook that writes to DynamoDB, as an audit does, was called

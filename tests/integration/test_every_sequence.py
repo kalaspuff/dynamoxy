@@ -92,6 +92,8 @@ STEPS = [*ASSIGNMENTS, "again", *(f"{kind}{end}" for kind in (*UPDATES, "save", 
 #: With "~" the answer is lost, one read tells that the update was applied, and the next one, for its item, is cut. A
 #: call that needs no more reads is answered.
 STEPS += ["with token~", "in transaction~"]
+#: The first update that was cut, made once more with its value and answered: another one, if a later write is stored.
+STEPS += ["first again"]
 
 #: Those of cut calls in a row, for longer sequences.
 CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
@@ -170,6 +172,9 @@ class Sequence:
         self.refused = 0
         #: The last call, if it was cut: its kind, value and token, and whether it was applied.
         self.last: tuple[str, int, str, bool] | None = None
+        #: The first update that was cut, and whether what it stored is what is stored, which no answer told.
+        self.first_cut: tuple[str, int] | None = None
+        self.first_stands = False
         self.token = ""
 
     async def begin(self, start: str) -> None:
@@ -260,6 +265,14 @@ class Sequence:
             self.assign(step, value)
             return
         self.token = uuid.uuid4().hex
+        if step == "first again":
+            if self.first_cut is None:
+                return
+            kind, value = self.first_cut
+            if self.first_stands:
+                await self.again(kind, value)
+                return
+            step = f"{kind}+"
         if step == "again":
             if self.last is None:
                 return
@@ -300,9 +313,14 @@ class Sequence:
         )
         if answered and end != "*":
             self.last = None
+        if answered:
+            self.first_stands = False
         if kind != "refresh" and (answered or end in "!~"):
+            self.first_stands = False
             await self.applied(kind, value)
             self.unknown = True
+        if self.first_cut is None and end in "!-" and kind in UPDATES and kind not in ("with token", "in transaction"):
+            self.first_cut, self.first_stands = (kind, value), end == "!"
         if kind in UPDATES:
             self.note_call(held, UPDATES[kind][0])
         elif kind != "refresh":
@@ -330,7 +348,7 @@ class Sequence:
 
     async def again(self, kind: str, value: int) -> None:
         """The same update as the cut one, which was applied: it returns as that would have, and writes nothing."""
-        self.last = None
+        self.last, self.first_stands = None, False
         await self.call(kind, value)
         assert await self.stored() == self.item, f"{kind} was applied twice"
         name, whole = UPDATES[kind]
