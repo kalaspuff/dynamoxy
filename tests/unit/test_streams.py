@@ -318,6 +318,8 @@ def test_models_are_checked_when_called() -> None:
 
     with pytest.raises(TypeError, match="Note and OtherNote store the same entity type, 'Note'"):
         streams.changes([], Note, OtherNote)
+    with pytest.raises(TypeError, match=r"takes model classes, not a User instance"):
+        streams.changes([], User(user_id="u1", email="ada@example.com", name="Ada"))  # type: ignore[arg-type]
     assert list(streams.changes([], User, User)) == [], "a model given twice is one model"
 
 

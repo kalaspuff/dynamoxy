@@ -1262,6 +1262,19 @@ async def test_collections_leave_nested_sort_key_prefixes_to_their_models(client
     assert await only.scan().count() == 2
 
 
+async def test_a_collection_refuses_an_index_that_none_of_its_models_declares(client: dynamoxy.Client) -> None:
+    await purchases(client)
+    both = client.collection(PurchaseLine, Purchase)
+    with dynamoxy.collect() as records:
+        with pytest.raises(ValueError, match=r"\(PurchaseLine, Purchase\) has an index 'by_regoin'"):
+            both.query(Purchase.region.eq("eu"), index="by_regoin")
+        with pytest.raises(ValueError, match="has an index 'by_regoin'"):
+            both.scan(index="by_regoin")
+    assert records.records == []
+    assert len(await both.scan(index="by-region").all()) == 3
+    assert len(await both.query(Purchase.region.eq("eu"), index="by-region").all()) == 3
+
+
 async def test_collections_run_after_load_hooks_and_bind_what_they_read(client: dynamoxy.Client) -> None:
     class Prefixed(dynamoxy.Model, table="hooked", entity=dynamoxy.SortKeyPrefix("P#")):
         pk: Attr[str] = partition_key()
