@@ -238,8 +238,10 @@ def inserts(draw: st.DrawFn) -> Statement:
     table = draw(TABLES)
     b = draw(texts())
     item = draw(items(table))
-    if rarely(draw, 4):
-        value = b.value(item)
+    if rarely(draw, 40):
+        # DynamoDB takes no parameter here.
+        b.parameters.append(item)
+        value = "?"
     else:
         value = "{" + ", ".join(f"'{name}': {b.value(member)}" for name, member in item.items()) + "}"
     key = {name: item[name] for name in TABLE_KEYS[table] if name}
@@ -531,9 +533,14 @@ CAPTURED = "captured from DynamoDB by dynoxide-rs in eu-west-2 and us-east-1, Oc
 QUIRKS: list[tuple[str, str, Case]] = [
     (
         "accepts an empty string or binary as a key value",
-        "DynamoDB refuses it in PutItem, UpdateItem and INSERT (docs/parity, round 7, empty-key-*); in the WHERE "
-        "clause of an UPDATE or DELETE it is an open question of docs/parity",
+        "DynamoDB refuses it in PutItem, UpdateItem and INSERT (docs/parity, round 7, empty-key-*), and in a WHERE "
+        "clause (run 6, empty_key_*)",
         refused_by_memory(r"key attribute cannot contain an empty|A value specified for a secondary index key is not"),
+    ),
+    (
+        "takes a parameter for the whole item of an INSERT",
+        "DynamoDB refuses it (docs/parity, run 6, insert_value_parameter)",
+        refused_by_memory(r"Unsupported format in item expression"),
     ),
     (
         "runs reads and writes together in one batch or transaction",
@@ -670,8 +677,8 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "takes no negated key in an OR beside the partition key, also where DynamoDB runs it",
-        CAPTURED + "; beside pk IN [...], a NOT is an open question of docs/parity",
-        # DynamoDB refuses NOT sk = ? beside pk = ? alone: it runs sk <> ?, and a scan with either.
+        CAPTURED + ", and docs/parity, run 6, negated_key_*",
+        # DynamoDB refuses NOT sk = ? beside pk = ? or pk IN [...] alone: it runs sk <> ?, and a scan with either.
         refused_by_ministack(
             r"Filter Expression can only contain non-primary key attributes", r" OR .*(<>|NOT )|(<>|NOT ).* OR "
         ),
