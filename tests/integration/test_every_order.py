@@ -340,13 +340,18 @@ class Order:
             for one, before, after in digits:
                 if after < before and answered is not None:
                     self.undone(one, answered)
-        for one in self.applied:
-            for call in self.calls:
-                if call.how != "answered" or not call.value or (one.call is not None and call.who == one.call.who):
+        for call in self.calls:
+            if call.how != "answered" or not call.value:
+                continue
+            name, value = call.value
+            for one in self.applied:
+                if one.call is not None and call.who == one.call.who:
                     continue
-                name, value = call.value
                 if value and one.after and one.before.get(name) == value != one.after.get(name):
                     self.undone(one, call)
+                    # Once an overlapping call took it back, as it may, an instance that held it still may store it
+                    # again: that is no longer what the call was answered for.
+                    break
 
     def undone(self, by: Applied, lost: Call) -> None:
         """``by`` took back what ``lost`` stored: whether it may."""
