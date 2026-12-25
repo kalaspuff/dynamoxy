@@ -677,6 +677,52 @@ async def test_what_is_assigned_while_a_hook_waits_is_stored(
     assert (card.holder, card.marks, vars(card)["draft"]) == ("Bob", ["first", "second"], "mine")
 
 
+@EACH_MODEL
+@PUTS
+@pytest.mark.parametrize("ends", ["the later first", "the earlier first"])
+@pytest.mark.parametrize("waits", ["one", "both"])
+async def test_two_puts_that_fail_put_back_what_both_hooks_made(
+    client: dynamoxy.Client, model: type[Any], put: str, ends: str, waits: str
+) -> None:
+    """The later one's hook changed the field while the first one's waited, which had changed it before."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    vars(card)["draft"] = "mine"
+    tasks: list[asyncio.Task[Any]] = []
+    waiting, goes_on = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+
+    async def count(one: Any, _: HookContext) -> None:
+        if len(tasks) != 2 or goes_on[1].is_set() is goes_on[0].is_set() is True:
+            return
+        at = tasks.index(asyncio.current_task())  # type: ignore[arg-type]
+        one.uses += 1
+        one.marks.append(f"hook {at}")
+        vars(one)["draft"] = f"hook {at}"
+        waiting[at].set()
+        if at == 0 or waits == "both":
+            await goes_on[at].wait()
+
+    async def call(at: int) -> None:
+        if at:
+            await waiting[0].wait()
+        await getattr(cards.repository, put)(card)
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "PutItem" and tasks:
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", count, model=model)
+    client.use(fail)
+    tasks += [asyncio.create_task(call(at)) for at in (0, 1)]
+    await waiting[1].wait()
+    for at in (1, 0) if ends == "the later first" else (0, 1):
+        goes_on[at].set()
+        with pytest.raises(dynamoxy.ThrottlingError):
+            await tasks[at]
+    assert (card.uses, card.marks, card.number, vars(card)["draft"]) == (0, [], "1234", "mine")
+
+
 async def test_many_puts_at_once_that_fail_leave_nothing_of_their_hooks(client: dynamoxy.Client) -> None:
     cards = Cards(client, Card)
     card = await cards.loaded(Card)
