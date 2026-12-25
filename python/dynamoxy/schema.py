@@ -1789,7 +1789,10 @@ class ModelSchema:
             ``None`` when the other models claim nothing, and for a model with a type attribute or
             not stored in a table.
         """
-        return self._claims_of_others() if self.type_attribute is None else None
+        if self.type_attribute is not None:
+            return None
+        cached = self._claims  # read for every key: without a call where it is known
+        return cached[1] if cached[0] == _registrations else self._claims_of_others()
 
     def _claims_of_others(self) -> EntityClaims | None:
         """What the other models of the table claim, also for a model with a type attribute (of items that lack it)."""

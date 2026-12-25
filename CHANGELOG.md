@@ -61,7 +61,8 @@ What the guides promised, and the code did not keep. Each raises an error now, b
 
 - `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`, or untyped, `F("limits", "tries").set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
   (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
-  stores it under another, is refused.
+  stores it under another, is refused. So is, through an untyped path of a whole field, a `None`, an appended element or an added number that the field cannot read back
+  (`F("score").set(None)`, `F("names").append([5])`).
 - An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
 - **Reads of a `JsonValue` field** raise `ItemDecodeError` for a set or binary data that another writer stored. A `PydanticModel` turned them into a list and text, and the next `save()`
   stored that. Declare the field `Any` to read them.

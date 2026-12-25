@@ -1953,11 +1953,18 @@ class Repository[M]:
         Raises:
             ValidationError: A value is not of the type of what the path leads to.
         """
+        operand = action.operand
+        if (
+            action.kind == "ADD"
+            and type(operand) is Value
+            and type(operand.value) is int
+            and type(spec.codec) is IntCodec
+        ):
+            return  # the common case, which nothing refuses (a path into a number leads nowhere)
         steps = action.path.elements[1:]
         codec, _ = at_steps(spec.codec, steps)
         if codec is None or not isinstance(codec, Codec):
             return
-        operand = action.operand
         amounts: list[Any] = []  # numbers added
         values: list[tuple[Any, bool]] = []
         if action.kind == "SET":
