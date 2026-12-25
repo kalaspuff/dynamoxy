@@ -1183,15 +1183,27 @@ async def test_a_cursor_of_many_segments_and_long_keys_continues(notes: Reposito
     keys = {f"{hashlib.sha256(str(number).encode()).hexdigest()}{'k' * 900}" for number in range(300)}
     await notes.batch_put([Note(note_id=key) for key in keys])
     cursors: list[str] = []
+    begun: list[str] = []
+    together, stopped = asyncio.Event(), asyncio.Event()
+
+    async def transform(note: Note) -> Note | None:
+        # 80 segments have read their first item before any goes on, and none begins another: on a
+        # slow machine some would be done before others began, and the cursor would never be long.
+        begun.append(note.note_id)
+        if len(begun) == 80:
+            together.set()
+        await (together if len(begun) <= 80 else stopped).wait()
+        return raise_level(note)
 
     def stop(progress: dynamoxy.RewriteResult) -> None:
         assert progress.cursor is not None
         if len(progress.cursor) > dynamoxy.query.MAX_CURSOR_LENGTH:  # enough segments are at a key of theirs
             cursors.append(progress.cursor)
+            stopped.set()  # the other segments finish their item
             raise RuntimeError("the deploy ends the run")
 
     with pytest.raises(RuntimeError, match="the deploy ends"):
-        await notes.rewrite(raise_level, segments=100, page_size=1, on_progress=stop)
+        await notes.rewrite(transform, segments=100, page_size=1, on_progress=stop)
     assert (await notes.rewrite(raise_level, after=cursors[0])).cursor is None
     assert {item["level"] for item in (await stored(notes)).values()} == {1}
 
