@@ -156,10 +156,11 @@ assert await list_articles("a1", ["title"]) == []
   could render another item's key (`order_id="5#LINE#1"`, the key of a line of order 5): dynamoxy
   refuses such text values with `ValidationError` before any request, and refuses values of a key
   field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
-  names the fields in `KeyTemplate(..., allow_separators=[...])` and then tells values apart
-  itself. A template without one between two text values (`"T{tenant_id}U{user_id}"`) tells nothing
-  apart and is not checked: put a `#` between them ([single-table design](single-table-design.md#separators-in-values),
-  [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
+  names the field in `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
+- **A key says its values.** A template that can give two sets of values one key (`"T{tenant_id}U{user_id}"`) raises `TypeError` when the
+  model is first used: put a `#` between the values ([single-table design](single-table-design.md#separators-in-values)). Search
+  the code for `allow_ambiguous=True`, which accepts such a template: a user who chooses an id there may reach another tenant's item
+  ([ADR 0067](../adr/0067-a-key-says-its-values.md)). A format that cuts or pads text (`{user_id:.8}`) gives values one text too, and is not refused.
 - **Keep secrets and personal data out of keys and unique fields where you can.** Keys and guard
   keys (which hold unique values as they are) appear in table exports, backups, streams and
   CloudWatch Contributor Insights. Model `repr()` shows field values, as dataclasses do: mark

@@ -91,6 +91,7 @@ CONFIGURATION: dict[str, Any] = {
     "`field(...)`": dynamoxy.field,
     "`partition_key(...)`": dynamoxy.partition_key,
     "`sort_key(...)`": dynamoxy.sort_key,
+    "`KeyTemplate(...)`": dynamoxy.KeyTemplate,
     "`created_at(...)`": dynamoxy.created_at,
     "`updated_at(...)`": dynamoxy.updated_at,
     "`version(...)`": dynamoxy.version,

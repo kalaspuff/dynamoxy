@@ -31,6 +31,61 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
     you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
     without your name before. `refresh()` it, change it again and repeat the `save()`, or set the field with an `update()`.
 
+### Ambiguous key templates
+
+**Breaking:** a template that can give two items the same table key, index key or `unique` value raises `TypeError` when its model is
+first used ([ADR 0067](docs/adr/0067-a-key-says-its-values.md)). `"T{tenant_id}U{user_id}"` renders `T1U2U3` for tenant `1` with user `2U3` and for tenant `1U2`
+with user `3`: a user who can choose an id could read and replace the item of another tenant. Templates with a separator (such as `#`) between any two
+values are not concerned, but for those that name two fields in `allow_separators`, nor are UUIDs, dates, ISO times and other values that cannot run
+into each other ([the guide](docs/guides/single-table-design.md#separators-in-values) lists them).
+
+**1. Find them before the deploy.** With the new version installed, this needs no table and no credentials. Import every module that declares models first:
+
+```python
+import dynamoxy
+
+
+def check(base: type) -> None:
+    for model in base.__subclasses__():
+        try:
+            dynamoxy.schema_of(model)
+        except TypeError as error:
+            print(error)
+        check(model)
+
+
+check(dynamoxy.Model)
+check(dynamoxy.PydanticModel)  # with pydantic installed
+```
+
+**2. Keep the keys you have.** Stored items stay as they are, and are read as before, once the template names the choice. Nothing has to be moved:
+
+```python
+pk: Attr[str] = partition_key(template=dynamoxy.KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous=True))
+```
+
+0.10.0 does not know `allow_ambiguous`: the change ships with the new version. Then make sure that no two items get one key. Often a constraint is enough, and
+the option is not needed: `tenant_id: Attr[str] = field(pattern="[0-9]+")` keeps the `U` out of the tenant (pydantic's lengths and bounds count too, but not its `pattern`). Use it only if all stored values fit it, as writes of others are refused.
+
+**3. Or add a separator, where people choose the values.** `"T#{tenant_id}#U#{user_id}"` renders **other keys**: reads by key and queries no longer find the items stored
+under the old ones, which only scans return. Stop the writers while you move the items, and deploy the new template with the move:
+
+- Of the table's key: an item cannot change its key, so write each under its new key and delete the old one. Items that ran into each other are one item: the last one written.
+
+  ```python
+  async for old in members.scan():
+      key = Member.key(Member.tenant_id.eq(old.tenant_id), Member.user_id.eq(old.user_id))
+      if old.primary_key() != key:
+          new = Member(tenant_id=old.tenant_id, user_id=old.user_id, role=old.role)  # every field
+          async with client.transaction() as tx:
+              tx.delete(old)
+              tx.create(new)
+  ```
+
+  Of a model with `unique` fields, delete the old item in a call of its own first, as it holds the values (keep a copy until the new one is written).
+- Of an index or a `unique` value only: `await members.rewrite(lambda member: member)` renders both again and moves the guards. Queries of the index miss the items
+  that it has not reached yet, and the old and the new form of a unique value do not keep each other out meanwhile.
+
 ### Fixed
 
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut

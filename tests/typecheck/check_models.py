@@ -715,6 +715,10 @@ async def key_values(client: dynamoxy.Client, ada: User) -> None:
     async with client.batch_writer() as batch:
         await batch.delete((device, seq))
 
+    # The options of a template are keywords.
+    dynamoxy.KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous=True)
+    dynamoxy.KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous="tenant_id")  # type: ignore[arg-type]
+
     # Not refused, in any checker: a field that is no key, a missing sort key, and an index read
     # with the table's key. They raise ValueError before any request (ADR 0047).
     await Reading.get(client, device, Reading.amount.eq(1))

@@ -153,6 +153,8 @@ so both give the same values and errors.
 Fields declared with `from_key` are read from the key attributes by the schema's `KeyParser`s
 (`_keyparsing.py`, [ADR 0061](adr/0061-fields-read-from-stored-keys.md)), which only the decoders of such models call; those with
 `from_key=True` are in `ModelSchema.fields` but not in `.attributes`, as items do not hold them.
+Building a schema refuses key templates that can render one text for two sets of values (`_ambiguity.py`,
+[ADR 0067](adr/0067-a-key-says-its-values.md)): what the values of a codec look like in a key is described there only, for the parsers too.
 A projection read with `as_model=True` decodes partial instances (`decode_partial`): bound, not
 loaded, with the key of their item as read in `ModelState.partial`, so that writes of the whole
 item, upserts and `copy()` refuse them and updates and deletes plan by that key; a write that

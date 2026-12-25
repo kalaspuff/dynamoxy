@@ -2444,6 +2444,20 @@ class Repository[M]:
         if found is not None and self._is_unseen(instance, found):
             raise self._landed(key, item)
 
+    def _holds_earlier(
+        self, instance: M | None, item: dict[str, Any] | None, view: _View | None, write_seed: str | None
+    ) -> str | None:
+        """The write id of an ``item`` that a cut write left, if the condition of the next one names it.
+
+        That is a pending write of ``instance`` whose item it does not hold, or an attempt with the same idempotency
+        token (``write_seed``).
+        """
+        written = item.get(WRITE_ID_ATTRIBUTE) if item is not None else None
+        if written is None or (write_seed is not None and written == new_write_id(write_seed)):
+            return written
+        found = self._found_pending(instance, item, view)
+        return written if instance is not None and found is not None and self._is_unseen(instance, found) else None
+
     def _landed(self, key: dict[str, Any], item: dict[str, Any] | None) -> ConditionalCheckFailedError:
         """The error of a write in a transaction, as the ``item`` is what a pending write of its instance left."""
         return condition_failed(
@@ -3318,6 +3332,14 @@ class Repository[M]:
             if schema._derived
             else []
         )
+        if (
+            derived_specs
+            and loaded is not None
+            and any(spec.relies_on for spec in derived_specs)
+            and self._breaks_keys(derived_specs, loaded, actions_list, assigned)
+        ):
+            # Only the item says whether to refuse the update: another writer may have changed it since.
+            loaded = stored_old = None
         # Unique derived attributes the update renders again: their guards move with them.
         unique_derived = [spec for spec in derived_specs if spec.unique]
         unique_touched.extend(unique_derived)
@@ -3413,6 +3435,15 @@ class Repository[M]:
                             if spec.unique:
                                 unique_touched.append(spec)
             for spec in derived_specs:
+                try:
+                    schema.check_relied(spec, known)
+                except ValidationError:
+                    # The item may be what an earlier attempt left, on which the same update counts twice. Then the
+                    # request is only sent to find that one: the condition below cannot hold.
+                    landed = self._holds_earlier(instance, stored_old, view, write_seed if repeat_guard else None)
+                    if landed is None:
+                        raise
+                    parts.append(F(WRITE_ID_ATTRIBUTE) == landed)
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
                 if spec.unique:
@@ -3443,7 +3474,7 @@ class Repository[M]:
                     continue
                 if spec.unique:  # only with its guard: a save() of the instance writes both
                     continue
-                rendered = schema.render_template(spec, created)
+                rendered = schema.render_update(spec, created)
                 if rendered is not None:
                     actions_list.append(schema._path(spec.attribute).set_if_not_exists(rendered))
         # The read (for unique values or derived attributes) found no item: an upsert creates it
@@ -3577,6 +3608,22 @@ class Repository[M]:
         basis = _Basis(schema.state(instance), stores, values)
         basis.actions = actions
         return basis
+
+    def _breaks_keys(
+        self,
+        derived: Iterable[FieldSpec],
+        stored: dict[str, Any],
+        actions: Sequence[UpdateAction],
+        assigned: Mapping[str, Any],
+    ) -> bool:
+        """Whether ``actions`` on the ``stored`` item leave a value that a key of ``derived`` may not be made of."""
+        try:
+            values = {**self.schema.decode_values(self._evaluate(stored, actions)), **assigned}
+            for spec in derived:
+                self.schema.check_relied(spec, values)
+        except Exception:  # noqa: BLE001 - whatever it is, the plan meets it again with the item as it is now
+            return True
+        return False
 
     def _read_missing(
         self,
