@@ -468,7 +468,7 @@ class Street(pydantic.BaseModel):
 class CrossedAddress(dynamoxy.PydanticModel, table="crossed-nested"):
     """Read by its own field names, while the models it holds keep their aliases, also those of its own class."""
 
-    model_config = pydantic.ConfigDict(populate_by_name=True)
+    model_config = pydantic.ConfigDict(populate_by_name=True, hide_input_in_errors=True)
 
     entry_id: Annotated[str, dynamoxy.PartitionKey()] = "e1"
     name: str = pydantic.Field(default="", alias="title")
@@ -494,8 +494,12 @@ async def test_models_within_a_model_that_is_read_by_name_keep_their_aliases() -
         item = await entries.table.get({"entry_id": "e1"})
         assert item is not None
         assert (item["author"], item["name"], item["street"]) == ("Ada", "notes", {"post_code": "NEW"})
-        with pytest.raises(pydantic.ValidationError):  # the model's own rules hold
+        with pytest.raises(pydantic.ValidationError) as caught:  # the model's own rules and configuration hold
             entry.__replace__(author="refused")
+        assert caught.value.title == "CrossedAddress"
+        with pytest.raises(pydantic.ValidationError) as caught:
+            entry.__replace__(name=["private"])
+        assert "private" not in str(caught.value)
 
 
 def test_a_model_that_holds_its_own_kind_is_read_by_name() -> None:

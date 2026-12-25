@@ -391,12 +391,13 @@ def _name_validator(model: type[BaseModel]) -> SchemaValidator:
         return node
 
     schema = cast("CoreSchema", renamed(model.__pydantic_core_schema__))
+    config = _model_node(model)[0].get("config")  # the title of its errors, and whether they show the input
     with _INCOMPLETE:
         # Of a complete class, pydantic would take the validator it has, with the aliases.
         complete = model.__pydantic_complete__
         model.__pydantic_complete__ = False
         try:
-            return SchemaValidator(schema)
+            return SchemaValidator(schema, config)
         finally:
             model.__pydantic_complete__ = complete
 
