@@ -307,3 +307,29 @@ async def test_arithmetic_cannot_break_the_bounds_that_a_key_relies_on(
     assert (stored.points, stored.rank) == (100, "P100ann")
     updated = await ranked.update(key, F("points").add(899))
     assert updated.rank == "P999ann"
+
+
+@pytest.mark.parametrize("model", [Ranked, PydanticRanked])
+async def test_an_instance_behind_its_item_is_not_refused_for_what_it_holds(
+    client: dynamoxy.Client, model: type[Ranked]
+) -> None:
+    ranked = dynamoxy.Repository(client, model)
+    await ranked.create_table()
+    await ranked.put(model(player_id="1", points=0, player="ann"))
+    for write in ("update", "transaction"):
+        await ranked.update(model.player_id.eq("1"), F("points").set(0))
+        loaded = await ranked.get(model.player_id.eq("1"))
+        assert loaded is not None
+        await ranked.update(model.player_id.eq("1"), F("points").set(100))  # by another writer
+        if write == "update":
+            await ranked.update(loaded, F("points").add(-1))
+        else:
+            async with client.transaction() as tx:
+                tx.update(loaded, F("points").add(-1))
+        stored = await ranked.get(model.player_id.eq("1"))
+        assert stored is not None
+        assert (stored.points, stored.rank, loaded.points) == (99, "P099ann", 99)
+    # The other way round, the item refuses what the instance would allow.
+    await ranked.update(model.player_id.eq("1"), F("points").set(999))
+    with pytest.raises(dynamoxy.ValidationError, match="points"):
+        await ranked.update(loaded, F("points").add(1))

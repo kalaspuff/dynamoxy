@@ -3136,6 +3136,14 @@ class Repository[M]:
             if schema._derived
             else []
         )
+        if (
+            derived_specs
+            and loaded is not None
+            and any(spec.relies_on for spec in derived_specs)
+            and self._breaks_keys(derived_specs, loaded, actions_list, assigned)
+        ):
+            # Only the item says whether to refuse the update: another writer may have changed it since.
+            loaded = stored_old = None
         # Unique derived attributes the update renders again: their guards move with them.
         unique_derived = [spec for spec in derived_specs if spec.unique]
         unique_touched.extend(unique_derived)
@@ -3378,6 +3386,22 @@ class Repository[M]:
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
+
+    def _breaks_keys(
+        self,
+        derived: Iterable[FieldSpec],
+        stored: dict[str, Any],
+        actions: Sequence[UpdateAction],
+        assigned: Mapping[str, Any],
+    ) -> bool:
+        """Whether ``actions`` on the ``stored`` item leave a value that a key of ``derived`` may not be made of."""
+        try:
+            values = {**self.schema.decode_values(self._evaluate(stored, actions)), **assigned}
+            for spec in derived:
+                self.schema.check_relied(spec, values)
+        except Exception:  # noqa: BLE001 - whatever it is, the plan meets it again with the item as it is now
+            return True
+        return False
 
     def _read_missing(
         self,

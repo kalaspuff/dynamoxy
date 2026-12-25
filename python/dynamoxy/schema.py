@@ -1816,8 +1816,16 @@ class ModelSchema:
     def render_update(self, spec: FieldSpec, values: Mapping[str, Any]) -> str | None:
         """The value of the templated field ``spec`` for the ``values`` that an update leaves.
 
-        They may be computed (``add()``) or stored long ago, so no validation has seen them: those that the key
-        relies on are checked here, before anything is written.
+        Raises:
+            ValidationError: As :meth:`check_relied` and :meth:`render_template`.
+        """
+        self.check_relied(spec, values)
+        return self.render_template(spec, values)
+
+    def check_relied(self, spec: FieldSpec, values: Mapping[str, Any]) -> None:
+        """Checks those of the ``values`` that an update leaves whose constraints the key ``spec`` relies on.
+
+        They may be computed (``add()``) or stored long ago, so no validation has seen them.
 
         Raises:
             ValidationError: A value breaks a constraint that keeps two items from one key.
@@ -1833,7 +1841,6 @@ class ModelSchema:
                     f"{self.model.__name__}.{name}: {error} (the {spec.name} of two items could be the same otherwise)",
                     [FieldError(name, str(error), value)],
                 ) from None
-        return self.render_template(spec, values)
 
     def _check_readable_key(self, key: Mapping[str, Any]) -> None:
         """Refuses a key to write from which the ``from_key`` fields could not be read.
