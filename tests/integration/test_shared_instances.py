@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import pickle
 import random
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -2770,3 +2771,239 @@ async def test_an_update_made_again_after_a_cut_put_does_not_take_back_a_write_a
         await tallies.put(tally)
     now = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
     assert now.views == 7
+
+
+async def delete_it(client: dynamoxy.Client, tally: Any, how: str) -> None:
+    tallies = client.model(type(tally))
+    match how:
+        case "delete" | "batch_delete" | "delete_many":
+            await getattr(tallies, how)(tally if how == "delete" else [tally])
+        case "token":
+            await tallies.delete(tally, token=uuid.uuid4().hex)
+        case "transaction":
+            async with client.transaction() as tx:
+                tx.delete(tally)
+        case _:
+            async with client.batch_writer() as writer:
+                await writer.delete(tally)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("how", ["delete", "delete_many", "batch_delete", "batch_writer", "token", "transaction"])
+@pytest.mark.parametrize("model", [Tally, RuledTally, VersionedTally])
+@pytest.mark.parametrize("cut", [True, False])
+async def test_a_put_that_lands_after_a_delete_brings_no_value_of_the_deleted_item_back(
+    client: dynamoxy.Client, model: Any, how: str, *, cut: bool
+) -> None:
+    """The next update() showed what the instance held before as changes, and the next save() stored them (#548)."""
+    tallies: Tallies = client.model(model)
+    await tallies.create(model(tally_id="t1", views=1))
+    tally = model(tally_id="t1")
+    arrived, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if asyncio.current_task() is not late or request.operation != "PutItem":
+            return await call_next(request)
+        arrived.set()
+        await goes_on.wait()
+        response = await call_next(request)
+        if cut:
+            raise asyncio.CancelledError
+        return response
+
+    late = asyncio.create_task(tallies.put(tally))
+    client.use(middleware)
+    await asyncio.wait_for(arrived.wait(), 10)
+    await tallies.update(tally, model.views.add(10))
+    assert tally.views == 11
+    await delete_it(client, tally, how)
+    goes_on.set()
+    await asyncio.wait([late])
+    await tallies.patch(tally, {"clicks": 5}, fields=[model.clicks])
+    assert (tally.views, tally.clicks, dynamoxy.changes(tally)) == (0, 5, [])
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (0, 5)
+
+
+COPIES: Any = pytest.mark.parametrize(
+    "copied", [lambda one: one, copy.copy, copy.deepcopy, lambda one: pickle.loads(pickle.dumps(one))]
+)
+
+
+@COPIES
+async def test_what_is_assigned_after_a_delete_stays_a_change_and_what_was_held_does_not(
+    client: dynamoxy.Client, copied: Callable[[Any], Any]
+) -> None:
+    await client.create_tables(LoggedTally)
+    tallies = client.model(LoggedTally)
+    tally = await tallies.create(LoggedTally(tally_id="t1", views=7, clicks=8, log=["old"]))
+    tally.views = 9
+    await tallies.delete(tally)
+    tally = copied(tally)
+    tally.clicks = 3
+    tally.log.append("new")
+    await tallies.create(LoggedTally(tally_id="t1", views=1))  # another task's
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="clicks"):
+        await tallies.update(tally, LoggedTally.clicks.add(1))  # it changes a part of what was assigned
+    await tallies.update(tally, LoggedTally.views.add(1))
+    assert (tally.views, tally.clicks, tally.log) == (2, 3, ["old", "new"])
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(LoggedTally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks, now.log) == (2, 3, ["old", "new"])
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_is_assigned_while_a_batch_writer_holds_a_delete_stays_a_change(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1", views=7, clicks=8))
+    async with client.batch_writer() as batch:
+        await batch.delete(tally)
+        tally.clicks = 3
+    await tallies.create(Tally(tally_id="t1", views=1))  # another task's
+    await tallies.update(tally, Tally.views.add(1))
+    assert (tally.views, tally.clicks) == (2, 3)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_an_answer_gives_an_instance_during_its_delete_is_no_change(client: dynamoxy.Client) -> None:
+    called, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def held(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "DeleteItem":
+            called.set()
+            await goes_on.wait()
+        return await call_next(request)
+
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1", views=7, clicks=8))
+    client.use(held)
+    deleting = asyncio.create_task(tallies.delete(tally))
+    await called.wait()
+    await tallies.update(tally, Tally.views.add(10))
+    tally.clicks = 3
+    goes_on.set()
+    await deleting
+    await tallies.create(Tally(tally_id="t1", views=1))  # another task's
+    await tallies.update(tally, Tally.clicks.set(4))
+    assert (tally.views, tally.clicks) == (1, 4)
+
+
+@pytest.mark.parametrize("how", ["delete", "token", "delete_many", "transaction"])
+@pytest.mark.parametrize("clicks", [3, 0])  # another value, and the default
+@pytest.mark.parametrize("earlier", ["answered", "refused", "cut"])
+async def test_what_is_assigned_during_a_delete_stays_a_change(
+    client: dynamoxy.Client, how: str, clicks: int, earlier: str
+) -> None:
+    """Also when the delete is planned again, or finds that an earlier one, which was cut, was applied."""
+    if earlier != "answered" and how in ("token", "transaction"):
+        pytest.skip("such a delete is refused then")
+    await client.create_tables(NamedTally)
+    tallies = client.model(NamedTally)
+    tally = await tallies.create(NamedTally(tally_id="t1", name="a", views=7, clicks=8))
+    key = NamedTally.tally_id.eq("t1")
+    steps = [earlier] if earlier != "answered" else []
+
+    async def meanwhile(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation != "TransactWriteItems":
+            return await call_next(request)
+        step = steps.pop() if steps else None
+        if step == "cut":
+            await call_next(request)
+            raise asyncio.CancelledError
+        tally.clicks = clicks
+        if step == "refused":
+            await tallies.update(key, NamedTally.name.set("b"))  # another task's
+        return await call_next(request)
+
+    remove = client.use(meanwhile)
+    if earlier == "cut":
+        with contextlib.suppress(asyncio.CancelledError):
+            await delete_it(client, tally, how)
+    if how == "transaction":
+        async with client.transaction() as tx:
+            tx.delete(tally)
+            tally.clicks = clicks
+    else:
+        await delete_it(client, tally, how)
+    remove()
+    assert not steps
+    await tallies.create(NamedTally(tally_id="t1", name="c", views=1, clicks=5))  # another task's
+    await tallies.update(tally, NamedTally.views.add(1))
+    assert (tally.name, tally.views, tally.clicks) == ("c", 2, clicks)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_a_before_delete_hook_assigns_ends_with_the_delete(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+
+    def hook(tally: Tally, _context: Any) -> None:
+        tally.clicks = 99
+
+    client.hook("before_delete", Tally)(hook)
+    for how in ("delete", "token", "delete_many", "transaction", "batch_delete", "batch_writer"):
+        tally = await tallies.create(Tally(tally_id=how, views=7, clicks=8))
+        await delete_it(client, tally, how)
+        await tallies.create(Tally(tally_id=how, views=1, clicks=5))  # another task's
+        await tallies.update(tally, Tally.views.add(1))
+        assert (tally.views, tally.clicks) == (2, 5), how
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_put_after_a_delete_stores_the_whole_instance(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1", views=7))
+    await tallies.delete(tally)
+    tally.clicks = 3
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (7, 3)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_what_an_after_delete_hook_assigns_is_no_change(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+
+    def hook(tally: Tally, _context: Any) -> None:
+        tally.clicks = 99
+
+    client.hook("after_delete", Tally)(hook)
+    for how in ("delete", "transaction", "batch_delete", "batch_writer"):
+        tally = await tallies.create(Tally(tally_id=how, views=7))
+        await delete_it(client, tally, how)
+        assert tally.clicks == 99
+        await tallies.create(Tally(tally_id=how))
+        await tallies.update(tally, Tally.views.add(1))
+        assert (tally.views, tally.clicks) == (1, 0)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_answered_after_a_delete_keeps_what_was_assigned_since(client: dynamoxy.Client) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    clicked = await answers.hold("UpdateItem", click(client, tally, "update"))
+    await tallies.refresh(tally)
+    await tallies.delete(tally)
+    tally.views = 7
+    await clicked()
+    assert (tally.views, tally.clicks) == (7, 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_cut_delete_changes_nothing_about_the_changes_of_its_instance(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 7
+
+    async def unsent(_request: dynamoxy.Request, _next: dynamoxy.CallNext) -> dynamoxy.Response:
+        raise asyncio.CancelledError
+
+    remove = client.use(unsent)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.delete(tally)
+    remove()
+    await tallies.update(tally, Tally.clicks.add(1))
+    assert (tally.views, tally.clicks) == (7, 1)
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (7, 1)

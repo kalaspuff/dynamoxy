@@ -49,6 +49,9 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
 * **An instance that was never read nor written** has no item, so that nothing tells a change from what the constructor was given. To an
   `update()` it is an address: the answer replaces all of it. A put stores all of it. So while a cut put of it may be stored, what was assigned since that put
   is a change, and an action that changes a part of such a value is refused.
+* **An answered `delete()` ends what the instance held**, alone, in a transaction or in a batch. The values that the instance held as the delete was called are no changes, and those that are assigned since are
+  (`ModelState.emptied`). An update that finds an item later, of another writer or of an earlier put that arrives after the delete, carries only these along, and so does the answer of such a put. A put stores the
+  whole instance all the same, as there is no item that the values could be compared with. A delete that was cut changes nothing until a later call finds that it was applied.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
@@ -88,7 +91,7 @@ What tells that values belong together, when tasks share an instance:
   to drop changes, and for an update that sets the same field, while the save waits for a hook or for earlier steps of its transaction. An update of
   other fields no longer drops anything.
 
-`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, those of five that follow cut calls and longer ones drawn at random with a plain model of this rule,
+`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, those of five that follow cut calls or surround a `delete()` and longer ones drawn at random with a plain model of this rule,
 and tries those of three with another writer's change between them,
 `tests/invariants.py` predicts by it, and `run_shared()` in `tests/hostile_workload.py` judges tasks that share instances by their journal.
 
@@ -128,7 +131,6 @@ Pickled instances name the values that came with the item by field, as Python va
   * An update without `token=` that was cut counts twice, when it is made again and another task's update with a token is answered while the repeat waits. The answer does not say that its item held the cut one.
   * A cut `save()` that lands late, and is made again, leaves the instance without another task's answered update, which it had replaced in the table already.
   * A copy or pickle made after a cut `save()` or `batch_put()` knows nothing of that write, so that a field set back on it is none of its changes.
-  * An update that is answered after another task refreshed and deleted the instance replaces what was assigned since.
   * A `save()` is refused after three calls overlapped, or two that changed one attribute, also when the instance holds the stored item.
   * The first use of a token ends in `IdempotentParameterMismatchError` after a cut `save()` of a model with guards: the first request was refused, and DynamoDB keeps its token.
   * A value of a type without `__eq__` whose codec writes another text each time counts as changed by another writer whenever that writer stored the field. Comparing
