@@ -402,7 +402,7 @@ async def test_an_item_does_not_get_the_times_of_one_that_was_flushed_twice(clie
 
 async def test_none_assigned_after_a_put_stays_an_unsaved_change(client: dynamoxy.Client) -> None:
     await client.create_tables(PydanticReading)
-    when = datetime(2030, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
+    when = datetime(2066, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
     reading = PydanticReading(sensor="s", seq=1, expires_at=when)
     batch = client.batch_writer()
     await batch.put(reading)
@@ -415,7 +415,7 @@ async def test_none_assigned_after_a_put_stays_an_unsaved_change(client: dynamox
 async def test_what_changed_since_a_put_is_an_unsaved_change(client: dynamoxy.Client) -> None:
     await client.create_tables(Reading)
     readings = client.model(Reading)
-    early, late = datetime(2030, 1, 1, tzinfo=UTC), datetime(2031, 1, 1, tzinfo=UTC)
+    early, late = datetime(2066, 1, 1, tzinfo=UTC), datetime(2067, 1, 1, tzinfo=UTC)
     reading = Reading(sensor="s", seq=1, value=1, tags=["a"], expires_at=early)
     batch = client.batch_writer()
     await batch.put(reading)

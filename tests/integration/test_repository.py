@@ -1358,7 +1358,7 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
 
 
 async def test_ttl_attribute_is_epoch_seconds(client: dynamoxy.Client, events: dynamoxy.Repository[Event]) -> None:
-    moment = datetime(2030, 1, 1, tzinfo=UTC)
+    moment = datetime(2066, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="t", seq=1, kind="k", expires_at=moment))
     raw = await client.table("events").get(Event.key(Event.stream.eq("t"), Event.seq.eq(1)))
     assert raw is not None
@@ -2137,7 +2137,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client) -> None
     assert [(item.count, item.note) for item in await by_group.hydrate().all()] == [(42, "important")]
     assert await by_group.project("counter_id").all() == [{"counter_id": "c1"}]
     events = client.model(Event)
-    expires = datetime(2030, 1, 1, tzinfo=UTC)
+    expires = datetime(2066, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="x", seq=1, kind="k", payload={"a": 1}, expires_at=expires))
     local = await events.query(Event.stream.eq("x"), index="by_kind_local").all()
     projected = await events.query(Event.stream.eq("x"), index="by_kind_local").project("kind", "expires_at").all()
@@ -2432,7 +2432,7 @@ class PydanticExpiring(dynamoxy.PydanticModel, table="pydantic-expiring-357", da
 
 async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client) -> None:
     await client.create_tables(Expiring, PydanticExpiring)
-    when = datetime(2030, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
+    when = datetime(2066, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
     item = Expiring(item_id="e1", expires_at=when, seen_ms=when)
     assert item.expires_at == when.replace(microsecond=0), "rounded down when validated"
     assert item.seen_ms == when.replace(microsecond=987000)
