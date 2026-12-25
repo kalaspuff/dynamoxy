@@ -1,0 +1,99 @@
+## 
+71: EMPTY_PATCH: ContextVar[bool] = ContextVar("dynamoxy_empty_patch", default=False) || [0]sp drop-kw:ContextVar(default=False) [1]sp bool:False
+74: _SHOWN_PROBLEM = 300 || [2]sp num+1:300
+75: _SHOWN_PROBLEMS = 20 || [3]sp num+1:20
+## _refusal
+105: return None || [29]sp drop-return:return None
+## 
+108: type Fields = Iterable[Path[Any, Any] | str] | Literal[AllFields.ALL_FIELDS] || [30]sp arith:Iterable[Path[Any, Any] | st [31]sp arith:Path[Any, Any] | str
+## _allowed
+127: shown = field.shown() if isinstance(field, Path) else field || [51]s ifexp=False:isinstance(field, Path)
+## read_back
+144: problems = [FieldError((named or {}).get(one.path, one.path), one.message) for one in error.errors] || [56]s and/or:named or {} [57]s drop-operand:named [58]s drop-operand:{}
+146: schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")] || [61]s drop-operand:problems
+## _checked
+169: if encoded is not None: || [75]sp if=True:encoded is not None
+## _check_readable
+187: if encoded is None: || [81]sp if=False:encoded is None
+189: if validate is not None and empty is not MISSING: || [86]s drop-operand:empty is not MISSING
+191: return || [90]s drop-return:return
+## _set_or_remove
+216: def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any, *, first: bool = False) -> UpdateAction || [100]sp default:default False -> True in _se
+220: return FirstSet(path, encoded) if first else CheckedSet(path, encoded) || [106]sp ifexp=True:first
+## _refused
+227: if len(problem.message) <= _SHOWN_PROBLEM || [110]s boundary:len(problem.message) <= _SHO
+232: if len(errors) > _SHOWN_PROBLEMS: || [111]s if=True:len(errors) > _SHOWN_PROBLEM [113]s boundary:len(errors) > _SHOWN_PROBLEM
+## patch_actions
+247: schema: ModelSchema, values: Mapping[str, Any], fields: Fields, *, whole: bool = False || [116]sp default:default False -> True in pat
+273: names = {key} & schema.fields.keys() if isinstance(key, str) else set() || [123]sp ifexp=True:isinstance(key, str)
+274: names.update(aliases.get(key, ()) if isinstance(key, str) else ()) || [127]sp ifexp=True:isinstance(key, str)
+285: if problem is None and spec.name not in allowed: || [140]sp drop-operand:problem is None
+287: if problem is None and spec.name in named: || [147]sp drop-operand:problem is None
+291: continue || [154]s drop-jump:continue
+293: if whole and spec.name in getattr(schema.adapter, "informed", ()): || [160]sp drop-operand:whole
+295: continue || [165]s swap-jump:continue
+298: except (ValueError, TypeError, ArithmeticError) as error: || [167]s drop-except:except TypeError [168]s drop-except:except ArithmeticError
+300: except RecursionError: || [170]s drop-except:except RecursionError
+301: errors.append(FieldError(shown, "is nested too deeply (DynamoDB stores at most 32 levels)", value)) || [171]u drop-call:errors.append(FieldError(sho
+## missing_for_upsert
+323: if spec.name not in known and _refusal(schema, spec) is None and not spec.has_default and not spec.optional || [190]s drop-operand:not spec.optional
+## whole_rules
+337: return None || [206]sp drop-return:return None
+## _same
+366: if one.encoded is None or other.encoded is None or type(one.value) is not type(other.value): || [216]sp drop-operand:one.encoded is None [217]sp drop-operand:other.encoded is None
+368: if one.value is MISSING or stored_identity(encode(other.value)) == stored_identity(other.encoded): || [225]s if=False:one.value is MISSING or stor [226]s and/or:one.value is MISSING or stor [227]s drop-operand:one.value is MISSING [228]s drop-operand:stored_identity(encode(other
+369: return False || [231]s drop-return:return False
+## _held
+424: encoded = None if value is None else encode(value) || [256]sp ifexp=False:value is None
+425: told = encoded is None or stored_identity(encoded) == stored_identity(item.get(attribute)) || [257]sp and/or:encoded is None or stored_id [258]sp drop-operand:encoded is None [259]sp drop-operand:stored_identity(encoded) == 
+426: held[attribute] = _Held(encoded) if told else _Held(encoded, copy.deepcopy(value)) || [264]sp ifexp=False:told
+428: continue || [253]s drop-jump:continue [254]s swap-jump:continue
+## _as_saved
+456: if errors: || [270]s if=False:errors
+457: raise _refused(schema, errors) || [271]s drop-raise:raise _refused(schema, error
+461: if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"): || [273]s if=False:spec.role is not None or spe [274]s and/or:spec.role is not None or spe [275]s drop-operand:spec.role is not None [276]s drop-operand:spec.template is not None [277]s drop-operand:spec.auto in ('updated_at', 
+462: continue || [281]s drop-jump:continue
+465: encoded = None if value is None else encode(value) || [295]s ifexp=False:value is None
+466: if name in named and value is not None: || [297]s if=False:name in named and value is n [300]s drop-operand:value is not None [302]s cmp:value is not None
+467: spec.check(value) || [303]s drop-call:spec.check(value)
+469: if name in named or attribute in held: || [284]s if=True:name in named or attribute i [286]s and/or:name in named or attribute i [287]s drop-operand:name in named [288]s drop-operand:attribute in held [289]s cmp:name in named [290]s cmp:attribute in held
+471: continue || [292]s drop-jump:continue [293]s swap-jump:continue
+473: if encoded is None: || [306]s if=False:encoded is None
+477: if errors: || [310]s if=False:errors
+478: raise _refused(schema, errors) || [311]s drop-raise:raise _refused(schema, error
+488: attribute not in back or attribute not in held or _same(encode, back[attribute], held[attribute]) || [322]s drop-operand:attribute not in back [323]s drop-operand:attribute not in held
+491: first = spec.immutable and base.get(attribute) is None  # filled once, as save() may || [329]s and/or:spec.immutable and base.get( [330]s drop-operand:spec.immutable [331]s drop-operand:base.get(attribute) is None
+492: if first and encoded is None: || [334]s if=False:first and encoded is None
+493: continue  # an empty set: there is nothing to store, and nothing stored || [339]u drop-jump:continue [340]u swap-jump:continue
+494: if spec.name not in named and value is not None: || [341]s if=True:spec.name not in named and v [342]s if=False:spec.name not in named and v [343]s and/or:spec.name not in named and v [344]s drop-operand:spec.name not in named [345]s drop-operand:value is not None [346]s cmp:spec.name not in named [347]s cmp:value is not None
+496: spec.check(value)  # what a hook or a validator changed, as save() checks it || [352]s drop-call:spec.check(value)
+497: except Exception as error:  # noqa: BLE001 - a hook set anything || [348]u drop-except:except Exception
+498: errors.append(FieldError(spec.name, str(error), value)) || [349]u drop-call:errors.append(FieldError(spe
+499: continue || [350]u drop-jump:continue [351]u swap-jump:continue
+501: if errors: || [356]s if=False:errors
+502: raise _refused(schema, errors) || [357]u drop-raise:raise _refused(schema, error
+## patched
+527: value = spec.codec.decode(None) if entry.encoded is None else schema.decode_values(stored)[name] || [367]sp ifexp=False:entry.encoded is None
+## changes
+570: if state is None or state.stored is None: || [373]sp drop-operand:state is None
+574: if state is not None and state.partial || [381]s drop-operand:state is not None
+602: if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"): || [393]sp if=False:spec.role is not None or spe [394]sp and/or:spec.role is not None or spe [395]sp drop-operand:spec.role is not None [396]sp drop-operand:spec.template is not None [397]sp drop-operand:spec.auto in ('updated_at', 
+603: continue || [401]sp drop-jump:continue
+606: value = None if held is None else encode(held) || [413]sp ifexp=False:held is None
+609: spec.validate(held) || [408]s drop-call:spec.validate(held)
+610: except (ValueError, TypeError, ValidationError) as refused: || [405]s drop-except:except TypeError [406]s drop-except:except ValidationError
+613: errors.append(FieldError(field, f"cannot be stored: {error}", held)) || [409]u drop-call:errors.append(FieldError(fie
+614: continue || [410]s drop-jump:continue [411]s swap-jump:continue
+617: if identity == stored_identity(stored.get(attribute)) and field not in reassigned: || [416]sp if=False:identity == stored_identity(
+618: continue || [422]s drop-jump:continue
+621: if as_read is None: || [432]sp if=True:as_read is None
+624: except ItemDecodeError: || [434]u drop-except:except ItemDecodeError
+628: if same or (value is None and spec.set_on_writes): || [445]sp drop-operand:value is None and spec.set_o [447]sp drop-operand:value is None [449]sp cmp:value is None
+630: first = spec.immutable and stored.get(attribute) is None || [453]sp drop-operand:spec.immutable
+636: except (ValueError, TypeError, ValidationError) as error: || [464]s drop-except:except TypeError [465]s drop-except:except ValidationError
+638: continue || [467]s drop-jump:continue [468]s swap-jump:continue
+644: if not actions or not (hooked or schema.validates_whole): || [478]sp if=False:not actions or not (hooked o [479]sp and/or:not actions or not (hooked o [480]sp drop-operand:not actions [481]sp drop-operand:not (hooked or schema.valida
+645: return actions || [488]sp drop-return:return actions
+647: if hooked: || [489]s if=True:hooked
+## _run_before_save
+668: if close is not None: || [496]s if=True:close is not None

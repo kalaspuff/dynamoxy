@@ -1,0 +1,1146 @@
+## 
+166: type _RenderedUpdate = tuple[str | None, dict[str, str], dict[str, Any]] || [0]sp arith:str | None
+171: _REPLANS = 10 || [1]sp num+1:10
+172: _REPLAN_BASE_DELAY = 0.005 || [2]sp num+1:0.005
+173: _REPLAN_MAX_DELAY = 0.2 || [3]sp num+1:0.2
+## utcnow
+190: return datetime.now(UTC) || [4]u return-None:return datetime.now(UTC)
+## new_version
+204: return hashlib.sha256(seed.encode()).hexdigest()[:16] || [11]sp num+1:16
+## _same_version
+213: return isinstance(stored, str) and isinstance(version, str) and stored[:-2] == version[:-2] || [14]sp drop-operand:isinstance(stored, str)
+## new_write_id
+225: return os.urandom(8).hex() || [24]sp num+1:8
+## _model_of_class
+237: if isinstance(declared, type): || [28]s if=False:isinstance(declared, type)
+238: return declared || [30]s drop-return:return declared
+239: for base in types.get_original_bases(klass) if "__orig_bases__" in klass.__dict__ else (): || [31]s ifexp=True:'__orig_bases__' in klass.__
+242: generic = isinstance(origin, type) and issubclass(origin, Repository) and len(arguments) == 1 || [33]s and/or:isinstance(origin, type) and [34]s drop-operand:isinstance(origin, type) [35]s drop-operand:issubclass(origin, Repositor [36]s drop-operand:len(arguments) == 1
+243: if generic and isinstance(arguments[0], type): || [42]s drop-operand:generic
+245: return None || [48]s drop-return:return None
+## 
+249: _OWN_VALUES = 50 || [49]sp num+1:50
+252: _LOOSE_WRITES = 5 || [50]sp num+1:5
+255: _PENDING_WRITES = 20 || [51]sp num+1:20
+## _same_stored
+262: return name not in one and name not in other || [63]sp drop-operand:name not in one
+## 
+267: type _Held = tuple[object, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None] || [67]sp arith:dict[str, Any] | None [68]sp arith:dict[str, Any] | None
+## _Basis.__init__
+300: checked: bool = False, || [69]sp default:default False -> True in _Ba
+309: if state is not None: || [70]sp if=True:state is not None
+310: state.calls = self.at = state.calls + 1 || [74]sp num+1:1
+314: self.base = state.last if stored is None and (state.forgotten or state.given) else stored || [76]sp ifexp=True:stored is None and (state.fo [78]sp and/or:stored is None and (state.fo [79]sp drop-operand:stored is None [80]sp drop-operand:state.forgotten or state.giv [84]sp drop-operand:state.given
+316: self.at, self.reads, self.fell, self.base, self.sets = 0, None, None, None, None || [85]u num+1:0
+320: self.actions: Sequence[UpdateAction] = () || [87]sp drop-set:self.actions: Sequence[Updat
+## _Basis.after
+349: if basis is not None and basis.reads is self.reads: || [97]sp if=True:basis is not None and basis. [98]sp if=False:basis is not None and basis. [99]sp and/or:basis is not None and basis. [100]sp drop-operand:basis is not None [101]sp drop-operand:basis.reads is self.reads [102]sp cmp:basis is not None [103]sp cmp:basis.reads is self.reads
+350: settled += (one for one in basis.settled if not any(one is known for known in settled)) || [104]sp drop-aug:settled += (one for one in b [105]sp drop-compif:not any((one is known for kn [106]sp cmp:one is known
+351: return self if len(settled) == len(self.settled) else self.on(tuple(settled)) || [108]sp ifexp=True:len(settled) == len(self.set [109]sp ifexp=False:len(settled) == len(self.set
+## _Basis.chain
+357: chain += (basis for basis in one.settled if not any(basis is known for known in chain)) || [111]sp drop-compif:not any((basis is known for 
+## _Basis.taken
+366: self.settled = () || [114]sp drop-set:self.settled = ()
+367: if self.values is not None: || [115]sp if=True:self.values is not None
+## _Basis.keep
+372: if self.values is not None: || [119]sp if=False:self.values is not None
+373: self.values = {name: _copied(value) for name, value in self.values.items()} || [120]sp drop-set:self.values = {name: _copied
+## note_loose
+382: if state is not None and basis is not None and basis.base is state.last: || [121]sp if=True:state is not None and basis  [123]sp and/or:state is not None and basis  [124]sp drop-operand:state is not None [125]sp drop-operand:basis is not None [126]sp drop-operand:basis.base is state.last
+383: earlier = [one for one in state.loose or () if one.base is basis.base and one is not basis] || [130]sp drop-compif:one.base is basis.base and o [132]sp drop-operand:state.loose [134]sp and/or:one.base is basis.base and o [135]sp drop-operand:one.base is basis.base [136]sp drop-operand:one is not basis [137]sp cmp:one.base is basis.base [138]sp cmp:one is not basis
+## _share_attributes
+403: if name not in schema.fields and not isinstance(getattr(model, name, None), functools.cached_property): || [140]sp if=True:name not in schema.fields an [142]sp and/or:name not in schema.fields an [143]sp drop-operand:name not in schema.fields [144]sp drop-operand:not isinstance(getattr(model
+406: if private: || [149]sp if=False:private
+407: object.__setattr__(seen, "__pydantic_private__", dict(private)) || [150]u drop-call:object.__setattr__(seen, '__
+## _and_pending
+430: pending = [earlier for earlier in pending if not earlier.late] || [155]sp drop-compif:not earlier.late
+431: if len(pending) >= _PENDING_WRITES and pending[0].mode == "update": || [160]sp drop-operand:pending[0].mode == 'update'
+432: if write.mode != "delete": || [165]s if=False:write.mode != 'delete'
+433: return [*late, *pending] || [166]s return-None:return [*late, *pending] [167]s drop-return:return [*late, *pending]
+434: return [*late, *(earlier for earlier in pending if earlier.mode != "delete"), write] || [170]s drop-compif:earlier.mode != 'delete'
+## _end_pending
+455: if deleted or not one.may_be_late(item) or (item or {}).get(WRITE_ID_ATTRIBUTE) == one.write_id: || [182]sp drop-operand:deleted [183]sp drop-operand:not one.may_be_late(item) [184]sp drop-operand:(item or {}).get(WRITE_ID_AT [188]sp drop-operand:item
+456: if not deleted and one.basis is not None and one.basis.stores is None: || [190]sp if=True:not deleted and one.basis is [193]sp drop-operand:not deleted [195]sp drop-operand:one.basis.stores is None
+458: continue || [201]sp swap-jump:continue
+## _drop_pending
+469: state.pending = [one for one in state.pending if one not in done] or None || [216]sp drop-operand:None
+472: if one is not write and one.is_same(write) and one.basis is not None and write.basis is not None: || [221]sp drop-operand:one is not write [222]sp drop-operand:one.is_same(write) [223]sp drop-operand:one.basis is not None [224]sp drop-operand:write.basis is not None
+474: if one.basis is not None and one.basis.stores is None: || [229]sp if=True:one.basis is not None and on [230]sp if=False:one.basis is not None and on [231]sp and/or:one.basis is not None and on [232]sp drop-operand:one.basis is not None [233]sp drop-operand:one.basis.stores is None [234]sp cmp:one.basis is not None [235]sp cmp:one.basis.stores is None
+475: note_loose(state, one.basis)  # as in _end_pending() || [236]sp drop-call:note_loose(state, one.basis)
+## _own_write
+485: if not isinstance(item, dict) or not pending: || [238]sp if=False:not isinstance(item, dict) o [239]sp and/or:not isinstance(item, dict) o [240]sp drop-operand:not isinstance(item, dict) [241]sp drop-operand:not pending
+486: return None || [244]u drop-return:return None
+490: if write.write_id == written and write.prepared is not None and identity == stored_identity(write.prepared[0]) || [248]sp drop-operand:write.write_id == written [249]sp drop-operand:write.prepared is not None
+492: return None || [257]sp drop-return:return None
+## _WritePlan.__init__
+520: upsert: bool = False, || [262]sp default:default False -> True in _Wr
+524: stale: bool = False, || [263]sp default:default False -> True in _Wr
+525: absent: bool = False, || [264]sp default:default False -> True in _Wr
+527: loaded: bool = False, || [265]sp default:default False -> True in _Wr
+544: self.instance = instance || [274]sp drop-set:self.instance = instance
+562: self.settles_when_gone = False || [282]sp drop-set:self.settles_when_gone = Fal [283]sp bool:False
+564: self.unconditional = False || [284]sp drop-set:self.unconditional = False [285]sp bool:False
+568: self.loaded = loaded || [287]sp drop-set:self.loaded = loaded
+580: self.puts: int = 0 || [291]sp drop-set:self.puts: int = 0 [292]sp num+1:0
+594: self.evaluated: Callable[[], dict[str, Any]] | None = None || [302]sp drop-set:self.evaluated: Callable[[],
+597: self.call: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None || [303]sp drop-set:self.call: tuple[tuple[Updat
+598: self.new_version: Any = None || [304]sp drop-set:self.new_version: Any = None
+613: self.found: tuple[_WritePlan, ...] = () || [314]sp drop-set:self.found: tuple[_WritePlan
+## _WritePlan.may_be_late
+622: if self.mode != "update" or self.write_id is None: || [317]sp if=False:self.mode != 'update' or sel [318]sp and/or:self.mode != 'update' or sel [319]sp drop-operand:self.mode != 'update' [320]sp drop-operand:self.write_id is None
+623: return False || [323]sp drop-return:return False [324]sp bool:False
+625: if version is None: || [325]sp if=True:version is None
+627: return item is not None and _same_version(item.get(version.attribute), self.expected) || [333]sp drop-operand:_same_version(item.get(versi
+## _WritePlan.is_same
+631: return write is self or (write is not None and self.write_id is not None and self.write_id == write.write_id) || [337]sp drop-operand:write is self [341]sp drop-operand:write is not None [342]sp drop-operand:self.write_id is not None
+## _WritePlan.outdated
+639: if self.stale or (self.absent and item is not None): || [350]sp drop-operand:self.stale [354]sp drop-operand:item is not None
+644: if rendered_from is not None and item is None and self.upsert: || [364]sp and/or:rendered_from is not None an [365]sp drop-operand:rendered_from is not None [366]sp drop-operand:item is None [367]sp drop-operand:self.upsert
+650: and item is not None || [375]sp drop-operand:item is not None
+651: and any( || [376]sp drop-operand:any((stored_identity(item.ge
+652: stored_identity(item.get(attribute)) != stored_identity(None if value is MISSING else value) || [380]sp ifexp=True:value is MISSING [381]sp ifexp=False:value is MISSING
+## _WritePlan.apply
+665: def apply(self, attributes: dict[str, Any] | None, read: bool = True) -> Awaitable[None]: || [392]sp default:default True -> False in _Wr
+## _WritePlan.note
+672: state = self.repository.schema.state(self.owner) if self.owner is not None else None || [394]sp ifexp=True:self.owner is not None
+673: if state is not None: || [396]sp if=True:state is not None
+## _WritePlan.finalize
+680: if hooks and self.after is not None: || [407]sp drop-operand:self.after is not None
+## _WritePlan.execute
+692: await self.finalize(None, hooks=hooks) || [414]sp drop-kw:self.finalize(hooks=hooks)
+698: if kind == "update":  # each attempt stores a version of its own (ADR 0022) || [421]sp if=False:kind == 'update'
+699: operation["version"] = self.stores_version || [422]sp drop-set:operation['version'] = self.
+704: table=repository.table_name, || [426]sp drop-kw:client.call(table=repository
+716: await self.finalize(attributes, hooks=hooks) || [432]sp drop-kw:self.finalize(hooks=hooks)
+723: model=repository.model_class, || [448]sp drop-kw:client.call(model=repository
+732: self.written = True || [438]s drop-set:self.written = True [439]s bool:True
+733: if attributes is not None:  # an update: the item as the consistent read found it || [440]s if=True:attributes is not None
+734: await self.finalize(attributes, hooks=hooks) || [443]s drop-kw:self.finalize(hooks=hooks)
+739: return None || [456]sp drop-return:return None
+## _WritePlan._settle
+757: if item is None: || [465]sp if=True:item is None
+760: item = await repository._get_raw(self.key, consistent=True) || [469]sp drop-kw:repository._get_raw(consiste
+762: raise error from None  # the write's outcome is what matters; the read changes nothing || [468]s drop-raise:raise error from None
+774: if self.write_id is not None || [485]sp ifexp=False:self.write_id is not None
+778: return item if self.plan.operations[0]["kind"] == "update" else None || [487]sp ifexp=True:self.plan.operations[0]['kin
+## Repository.__init__
+799: if not schema.is_table or schema.table is None: || [498]sp and/or:not schema.is_table or schem [499]sp drop-operand:not schema.is_table [500]sp drop-operand:schema.table is None
+## Repository._decode_own
+823: if schema.type_attribute is not None or schema.sort_key_prefix is not None or schema.rest_claims() is not None || [513]sp if=True:schema.type_attribute is not [514]sp if=False:schema.type_attribute is not [515]sp and/or:schema.type_attribute is not [516]sp drop-operand:schema.type_attribute is not [517]sp drop-operand:schema.sort_key_prefix is no [518]sp drop-operand:schema.rest_claims() is not  [519]sp cmp:schema.type_attribute is not [520]sp cmp:schema.sort_key_prefix is no [521]sp cmp:schema.rest_claims() is not 
+## Repository._run_after_load
+830: if hooks.has("after_load", self.model_class): || [524]sp if=True:hooks.has('after_load', self
+## Repository._check_entity
+840: self.schema.check_stored(item, read_with="client.model({model})", guards=False) || [531]sp drop-kw:self.schema.check_stored(gua [532]sp bool:False
+## Repository._not_own
+848: return is_guard(self.schema, item) or self._other_entity(item) is not None || [536]sp drop-operand:is_guard(self.schema, item)
+## Repository._not_found
+869: other = self._other_entity(item) if item is not None and not is_guard(self.schema, item) else None || [551]sp drop-operand:not is_guard(self.schema, it
+872: whose = f"another model's, {model.__name__}" if model is not None else "another entity's" || [556]s ifexp=True:model is not None
+874: return ItemNotFoundError(message, model=self.model_class, key=key) || [560]sp drop-kw:ItemNotFoundError(model=self
+## Repository._load_written
+889: problems = "; ".join(str(problem) for problem in error.errors) or str(error) || [569]s drop-operand:'; '.join((str(problem) for 
+892: f"decode{' (see .key)' if error.key else ''}: {problems}", || [573]s ifexp=True:error.key [574]s ifexp=False:error.key
+893: model=error.model, || [571]s drop-kw:ItemDecodeError(model=error.
+## Repository._load_page
+902: if self.client.hooks.has("after_load", self.model_class): || [580]sp if=True:self.client.hooks.has('after
+## Repository._own
+950: if type(target) is not self.model_class: || [593]sp if=False:type(target) is not self.mod
+## Repository._target_key
+961: if state is not None and state.partial: || [599]sp if=False:state is not None and state. [601]sp drop-operand:state is not None [603]sp cmp:state is not None
+968: if type(target) is not KeyValue and isinstance(target, Mapping): || [617]sp drop-operand:type(target) is not KeyValue
+## Repository._reader_options
+1007: if cached is None or cached[0] != generation: || [637]sp if=True:cached is None or cached[0]  [644]sp num+1:0
+## Repository._get_raw
+1011: async def _get_raw(self, key: dict[str, Any], *, consistent: bool = True) -> dict[str, Any] | None: || [649]sp default:default True -> False in Rep
+1015: table=self.table_name, || [650]sp drop-kw:self.client.call(table=self.
+## Repository._get_many
+1035: table=table, || [660]sp drop-kw:self.client.call(table=table
+1036: model=self.model_class, || [661]sp drop-kw:self.client.call(model=self.
+1037: request_items={table: {"keys": keys, "consistent_read": True}}, || [663]sp bool:True
+1040: if left and left["keys"]: || [668]sp drop-operand:left['keys']
+## Repository._read_key
+1054: if len(key) == 1 and not key_values and isinstance(key[0], Mapping): || [675]sp drop-operand:not key_values [676]sp drop-operand:isinstance(key[0], Mapping)
+## Repository.get_or_raise
+1091: async def get_or_raise(self, *key: Any, consistent: bool = False, **key_values: Any) -> M: || [688]sp default:default False -> True in Rep
+## Repository.exists
+1108: async def exists(self, *key: Any, consistent: bool = False, **key_values: Any) -> bool: || [698]sp default:default False -> True in Rep
+## Repository.refresh
+1132: pending = list(state.pending or ()) if state is not None else [] || [710]sp ifexp=True:state is not None
+1133: reads = 0 || [715]sp num+1:0
+1135: held = (state.stored, state.pending, state.reads, state.fell) if state is not None else (None,) * 4 || [717]sp ifexp=True:state is not None [719]sp arith:(None,) * 4 [720]sp num+1:4
+1140: overtaken = state is not None and ( || [723]sp drop-operand:state is not None
+1143: or (state.behind and (state.reads is not held[2] or state.fell is not held[3])) || [742]sp drop-operand:state.reads is not held[2]
+1145: reads += 1 || [749]sp num+1:1
+1146: if not overtaken or reads >= _REPLANS: || [756]sp boundary:reads >= _REPLANS
+1149: if consistent and state is not None and self._keeps_no_more(state): || [768]sp drop-operand:consistent [769]sp drop-operand:state is not None
+1151: state.pending = [write for write in state.pending or () if write.mode != "update"] or None || [773]s and/or:[write for write in state.pe [774]s drop-operand:[write for write in state.pe [775]s drop-operand:None [777]s and/or:state.pending or () [778]s drop-operand:state.pending [779]s drop-operand:()
+1154: behind = state is not None and state.behind || [781]sp and/or:state is not None and state. [782]sp drop-operand:state is not None [783]sp drop-operand:state.behind
+1156: if state is not None and consistent: || [789]sp drop-operand:state is not None
+1161: if overtaken and (behind or self.schema.version_field is not None): || [794]sp if=False:overtaken and (behind or sel [797]sp drop-operand:behind or self.schema.versio [798]sp and/or:behind or self.schema.versio [799]sp drop-operand:behind [800]sp drop-operand:self.schema.version_field is [801]sp cmp:self.schema.version_field is
+1162: self._fall_behind(instance)  # other tasks kept writing it: what was read last may be older too || [802]s drop-call:self._fall_behind(instance)
+1163: elif behind: || [803]s if=True:behind
+## Repository._assign_written
+1167: def _assign_written(self, instance: M, item: dict[str, Any], operation: str, *, applied: bool = True) -> None: || [807]sp default:default True -> False in Rep
+1177: if state is not None and state.loose is not None: || [808]sp if=True:state is not None and state. [809]sp if=False:state is not None and state. [810]sp and/or:state is not None and state. [811]sp drop-operand:state is not None [812]sp drop-operand:state.loose is not None [813]sp cmp:state is not None [814]sp cmp:state.loose is not None
+1178: state.loose = None  # they were made on another item than this one || [815]sp drop-set:state.loose = None
+1180: if load_into is not None and not self.client.hooks.has("after_load", self.model_class): || [817]sp if=False:load_into is not None and (n
+1182: entity = item.get(type_attribute) if type_attribute is not None else None || [823]sp ifexp=True:type_attribute is not None [824]sp ifexp=False:type_attribute is not None
+1183: if (entity is None or entity == schema.entity) and not ( || [825]sp if=True:(entity is None or entity == [826]sp if=False:(entity is None or entity == [827]sp and/or:(entity is None or entity == [828]sp drop-operand:entity is None or entity ==  [829]sp drop-operand:not (schema.rest_claims() is [830]sp and/or:entity is None or entity ==  [831]sp drop-operand:entity is None [832]sp drop-operand:entity == schema.entity [833]sp cmp:entity is None [834]sp cmp:entity == schema.entity [835]sp un-not:not (schema.rest_claims() is
+1184: schema.rest_claims() is not None and self._other_entity(item) is not None || [836]sp and/or:schema.rest_claims() is not  [837]sp drop-operand:schema.rest_claims() is not  [838]sp drop-operand:self._other_entity(item) is  [839]sp cmp:schema.rest_claims() is not  [840]sp cmp:self._other_entity(item) is 
+1187: if values is not None and schema._value_defaults: || [841]sp if=True:values is not None and schem [842]sp if=False:values is not None and schem [843]sp and/or:values is not None and schem [844]sp drop-operand:values is not None [845]sp drop-operand:schema._value_defaults [846]sp cmp:values is not None
+1189: schema._fill_value_defaults(values) || [848]s drop-call:schema._fill_value_defaults(
+1192: if values is not None and len(values) == len(schema.fields): || [850]sp if=False:values is not None and len(v [853]sp drop-operand:len(values) == len(schema.fi [855]sp cmp:len(values) == len(schema.fi
+1194: if schema._remade: || [857]sp if=True:schema._remade [858]sp if=False:schema._remade
+1195: schema.note_given(instance, schema._remade) || [859]s drop-call:schema.note_given(instance, 
+1196: return || [860]sp drop-return:return
+## Repository._take
+1200: self, instance: M, basis: _Basis, item: dict[str, Any], operation: str = "update", *, applied: bool = True || [863]sp default:default True -> False in Rep
+1219: if state is None: || [865]sp if=False:state is None
+1220: self._assign_written(instance, item, operation, applied=applied) || [866]u drop-call:self._assign_written(instanc [867]u drop-kw:self._assign_written(applied
+1221: return || [868]u drop-return:return
+1225: astray = {name for name in state.astray if name in kept} if state.astray else set[str]() || [869]sp ifexp=True:state.astray [871]sp drop-compif:name in kept
+1231: self._end_changes(instance, basis) || [879]sp drop-call:self._end_changes(instance, 
+1236: its_own = basis.stores is None or ( || [882]sp drop-operand:basis.stores is None
+1237: basis.checked and (basis.left is None or _same_version(version, basis.left)) || [889]sp drop-operand:basis.left is None
+1239: follows = state.reads is basis.reads and its_own || [893]sp drop-operand:state.reads is basis.reads
+1240: if now is not None and kept and not follows: || [900]sp drop-operand:kept
+1244: known = not state.partial or state.read is None or attribute in state.read || [905]sp drop-operand:not state.partial [906]sp drop-operand:state.read is None
+1249: and kept || [922]sp drop-operand:kept
+1250: and not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item) || [923]sp drop-operand:not self._is_its_own((*self.
+1254: mine: Collection[str] = basis.stores or () || [929]sp drop-operand:()
+1255: if basis.settled: || [930]sp if=True:basis.settled [931]sp if=False:basis.settled
+1256: mine = {*mine, *(name for one in basis.settled for name in one.stores or ())} || [933]sp drop-operand:one.stores
+1258: if mine: || [941]sp if=True:mine
+1260: if state.behind and state.fell is not basis.fell: || [947]sp drop-operand:state.behind
+1266: if now is not None and now is not base: || [956]sp drop-operand:now is not None
+1270: for name in now.keys() | item.keys() || [961]sp arith:now.keys() | item.keys()
+1275: or (base is not None and not _same_stored(now, base, name)) || [973]sp drop-operand:base is not None
+1278: puts = basis.stores is None or any(one.stores is None for one in basis.settled) || [979]sp drop-operand:any((one.stores is None for  [981]sp cmp:one.stores is None
+1279: if state.behind or (changed and (puts or not changed.isdisjoint(mine))): || [985]sp drop-operand:state.behind [988]sp drop-operand:changed
+1281: self._end_changes(instance, basis) || [994]sp drop-call:self._end_changes(instance, 
+1284: state.given = (state.stored, given) || [995]sp drop-set:state.given = (state.stored,
+1288: others = {name: value for name, value in now.items() if name not in mine} || [1000]sp drop-compif:name not in mine
+1290: if kept: || [1003]sp if=True:kept
+1292: if kept and (state.pending or state.loose): || [1006]sp if=True:kept and (state.pending or s [1008]sp and/or:kept and (state.pending or s [1009]sp drop-operand:kept [1010]sp drop-operand:state.pending or state.loose
+1297: if astray: || [1017]sp if=True:astray [1018]sp if=False:astray
+1298: astray &= schema.unsaved(instance, item, state.gave()) || [1019]sp drop-aug:astray &= schema.unsaved(ins
+1299: if astray and not state.partial:  # that refuses the same writes already || [1020]sp if=True:astray and (not state.partia [1022]sp and/or:astray and (not state.partia [1023]sp drop-operand:astray [1024]sp drop-operand:not state.partial
+## Repository._holds_newer
+1311: if field is None or state is None: || [1027]sp if=False:field is None or state is No [1028]sp and/or:field is None or state is No [1029]sp drop-operand:field is None [1030]sp drop-operand:state is None
+1312: return False || [1033]u drop-return:return False [1034]u bool:False
+1316: if not _same_version(version, basis.left): || [1039]sp if=False:not _same_version(version, b
+1317: return False || [1040]sp drop-return:return False
+1318: if not all( || [1043]sp if=False:not all(((one.checked or one
+1319: (one.checked or one.stores is None) and (one.base or {}).get(field.attribute) == base for one in chain || [1044]sp and/or:(one.checked or one.stores i [1045]sp drop-operand:one.checked or one.stores is [1046]sp drop-operand:(one.base or {}).get(field.a
+1321: return False || [1055]sp drop-return:return False
+1322: if state.behind and state.fell is not basis.fell: || [1058]sp if=False:state.behind and state.fell  [1060]sp drop-operand:state.behind
+1323: return True  # a later write was applied and not read || [1063]s drop-return:return True [1064]s bool:True
+1327: return now not in (None, base) and not any(_same_version(now, one.left) for one in chain) || [1073]sp drop-operand:not any((_same_version(now, 
+## Repository._is_undecided
+1339: if field is None: || [1077]sp if=False:field is None
+1340: return False || [1078]u drop-return:return False [1079]u bool:False
+1341: called, made_on, left = state.put or (0, None, None) || [1082]sp drop-operand:(0, None, None) [1083]sp num+1:0
+1342: by_put = left is not None and state.last is not None and state.last.get(field.attribute) == left || [1085]sp drop-operand:left is not None
+1344: if one.stores is None and not one.checked and not (by_put and one.found is not None and called > one.found): || [1094]sp drop-operand:one.stores is None [1101]sp drop-operand:by_put [1102]sp drop-operand:one.found is not None [1103]sp drop-operand:called > one.found [1105]sp boundary:called > one.found
+1346: return by_put and called < basis.at and (basis.base or {}).get(field.attribute) != made_on || [1111]sp drop-operand:called < basis.at [1112]sp drop-operand:(basis.base or {}).get(field [1113]sp boundary:called < basis.at [1115]sp and/or:basis.base or {} [1116]sp drop-operand:basis.base [1117]sp drop-operand:{}
+## Repository._leave_undecided
+1350: self._end_changes(instance, basis) || [1118]sp drop-call:self._end_changes(instance, 
+## Repository._contradicted
+1370: and (not state.partial or state.read is None or schema.fields[name].attribute in state.read) || [1130]sp drop-operand:not state.partial [1131]sp drop-operand:state.read is None
+1372: if not found: || [1137]sp if=False:not found
+1373: return found || [1139]sp drop-return:return found
+1374: found &= schema.unsaved(instance, item, only={schema.fields[name].attribute for name in found}) || [1140]sp drop-aug:found &= schema.unsaved(inst [1141]sp drop-kw:schema.unsaved(only={schema.
+## Repository._may_have_stored
+1390: known = True || [1150]sp bool:True
+1392: held.append(one.item or {}) || [1162]sp drop-operand:{}
+1394: actions = [action for action in one.actions if str(action.path.elements[0]) == attribute] || [1165]sp drop-compif:str(action.path.elements[0])
+1395: for before in held[:_OWN_VALUES] or ([{}] if one.stores[attribute] else []): || [1169]sp drop-operand:[{}] if one.stores[attribute [1170]sp ifexp=True:one.stores[attribute] [1171]sp ifexp=False:one.stores[attribute]
+1396: with contextlib.suppress(DynamoxyError):  # it does not apply to this one || [1172]sp drop-suppress:with contextlib.suppress(Dyn
+1398: return any(_same_stored(one, item, attribute) for one in held) or not (held or known) || [1179]sp and/or:held or known [1180]sp drop-operand:held [1181]sp drop-operand:known
+## Repository._kept
+1415: if ( || [1184]sp if=False:last is not None and (not st
+1419: and not basis.settled || [1189]sp drop-operand:not basis.settled [1194]sp un-not:not basis.settled
+1425: for name, value in (basis.values or {}).items(): || [1198]sp drop-operand:{}
+1427: if now is not value and schema.differs(name, now, value) and (basis.base is last or name in unsaved): || [1202]sp drop-operand:now is not value [1204]sp drop-operand:basis.base is last or name i [1206]sp and/or:basis.base is last or name i [1207]sp drop-operand:basis.base is last [1208]sp drop-operand:name in unsaved [1209]sp cmp:basis.base is last [1210]sp cmp:name in unsaved
+1429: if not unsaved: || [1213]sp if=False:not unsaved
+1430: return {name: get(instance, name) for name in later} if later else {} || [1215]sp drop-return:return {name: get(instance,  [1216]sp ifexp=True:later [1217]sp ifexp=False:later
+1432: return {name: get(instance, name) for name in schema.fields if name in kept} || [1221]sp drop-return:return {name: get(instance, 
+1435: maybe = [one for one in self._pending_bases(state) if id(one) not in known] || [1223]sp drop-compif:id(one) not in known
+1436: address = address and last is None and all(one.stores is not None for one in stored) || [1227]sp drop-operand:all((one.stores is not None 
+1437: if address and all(one.stores is not None for one in maybe): || [1231]sp if=False:address and all((one.stores 
+1440: kept = set() if address else set(unsaved) || [1239]sp ifexp=False:address
+## Repository._later
+1459: later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None) || [1256]sp ifexp=True:basis.item is state.last [1257]sp ifexp=False:basis.item is state.last
+1460: then = then or basis.called or {} || [1260]sp drop-operand:basis.called
+1463: if later and (state.pending or state.loose): || [1267]sp if=True:later and (state.pending or  [1269]sp and/or:later and (state.pending or  [1270]sp drop-operand:later [1271]sp drop-operand:state.pending or state.loose [1274]sp drop-operand:state.loose
+1469: if not self.schema.differs(name, hooked[name], then[name]) || [1279]sp drop-compif:not self.schema.differs(name [1282]sp and/or:not self.schema.differs(name [1283]sp drop-operand:not self.schema.differs(name
+1470: and _same_stored(self._encoded(name, get(name)), one.item or {}, self.schema.fields[name].attribute) || [1284]sp drop-operand:_same_stored(self._encoded(n [1288]sp drop-operand:{}
+## Repository._stores
+1479: return {name for name in basis.values or () if fields[name].attribute in stores} || [1295]sp drop-compif:fields[name].attribute in st [1298]sp drop-operand:()
+## Repository._reassigned
+1484: if state is None or (state.pending is None and state.loose is None): || [1300]sp if=False:state is None or (state.pend [1301]sp and/or:state is None or (state.pend [1302]sp drop-operand:state is None [1303]sp drop-operand:state.pending is None and st
+1485: return set() || [1311]sp drop-return:return set()
+1486: maybe = [one for one in self._pending_bases(state) if one.base is state.last] || [1312]sp drop-compif:one.base is state.last
+## Repository._end_changes
+1492: if state is not None and state.last is not None: || [1314]sp if=True:state is not None and state. [1316]sp and/or:state is not None and state. [1317]sp drop-operand:state is not None [1318]sp drop-operand:state.last is not None
+1494: if unsaved: || [1321]sp if=True:unsaved
+1495: self.schema.give(instance, unsaved - self._kept(instance, basis, address=False).keys()) || [1325]sp drop-kw:self._kept(address=False) [1326]sp bool:False
+## Repository._assign
+1500: if assign is not None: || [1328]sp if=False:assign is not None
+1506: if state is not None: || [1331]sp if=True:state is not None
+1513: state.given = (state.stored, read.given[1]) if read is not None and read.given is not None else None || [1342]sp drop-operand:read is not None
+## Repository.query
+1579: if spec is None: || [1374]sp if=True:spec is None
+1590: explicit = True || [1389]s bool:True
+1612: if template is None or not template.prefix.startswith(prefix): || [1416]s if=True:template is None or not temp [1420]s drop-operand:not template.prefix.startswi [1422]s un-not:not template.prefix.startswi
+1617: if type_attribute is not None and partition_spec.attribute == type_attribute: || [1428]sp drop-operand:type_attribute is not None
+1620: empty = empty or partition_value != self.schema.entity || [1433]s drop-operand:empty
+1621: elif explicit and sort_spec is not None and sort_spec.attribute == type_attribute: || [1440]sp drop-operand:sort_spec is not None [1441]sp drop-operand:sort_spec.attribute == type_
+1634: decode_page=self._load_page, || [1453]sp drop-kw:Query(decode_page=self._load
+## Repository._target_hint
+1654: if target is spec or partition is None: || [1466]s if=False:target is spec or partition  [1467]s and/or:target is spec or partition  [1468]s drop-operand:target is spec [1469]s drop-operand:partition is None
+1655: continue || [1472]s drop-jump:continue
+1666: return "" || [1499]s return-None:return ''
+## Repository._stored_query_key
+1688: field = partition if name == partition.attribute else sort || [1516]s ifexp=True:name == partition.attribute
+1697: if table_sort is not None and table_sort.attribute in key: || [1522]s if=True:table_sort is not None and t [1526]s drop-operand:table_sort.attribute in key
+## Repository._index
+1705: spec = self.schema.indexes.get(name or "") || [1538]sp drop-operand:''
+## Repository._sort_condition
+1735: fields and all(name in arguments for name in fields) and any(name in remaining for name in fields) || [1557]sp drop-operand:fields [1558]sp drop-operand:all((name in arguments for n [1559]sp drop-operand:any((name in remaining for n
+1739: if table_sort is not None and spec.attribute == table_sort.attribute: || [1562]s if=True:table_sort is not None and s [1566]s drop-operand:spec.attribute == table_sort
+1742: if template is not None and template.prefix and not template.is_constant: || [1580]sp drop-operand:not template.is_constant
+1746: return None, False, remaining || [1597]sp bool:False
+## Repository.scan
+1778: decode_page=self._load_page, || [1608]sp drop-kw:Scan(decode_page=self._load_
+## Repository.batch_get
+1802: consistent: bool = False, || [1637]sp default:default False -> True in Rep
+1826: first = key[0] if isinstance(key, tuple) and key else key || [1645]sp drop-operand:key [1646]sp num+1:0
+1839: table=self.table_name, || [1660]sp drop-kw:self.client.call(table=self.
+1840: model=self.model_class, || [1661]sp drop-kw:self.client.call(model=self.
+1844: if pending and pending["keys"]: || [1667]sp drop-operand:pending['keys']
+## Repository._prepare
+1898: if self._own(instance) is None: || [1693]sp if=False:self._own(instance) is None
+1899: raise TypeError(f"expected a {self.model_class.__name__}, got {type(instance).__name__}") || [1694]u drop-raise:raise TypeError(f'expected a
+1900: self._refuse_partial(instance, f"{mode}()") || [1695]sp drop-call:self._refuse_partial(instanc
+1904: if schema._timestamps: || [1697]sp if=True:schema._timestamps
+1917: if schema._derived: || [1718]sp if=True:schema._derived
+1927: schema.check_prefix(item) || [1731]sp drop-call:schema.check_prefix(item)
+1931: if edited is not None and self._elsewhere(schema.state(instance)): || [1736]sp if=False:edited is not None and self. [1737]sp and/or:edited is not None and self. [1738]sp drop-operand:edited is not None [1739]sp drop-operand:self._elsewhere(schema.state [1740]sp cmp:edited is not None
+1935: item.update(kept) || [1743]sp drop-call:item.update(kept)
+1936: if schema._derived: || [1744]sp if=True:schema._derived [1745]sp if=False:schema._derived
+1942: if fields[name].template is not None || [1747]sp drop-compif:fields[name].template is not
+1948: check_item_size(item, f"a {self.model_class.__name__} item") || [1751]sp drop-call:check_item_size(item, f'a {s
+## Repository._check_readable
+1951: def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any, *, part: bool = False) -> None: || [1753]sp default:default False -> True in Rep
+1957: problem = unreadable_document(codec, encoded, part=part) || [1754]sp drop-kw:unreadable_document(part=par
+## Repository._check_default
+1971: if not (action.kind == "SET" and isinstance(operand, IfNotExists) and isinstance(operand.default, Value)): || [1758]sp if=True:not (action.kind == 'SET' an [1761]sp drop-operand:action.kind == 'SET' [1763]sp drop-operand:isinstance(operand.default,  [1764]sp cmp:action.kind == 'SET'
+1974: if value is None: || [1766]s if=True:value is None [1767]s if=False:value is None
+1975: return || [1768]u drop-return:return
+1978: spec.validate(decoded) || [1771]s drop-call:spec.validate(decoded)
+1981: raise validation_error( || [1770]s drop-raise:raise validation_error(f'{mo
+## Repository._refuse_partial
+1993: state = self.schema.state(instance) if isinstance(instance, self.model_class) else None || [1772]sp ifexp=True:isinstance(instance, self.mo
+1994: if state is not None and state.partial: || [1775]sp if=False:state is not None and state. [1777]sp drop-operand:state is not None [1779]sp cmp:state is not None
+2000: if state is not None and state.unread and operation != "create()":  # which replaces nothing || [1784]sp drop-operand:state is not None
+2010: if state is not None and state.astray and operation != "create()": || [1790]sp if=True:state is not None and state. [1792]sp and/or:state is not None and state. [1793]sp drop-operand:state is not None [1794]sp drop-operand:state.astray [1795]sp drop-operand:operation != 'create()'
+## Repository._astray
+2020: if state.astray: || [1801]sp if=True:state.astray
+## Repository._refuse_forgetting
+2044: if state is None or not self._keeps_no_more(state): || [1806]sp if=True:state is None or not self._k [1809]sp drop-operand:state is None [1811]sp cmp:state is None
+2046: pending = [write for write in state.pending or () if not write.late] || [1814]s drop-compif:not write.late [1817]s drop-operand:()
+2047: if write_seed is not None and any(write.write_id == new_write_id(write_seed) for write in pending): || [1821]s drop-operand:write_seed is not None
+## Repository._keeps_no_more
+2060: if state.pending is None or len(state.pending) < _PENDING_WRITES: || [1827]sp if=True:state.pending is None or len [1831]sp drop-operand:len(state.pending) < _PENDIN [1833]sp boundary:len(state.pending) < _PENDIN
+## Repository._held
+2069: values = dict(instance.__dict__) if schema._dict_backed else schema.values(instance) || [1844]sp ifexp=True:schema._dict_backed [1845]sp ifexp=False:schema._dict_backed
+2070: return (None, values, None, None) if state is None else (state.reads, values, state.last, state.gave()) || [1848]sp ifexp=False:state is None
+## Repository._refuse_replaced
+2088: if state is None or state.reads is reads: || [1852]sp drop-operand:state is None
+2091: if lost: || [1857]s if=True:lost
+2095: if edited is not None and state.stored is not None and not state.behind: || [1867]s drop-operand:state.stored is not None [1868]s drop-operand:not state.behind
+## Repository._not_sent
+2117: return VersionConflictError(message, model=self.model_class, key=key, expected_version=held) || [1884]sp drop-kw:VersionConflictError(model=s [1886]sp drop-kw:VersionConflictError(expecte
+## Repository._with_undeclared
+2129: return {**undeclared, **item} if undeclared else item || [1890]sp ifexp=True:undeclared
+## Repository.shares_table
+2133: return other is not None and self.client is other.client and self.table_name == other.table_name || [1896]sp drop-operand:self.table_name == other.tab
+## Repository._elsewhere
+2137: return state is not None and state.repository is not None and not self.shares_table(state.repository) || [1902]sp drop-operand:state is not None
+## Repository._apply
+2158: if basis is not None and state is not None and item is not None: || [1912]sp drop-operand:state is not None [1913]sp drop-operand:item is not None
+2161: older, later = state.last is not basis.base and state.reads is basis.reads, state.put || [1917]sp and/or:state.last is not basis.base [1918]sp drop-operand:state.last is not basis.base [1919]sp drop-operand:state.reads is basis.reads
+2162: if schema.version_field is None:  # one made on a cut update holds what the later put need not || [1923]sp if=False:schema.version_field is None
+2163: older = view is None and later is not None and basis.at < later[0] and later[2] is state.last || [1925]sp drop-operand:view is None [1928]sp drop-operand:later[2] is state.last [1931]sp boundary:basis.at < later[0]
+2164: elif older and basis.checked: || [1936]sp if=False:older and basis.checked [1938]sp drop-operand:older
+2166: if older and self._is_undecided(state, basis): || [1941]sp if=False:older and self._is_undecided [1943]sp drop-operand:older
+2167: self._leave_undecided(instance, basis) || [1945]sp drop-call:self._leave_undecided(instan
+2168: elif older: || [1946]sp if=True:older
+2169: older = later is not None and basis.at < later[0] || [1949]sp drop-operand:later is not None [1952]sp boundary:basis.at < later[0]
+2172: if schema.version_field is None: || [1957]sp if=True:schema.version_field is None
+2174: elif not basis.checked: || [1960]sp if=True:not basis.checked
+2176: state.put = basis.at, (basis.base or {}).get(field), item.get(field) || [1964]sp drop-operand:basis.base
+2177: overtaken = basis is not None and state is not None and state.reads is not basis.reads || [1968]sp drop-operand:state is not None
+2178: if view is not None and basis is not None and state is not None: || [1974]sp if=False:view is not None and basis i [1977]sp drop-operand:basis is not None [1978]sp drop-operand:state is not None [1980]sp cmp:basis is not None [1981]sp cmp:state is not None
+2179: overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's || [1982]sp and/or:overtaken or state.last is n [1983]sp drop-operand:overtaken [1984]sp drop-operand:state.last is not basis.base
+2185: if version is not None or view is not None: || [1992]sp drop-operand:view is not None
+2186: if version is None or (state.last or {}).get(version.attribute) != item.get(version.attribute): || [1995]sp if=True:version is None or (state.la [1998]sp drop-operand:version is None [2000]sp cmp:version is None [2002]sp and/or:state.last or {} [2003]sp drop-operand:state.last [2004]sp drop-operand:{}
+2189: return  # else it was read since, and holds this very item || [2007]sp drop-return:return
+2190: if state.last is not None: || [2008]sp if=True:state.last is not None
+2198: if state is not None: || [2017]sp if=True:state is not None [2018]sp if=False:state is not None
+2199: state.reads = object()  # it took values from an item, as by a read || [2019]sp drop-set:state.reads = object()
+2202: if state is not None: || [2021]sp if=True:state is not None
+2204: if item is None: || [2023]sp if=True:item is None [2024]sp if=False:item is None
+2205: state.given = None || [2025]s drop-set:state.given = None
+2207: if state.loose is not None: || [2027]sp if=True:state.loose is not None [2028]sp if=False:state.loose is not None
+2208: state.loose = None || [2029]sp drop-set:state.loose = None
+2209: if (state.unread or state.astray) and (basis is None or (not overtaken and state.fell is basis.fell)): || [2033]sp drop-operand:state.unread or state.astray [2037]sp drop-operand:state.astray [2043]sp drop-operand:not overtaken
+## Repository._take_changes
+2221: now, base = state.last or {}, basis.base or {} || [2050]sp drop-operand:{} [2053]sp drop-operand:{}
+2224: name for name in base.keys() | item.keys() if name not in computed and not _same_stored(item, base, name) || [2055]sp arith:base.keys() | item.keys()
+2227: merged = {name: value for name, value in now.items() if name not in changed} || [2066]sp drop-compif:name not in changed
+2228: merged |= {name: item[name] for name in changed if name in item} || [2068]sp drop-compif:name in item
+2235: if astray: || [2075]sp if=True:astray [2076]sp if=False:astray
+## Repository._plan_guards
+2272: if stored_identity(before) == stored_identity(after): || [2091]sp if=False:stored_identity(before) == s
+2273: continue || [2092]sp drop-jump:continue
+2275: if guard is not None and before is not None: || [2100]sp drop-operand:before is not None
+2278: continue  # the number 5 and the text "5" have one guard item, which the item owns || [2107]s swap-jump:continue
+## Repository._stored
+2315: return state.stored if state is not None and state.loaded else None || [2117]sp ifexp=True:state is not None and state. [2119]sp and/or:state is not None and state. [2120]sp drop-operand:state is not None [2121]sp drop-operand:state.loaded
+## Repository._check_unchanged
+2352: continue || [2130]s swap-jump:continue
+2354: if stored_identity(old) == stored_identity(new): || [2132]sp if=False:stored_identity(old) == stor
+2355: continue || [2133]sp drop-jump:continue [2134]sp swap-jump:continue
+2356: if new is None or not _same_value(spec, old, new): || [2138]s drop-operand:new is None
+## Repository._plan_put
+2369: standalone: bool = False, || [2145]sp default:default False -> True in Rep
+2372: repeat_guard: bool = False, || [2146]sp default:default False -> True in Rep
+2388: fresh = prepared is not None || [2147]sp cmp:prepared is not None
+2395: basis = planned.basis if planned is not None else None || [2151]sp ifexp=False:planned is not None
+2396: if view is not None and basis is None: || [2156]sp drop-operand:basis is None
+2397: basis = _Basis(state, values=view.values, settled=self._bases(view.found)) || [2160]sp drop-kw:_Basis(settled=self._bases(v
+2398: if prepared is None: || [2161]sp if=True:prepared is None
+2399: if view is None:  # a create() replaces nothing, and is made with the item that it found || [2163]sp if=True:view is None
+2401: self._refuse_forgetting(instance, f"{mode}()", write_seed) || [2166]sp drop-call:self._refuse_forgetting(inst
+2404: elif hooks.has("before_save", type(instance)): || [2170]sp if=True:hooks.has('before_save', typ
+2408: prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited) || [2175]sp drop-kw:self._prepare(edited=edited)
+2411: if basis.item is None: || [2178]sp if=True:basis.item is None
+2413: puts = state.puts if state is not None else 0 || [2181]sp ifexp=True:state is not None [2183]sp num+1:0
+2416: write.owner, write.basis, write.call = instance, basis, ((), condition, False) || [2187]sp bool:False
+2419: if schema.version_field is not None: || [2191]sp if=False:schema.version_field is not 
+2420: basis.checked, basis.left = mode == "save" and bool(expected), item.get(schema.version_field.attribute) || [2194]sp drop-operand:bool(expected)
+2442: if repeat_guard and write_id is not None: || [2220]sp if=True:repeat_guard and write_id is [2222]sp and/or:repeat_guard and write_id is [2223]sp drop-operand:repeat_guard [2224]sp drop-operand:write_id is not None
+2444: known = list(state.pending or ()) if state is not None else [] || [2227]sp ifexp=True:state is not None
+2445: if state is not None and state.pending and schema.write_ids: || [2235]sp drop-operand:state is not None [2237]sp drop-operand:schema.write_ids
+2453: stale = absent = False || [2242]sp bool:False
+2458: versioned = mode == "save" and schema.version_field is not None || [2256]sp and/or:mode == 'save' and schema.ve [2257]sp drop-operand:mode == 'save' [2258]sp drop-operand:schema.version_field is not  [2259]sp cmp:mode == 'save' [2260]sp cmp:schema.version_field is not 
+2459: stale = user_condition is None and not versioned || [2261]sp and/or:user_condition is None and ( [2262]sp drop-operand:user_condition is None [2263]sp drop-operand:not versioned [2264]sp cmp:user_condition is None [2265]sp un-not:not versioned
+2481: if schema.unique_fields: || [2274]sp if=True:schema.unique_fields
+2500: stale=stale, || [2281]sp drop-kw:_WritePlan(stale=stale)
+2501: absent=absent, || [2282]sp drop-kw:_WritePlan(absent=absent)
+2503: loaded=loaded is not None, || [2284]sp drop-kw:_WritePlan(loaded=loaded is  [2286]sp cmp:loaded is not None
+2504: guarded=guarded, || [2285]sp drop-kw:_WritePlan(guarded=guarded)
+2508: write.found = view.found if view is not None else () || [2287]sp drop-set:write.found = view.found if  [2289]sp ifexp=False:view is not None
+## Repository._bases
+2519: for basis in (basis for write in found if write.basis for basis in (write.basis, *write.basis.settled)): || [2293]sp drop-compif:write.basis
+2521: if basis.stores is None: || [2295]sp if=True:basis.stores is None [2296]sp if=False:basis.stores is None
+2522: break || [2297]sp drop-jump:break [2298]sp swap-jump:break
+## Repository._run_after
+2532: if not hooks.has(point, type(instance)): || [2301]sp if=False:not hooks.has(point, type(in
+2533: return || [2302]sp drop-return:return
+2535: if state is None: || [2304]sp if=False:state is None
+2536: await hooks.run(point, instance, self._context(operation)) || [2305]u drop-call:await hooks.run(point, insta
+2537: return || [2306]u drop-return:return
+2544: made = {name for name, *_ in schema._changeable if values.get(name) is not before.get(name)} || [2309]sp drop-compif:values.get(name) is not befo
+2547: if made: || [2312]sp if=True:made
+## Repository._not_landed
+2557: kept_by_puts: bool = False, || [2315]sp default:default False -> True in Rep
+2572: writes = [write for write in pending if write.write_id not in own and (kept_by_puts or not write.late)] || [2321]sp drop-operand:kept_by_puts or not write.la
+2573: if kept_by_puts: || [2327]sp if=True:kept_by_puts [2328]sp if=False:kept_by_puts
+## Repository._is_unseen
+2583: return bool(basis.settled) or (basis.base is None and self._later_than_put(instance, basis)) || [2345]sp return-None:return bool(basis.settled) o [2346]sp and/or:bool(basis.settled) or (basi [2347]sp drop-operand:bool(basis.settled) [2348]sp drop-operand:basis.base is None and self.
+## Repository._refuse_landed
+2598: if any(write.write_id == write_id for write in pending) or not self._not_landed( || [2357]sp drop-operand:not self._not_landed(instanc
+## Repository._holds_earlier
+2616: written = item.get(WRITE_ID_ATTRIBUTE) if item is not None else None || [2368]s ifexp=True:item is not None
+2617: if written is None or (write_seed is not None and written == new_write_id(write_seed)): || [2373]s drop-operand:written is None [2377]s drop-operand:write_seed is not None
+2620: return written if instance is not None and found is not None and self._is_unseen(instance, found) else None || [2387]s drop-operand:instance is not None [2389]s drop-operand:self._is_unseen(instance, fo
+## Repository._write
+2640: if Unchanged.of(condition, self, state, mode)[0] is not None: || [2394]sp if=False:Unchanged.of(condition, self
+2642: return await self._write_changes( || [2397]sp drop-return:return await self._write_cha
+2654: if found is None or state is None or basis is None: || [2409]sp drop-operand:state is None [2410]sp drop-operand:basis is None
+2659: if state.behind and state.fell is not basis.fell: || [2420]sp if=False:state.behind and state.fell  [2422]sp drop-operand:state.behind
+2660: raise  # it fell behind meanwhile: what the earlier write left is not its item any more || [2425]u drop-raise:raise
+2663: self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False) || [2431]sp drop-kw:self._take(applied=False) [2432]sp bool:False
+2666: first = first or sent[0] || [2438]sp drop-operand:first
+2671: if sent: || [2446]sp if=True:sent
+2675: if state is not None: || [2452]sp if=True:state is not None [2453]sp if=False:state is not None
+2676: self._answered(state, sent[-1]) || [2454]sp drop-call:self._answered(state, sent[-
+## Repository._put_once
+2683: if view is not None and mode == "create": || [2462]sp drop-operand:mode == 'create'
+2688: write = await self._plan_put(instance, mode, condition, standalone=True, view=view) || [2470]sp drop-kw:self._plan_put(standalone=Tr [2472]sp bool:True
+2695: instance, mode, condition, prepared=write.prepared, planned=write, standalone=True, view=view || [2477]sp drop-kw:self._plan_put(planned=write [2478]sp drop-kw:self._plan_put(standalone=Tr [2479]sp drop-kw:self._plan_put(view=view) [2480]sp bool:True
+2697: settled=lambda item: self._found_in(sent[-1].known or (), item, view) is not None, || [2475]sp drop-kw:self._execute_replanning(set [2482]sp and/or:sent[-1].known or () [2483]sp drop-operand:sent[-1].known [2484]sp drop-operand:()
+## Repository._is_stored_by
+2707: if earlier.mode == "update" or earlier.late or earlier.call is None or basis is None or call is None: || [2487]sp if=False:earlier.mode == 'update' or  [2488]sp and/or:earlier.mode == 'update' or  [2489]sp drop-operand:earlier.mode == 'update' [2490]sp drop-operand:earlier.late [2491]sp drop-operand:earlier.call is None [2492]sp drop-operand:basis is None [2493]sp drop-operand:call is None
+2708: return False || [2498]sp drop-return:return False
+2709: if write.mode != "create" and not self._same_update(earlier.call, ((), condition, False)): || [2501]sp if=False:write.mode != 'create' and ( [2503]sp drop-operand:write.mode != 'create' [2505]sp cmp:write.mode != 'create'
+2710: return False || [2508]u drop-return:return False [2509]u bool:False
+2711: ours, theirs, then = call.item or {}, basis.item or {}, basis.values or {} || [2512]sp drop-operand:{} [2515]sp drop-operand:{} [2517]sp drop-operand:basis.values
+2713: if not lacks: || [2521]sp if=False:not lacks
+2714: return True || [2522]sp drop-return:return True
+2717: return all( || [2524]sp return-None:return all((name in then and
+2718: name in then and name not in reassigned and _same_stored(ours, self._encoded(name, then[name]), key) || [2527]sp drop-operand:name not in reassigned [2528]sp drop-operand:_same_stored(ours, self._enc [2530]sp cmp:name not in reassigned
+## Repository._encoded
+2725: encoded = self.schema.encode_field(spec, value) if value is not None else None || [2531]sp ifexp=True:value is not None
+2726: return {} if encoded is None else {spec.attribute: encoded} || [2535]sp ifexp=False:encoded is None
+## Repository._write_changes
+2733: if not write.plan.operations: || [2537]sp if=False:not write.plan.operations
+2734: return instance || [2538]sp return-None:return instance [2539]sp drop-return:return instance
+2735: write.known = list(state.pending or ()) || [2540]sp drop-set:write.known = list(state.pen [2542]sp drop-operand:state.pending
+2741: self._answered(state, write) || [2548]sp drop-call:self._answered(state, write)
+2742: return instance || [2549]sp return-None:return instance
+## Repository._plan_changes
+2772: edited.planned = True || [2561]sp drop-set:edited.planned = True [2562]sp bool:True
+2774: writes = writes or (not standalone and bool(changed)) || [2567]sp drop-operand:not standalone and bool(chan [2570]sp drop-operand:bool(changed)
+2779: if writes or conditions or edited.unread or not standalone: || [2580]sp drop-operand:not standalone
+2781: operation = render(self.table_name, key, item, changed, and_(*parts), standalone=standalone) || [2582]sp drop-kw:render(standalone=standalone
+2783: if writes and schema.unique_fields: || [2584]sp if=True:writes and schema.unique_fie [2586]sp and/or:writes and schema.unique_fie [2587]sp drop-operand:writes [2588]sp drop-operand:schema.unique_fields
+## Repository._plan_changes.apply
+2789: edited.written = True || [2593]sp drop-set:edited.written = True [2594]sp bool:True
+## Repository._plan_changes.after
+2794: if writes: || [2599]sp if=True:writes
+## Repository._plan_changes
+2797: write_id = item[WRITE_ID_ATTRIBUTE] if writes and schema.write_ids else None || [2605]sp drop-operand:writes
+2799: self, plan, mode, key, expected, apply, after, prepared=prepared, write_id=write_id, loaded=True || [2610]sp drop-kw:_WritePlan(loaded=True) [2611]sp bool:True
+## Repository._found_in
+2812: return None if found is None or (view is not None and any(found is one for one in view.found)) else found || [2624]sp drop-operand:found is None
+## Repository._found_by
+2822: if item is None or not isinstance(error, ConditionalCheckFailedError | TransactionCanceledError): || [2635]sp drop-operand:item is None
+2824: if sent and sent[-1].written: || [2642]sp if=False:sent and sent[-1].written
+2825: return None  # an error of a hook that ran after the write || [2647]u drop-return:return None
+## Repository._check_follows
+2842: if version is None or state is None or basis is None: || [2661]sp drop-operand:state is None [2662]sp drop-operand:basis is None
+2844: if basis.found is None: || [2667]sp if=True:basis.found is None
+2846: if state.last is basis.base: || [2670]sp if=True:state.last is basis.base
+2848: held = (state.last or {}).get(version.attribute) || [2675]sp drop-operand:{}
+2850: if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.chain()[1:])): || [2681]sp if=False:held is None or not (its_own [2682]sp and/or:held is None or not (its_own [2683]sp drop-operand:held is None [2684]sp drop-operand:not (its_own or any((_same_v
+2851: raise self._version_conflict(self._write_key(instance), held, item) || [2691]sp drop-raise:raise self._version_conflict
+## Repository._run_before_save
+2859: return {name: value for name, value in called.items() if schema.differs(name, value, get(name))} || [2694]sp drop-compif:schema.differs(name, value, 
+## Repository._as_assigned
+2873: except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value changed in place || [2699]u drop-except:except Exception
+2874: continue || [2700]u drop-jump:continue [2701]u swap-jump:continue
+2875: if not _same_stored(form, one.item or {}, attribute): || [2706]sp drop-operand:{}
+2876: continue  # it was assigned since || [2708]sp swap-jump:continue
+2877: if _same_stored(form, item, attribute): || [2710]s if=False:_same_stored(form, item, att
+2880: assigned[name] = (one.called or {})[name] || [2715]s drop-operand:{}
+## Repository._as_called
+2894: if called is None or basis is None or state is None: || [2724]sp drop-operand:called is None [2725]sp drop-operand:basis is None [2726]sp drop-operand:state is None
+2898: hooked = {name: adapter.get(instance, name) for name in called if name not in later} || [2731]sp drop-compif:name not in later
+2904: for name, value in hooked.items(): || [2732]sp drop-finally:for name, value in hooked.it
+2905: adapter.set(instance, name, value) || [2734]sp drop-call:adapter.set(instance, name, 
+## Repository._view
+2915: address: bool = True, || [2735]sp default:default True -> False in Rep
+2927: settled = (*basis.settled, *(self._bases(view.found) if view is not None else ())) || [2738]sp ifexp=False:view is not None
+2930: name: _copied(value) if first is not None else value || [2739]sp ifexp=True:first is not None [2740]sp ifexp=False:first is not None
+2937: if first is not None and first.basis is not None and first.basis.called is not None: || [2746]sp if=True:first is not None and first. [2750]sp drop-operand:first.basis is not None [2751]sp drop-operand:first.basis.called is not No
+2940: return _View(seen, (earlier, *(view.found if view is not None else ())), held) || [2758]sp ifexp=False:view is not None
+## Repository._later_than_put
+2945: given = state.gave() if state is not None and basis.item is state.last else None || [2759]sp ifexp=True:state is not None and basis. [2760]sp ifexp=False:state is not None and basis. [2761]sp and/or:state is not None and basis. [2762]sp drop-operand:state is not None [2763]sp drop-operand:basis.item is state.last [2764]sp cmp:state is not None [2765]sp cmp:basis.item is state.last
+2949: return any( || [2766]sp return-None:return any((then is None or 
+2950: then is None or name not in then or self.schema.differs(name, get(name), then[name]) for name in later || [2769]sp drop-operand:name not in then [2770]sp drop-operand:self.schema.differs(name, ge [2772]sp cmp:name not in then
+## Repository._check_values
+2975: if version is not None: || [2776]sp if=False:version is not None
+2977: raise self._version_conflict(self._write_key(instance), held, item) || [2777]sp drop-raise:raise self._version_conflict
+2980: if basis.stores is None: || [2781]sp if=False:basis.stores is None
+2981: return || [2782]sp drop-return:return
+2988: and schema.unsaved(instance, item) & kept.keys() || [2791]sp drop-operand:schema.unsaved(instance, ite [2794]sp arith:schema.unsaved(instance, ite
+2994: whole = {**(one.stores or {}), **whole} || [2800]sp drop-operand:{}
+2995: doubtful = {name for name in unsaved - kept.keys() if not whole.get(schema.fields[name].attribute, True)} || [2803]sp bool:True
+2997: doubtful |= {name for name in unsaved if schema.fields[name].attribute in whole} || [2807]s drop-compif:schema.fields[name].attribut
+2998: if version is None or not basis.checked: || [2810]sp and/or:version is None or not basis [2811]sp drop-operand:version is None [2812]sp drop-operand:not basis.checked
+2999: attempts = [earlier, *(one for one in state.pending or () if one.is_same(earlier))] || [2815]sp drop-compif:one.is_same(earlier) [2816]sp and/or:state.pending or () [2817]sp drop-operand:state.pending [2818]sp drop-operand:()
+3000: for write in state.pending or (): || [2821]sp drop-operand:()
+3001: if write.mode != "update" or write.is_same(earlier) or write.basis is None: || [2827]sp drop-operand:write.basis is None
+3003: if all(write.write_id in attempt.knew for attempt in attempts): || [2833]sp if=False:all((write.write_id in attem
+3004: continue  # it was not the last write of the item when `earlier` was applied || [2835]sp drop-jump:continue [2836]sp swap-jump:continue
+3005: then = write.basis.values or {} || [2839]sp drop-operand:{}
+3009: if not schema.differs(name, kept[name], then[name]) || [2840]sp drop-compif:not schema.differs(name, kep
+3011: if older and write.call is not None: || [2842]sp if=True:older and write.call is not  [2844]sp and/or:older and write.call is not  [2845]sp drop-operand:older [2846]sp drop-operand:write.call is not None
+3018: older &= schema.unsaved(instance, self._evaluate(state.last or {}, write.call[0])) || [2854]sp and/or:state.last or {} [2855]sp drop-operand:state.last [2856]sp drop-operand:{}
+3020: doubtful &= schema.unsaved(instance, item) || [2859]sp drop-aug:doubtful &= schema.unsaved(i
+3023: theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if version is None else None || [2863]sp ifexp=True:version is None
+## Repository._pending_bases
+3031: return bases + [basis for basis in state.loose or () if basis.base is state.last] || [2874]sp drop-compif:basis.base is state.last
+## Repository._is_its_own
+3040: if schema.version_field is not None: || [2878]sp if=True:schema.version_field is not 
+3042: updates = sorted((basis for basis in bases if basis.stores is not None), key=lambda one: one.at) || [2882]sp drop-compif:basis.stores is not None
+3044: made, values = basis.item, basis.values or {} || [2885]sp drop-operand:{}
+3046: if any(name not in values for name, *_ in schema._changeable): || [2889]sp if=False:any((name not in values for 
+3047: continue  # no upsert || [2891]sp drop-jump:continue [2892]sp swap-jump:continue
+3053: _same_stored(made, item, name) or self._may_have_stored(updates, made, item, name) || [2898]sp drop-operand:_same_stored(made, item, nam
+3054: for name in made.keys() | item.keys() || [2900]sp arith:made.keys() | item.keys()
+## Repository._mixes
+3077: parts = [name for name, whole in (basis.stores or {}).items() if not whole] || [2907]sp drop-operand:{}
+3078: if not parts: || [2909]sp if=False:not parts
+3079: return set() || [2910]sp return-None:return set() [2911]sp drop-return:return set()
+3081: put = view is None and any(one.stores is None for one in self._pending_bases(state)) || [2914]sp and/or:view is None and any((one.st [2915]sp drop-operand:view is None [2916]sp drop-operand:any((one.stores is None for  [2917]sp cmp:view is None [2918]sp cmp:one.stores is None
+3082: changed = self._reassigned(instance) if put else () || [2919]sp ifexp=True:put [2920]sp ifexp=False:put
+3083: return {name for name in changed if schema.fields[name].attribute in parts} || [2921]sp return-None:return {name for name in cha
+3084: unsaved = schema.unsaved(source, stored, state.gave(), only=parts) || [2924]sp drop-kw:schema.unsaved(only=parts)
+3085: if view is None and (state.pending or state.loose): || [2925]sp if=True:view is None and (state.pend [2927]sp and/or:view is None and (state.pend [2928]sp drop-operand:view is None [2929]sp drop-operand:state.pending or state.loose
+3086: unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts} || [2935]sp drop-compif:schema.fields[name].attribut
+3087: if unsaved: || [2936]sp if=True:unsaved
+3088: with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does || [2938]sp drop-suppress:with contextlib.suppress(Dyn
+3089: unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts) || [2940]sp drop-kw:schema.unsaved(only=parts)
+## Repository._refuse_mixed
+3102: if state is not None and (state.pending or state.loose): || [2945]sp drop-operand:state is not None
+## Repository._end_same
+3134: del instance || [2962]sp drop-del:del instance
+3135: state.note_write(earlier.key, puts) || [2963]sp drop-call:state.note_write(earlier.key
+3137: earlier.told = True || [2965]sp drop-set:earlier.told = True [2966]sp bool:True
+3139: if earlier.after is not None: || [2980]sp if=True:earlier.after is not None
+3143: except BaseException:  # cut: it is made again || [2969]sp drop-except:except BaseException
+3144: earlier.told = False || [2970]sp drop-set:earlier.told = False [2971]sp bool:False
+3145: if earlier.basis is not None: || [2972]sp if=True:earlier.basis is not None [2973]sp if=False:earlier.basis is not None
+3146: earlier.basis.taken() || [2974]sp drop-call:earlier.basis.taken()
+3147: state.pending = _and_pending(state.pending or (), earlier) || [2975]sp drop-set:state.pending = _and_pending [2976]sp and/or:state.pending or () [2977]sp drop-operand:state.pending [2978]sp drop-operand:()
+3148: raise || [2979]sp drop-raise:raise
+## Repository._answered
+3153: if state.pending is None: || [2983]sp if=True:state.pending is None [2984]sp if=False:state.pending is None
+3154: return || [2985]sp drop-return:return
+3155: _drop_pending(state, [write, *write.found]) || [2986]sp drop-call:_drop_pending(state, [write,
+3156: item = state.stored if write.mode == "update" and write.call is not None and not write.call[0] else None || [2987]sp ifexp=True:write.mode == 'update' and w [2988]sp ifexp=False:write.mode == 'update' and w [2990]sp drop-operand:write.mode == 'update' [2991]sp drop-operand:write.call is not None [2992]sp drop-operand:not write.call[0] [2993]sp cmp:write.mode == 'update' [2994]sp cmp:write.call is not None [2995]sp un-not:not write.call[0] [2996]sp num+1:0
+3157: _end_pending(state, write.known or (), item, deleted=write.mode == "delete")  # patch() of nothing: it read || [2997]sp drop-call:_end_pending(state, write.kn [2998]sp drop-kw:_end_pending(deleted=write.m [2999]sp and/or:write.known or () [3000]sp drop-operand:write.known [3001]sp drop-operand:()
+## Repository._fall_behind
+3168: if state is not None and not state.partial: || [3003]sp if=True:state is not None and (not s [3005]sp and/or:state is not None and (not s [3006]sp drop-operand:state is not None [3007]sp drop-operand:not state.partial
+## Repository._leave_unread
+3179: basis.keep() || [3013]s drop-call:basis.keep()
+## Repository._own_pending
+3184: if not isinstance(item, dict) or not pending: || [3016]sp if=False:not isinstance(item, dict) o [3017]sp and/or:not isinstance(item, dict) o [3018]sp drop-operand:not isinstance(item, dict) [3019]sp drop-operand:not pending
+3185: return None || [3022]sp drop-return:return None
+3186: for position in range(len(pending) - 1, -1, -1): || [3025]sp num+1:1
+3190: elif write.mode != "delete": || [3029]sp if=True:write.mode != 'delete'
+3196: return None || [3035]sp drop-return:return None
+## Repository._may_be_renamed
+3207: and self._stored(instance) is not None || [3040]sp drop-operand:self._stored(instance) is no
+3208: and any(write.mode != "delete" for write in pending) || [3041]sp drop-operand:any((write.mode != 'delete' 
+## Repository._look_for_pending
+3221: if found is None or item is None: || [3049]sp drop-operand:item is None
+## Repository._settled_instance
+3234: state = self.schema.state(instance) if instance is not None else None || [3058]sp ifexp=True:instance is not None
+3235: write.note() || [3060]sp drop-call:write.note()
+3237: if state is not None: || [3063]s if=True:state is not None
+3242: if write.write_id is None or item.get(WRITE_ID_ATTRIBUTE) != write.write_id: || [3067]sp if=True:write.write_id is None or it [3068]sp if=False:write.write_id is None or it [3069]sp and/or:write.write_id is None or it [3070]sp drop-operand:write.write_id is None [3071]sp drop-operand:item.get(WRITE_ID_ATTRIBUTE) [3072]sp cmp:write.write_id is None [3073]sp cmp:item.get(WRITE_ID_ATTRIBUTE)
+3243: write.basis.checked = False  # another writer's: what the instance held is not what it follows || [3074]u drop-set:write.basis.checked = False [3075]u bool:False
+## Repository._keep_pending
+3256: state: ModelState | None, write: _WritePlan, error: BaseException | None = None, *, kept: bool = False || [3078]sp default:default False -> True in Rep
+3274: if write.mode == "update" and not write.applied: || [3092]s drop-operand:write.mode == 'update'
+3275: if write.call is not None and not write.call[0]: || [3099]s drop-operand:write.call is not None
+3277: if write.basis is not None: || [3105]s if=True:write.basis is not None
+3280: write.repository._fall_behind(write.owner) || [3108]u drop-call:write.repository._fall_behin
+3281: write.repository._answered(state, write) || [3109]s drop-call:write.repository._answered(s
+3283: if isinstance(error, DynamoxyError) and not isinstance(error, WriteOutcomeUnknownError): || [3112]sp if=False:isinstance(error, DynamoxyEr
+3284: return || [3117]sp drop-return:return
+3285: if not kept and write.write_id is None: || [3119]sp if=False:not kept and write.write_id 
+3286: return || [3125]s drop-return:return
+3287: if (basis := write.basis) is not None: || [3127]sp if=False:(basis := write.basis) is no
+3288: first = next((one.basis for one in state.pending or () if one is not write and one.is_same(write)), None) || [3130]sp drop-operand:state.pending [3133]sp drop-operand:one is not write [3135]sp cmp:one is not write
+3289: if (state.last or {}).get(WRITE_ID_ATTRIBUTE) == write.write_id is not None: || [3137]sp if=False:(state.last or {}).get(WRITE [3139]sp cmp:(state.last or {}).get(WRITE [3141]sp drop-operand:state.last
+3291: elif basis.stores is not None and first is not None and first.reads is basis.reads: || [3145]sp if=False:basis.stores is not None and [3147]sp drop-operand:basis.stores is not None [3149]sp drop-operand:first.reads is basis.reads [3150]sp cmp:basis.stores is not None [3152]sp cmp:first.reads is basis.reads
+3292: basis.values = first.values  # what was assigned since the first attempt with its token is a change || [3153]sp drop-set:basis.values = first.values
+3294: basis.keep() || [3154]sp drop-call:basis.keep()
+3295: write.knew = write.knew | {one.write_id for one in write.known or ()} || [3155]sp drop-set:write.knew = write.knew | {o [3156]sp arith:write.knew | {one.write_id f [3157]sp and/or:write.known or () [3158]sp drop-operand:write.known [3159]sp drop-operand:()
+3297: if write.mode != "delete":  # else the next one, which finds the item gone, answers with it || [3161]sp if=False:write.mode != 'delete'
+3298: write._apply = None || [3162]sp drop-set:write._apply = None
+## Repository._own_update
+3303: if not isinstance(item, dict): || [3168]sp if=False:not isinstance(item, dict)
+3304: return None || [3169]u drop-return:return None
+3307: if write.mode != "update" or write.write_id is None or item.get(WRITE_ID_ATTRIBUTE) != write.write_id: || [3173]sp drop-operand:write.mode != 'update' [3174]sp drop-operand:write.write_id is None
+3308: continue || [3180]sp swap-jump:continue
+3309: if version is None or _same_version(item.get(version.attribute), write.new_version): || [3181]sp if=True:version is None or _same_ver
+3311: return None || [3189]sp drop-return:return None
+## Repository._same_update.rendered
+3324: condition_expression = builder.condition(as_condition(condition)) if condition is not None else None || [3190]sp ifexp=True:condition is not None
+## Repository._plan_update
+3379: standalone: bool = False, || [3198]sp default:default False -> True in Rep
+3381: hooked: bool = False, || [3200]sp default:default False -> True in Rep
+3403: if not changing and not standalone: || [3203]sp if=False:not changing and (not standa
+3406: puts = state.puts if state is not None else 0 || [3213]sp ifexp=False:state is not None [3214]sp num+1:0
+3407: if upsert and state is not None and state.partial:  # before any hook || [3216]sp if=False:upsert and state is not None
+3413: if instance is not None and changing: || [3224]sp if=False:instance is not None and cha [3227]sp drop-operand:changing
+3414: self._refuse_forgetting(instance, "update()", write_seed) || [3229]sp drop-call:self._refuse_forgetting(inst
+3418: changing || [3233]sp drop-operand:changing
+3419: and not fresh || [3234]sp drop-operand:not fresh
+3420: and not hooked || [3235]sp drop-operand:not hooked
+3422: and hooks.has("before_update", type(instance)) || [3237]sp drop-operand:hooks.has('before_update', t
+3427: if not standalone:  # a value changed in place after the call is a change || [3250]sp if=True:not standalone [3251]sp if=False:not standalone
+3428: basis.keep() || [3252]sp drop-call:basis.keep()
+3436: schema.check_expression(condition)  # before anything is read || [3255]sp drop-call:schema.check_expression(cond
+3442: continue || [3264]s swap-jump:continue
+3443: if spec.role is not None or spec.template is not None: || [3269]sp drop-operand:spec.template is not None
+3457: encoder = spec.codec if len(elements) == 1 else action.path._encoder || [3284]sp ifexp=False:len(elements) == 1
+3458: for value, part in stored_literals(action.operand) if action.kind == "SET" else (): || [3286]sp ifexp=True:action.kind == 'SET' [3287]sp ifexp=False:action.kind == 'SET'
+3459: self._check_readable(spec, encoder, value, part=part) || [3289]sp drop-kw:self._check_readable(part=pa
+3462: if is_literal and value is not None: || [3295]sp and/or:is_literal and value is not  [3296]sp drop-operand:is_literal [3297]sp drop-operand:value is not None
+3464: elif is_literal or action.kind == "REMOVE": || [3303]sp drop-operand:is_literal
+3469: self._check_default(spec, action) || [3308]sp drop-call:self._check_default(spec, ac
+3483: if literals[spec.name] is None and spec.name in removed || [3320]s drop-operand:spec.name in removed
+3489: if spec.name in removed: || [3325]sp if=False:spec.name in removed
+3490: continue  # the action stores nothing, whatever the field reads back || [3326]s drop-jump:continue
+3493: if checked is not None and checked is not literal and checked != literal: || [3328]sp if=True:checked is not None and chec [3330]sp and/or:checked is not None and chec [3331]sp drop-operand:checked is not None [3333]sp drop-operand:checked != literal
+3497: removed.add(spec.name) || [3340]s drop-call:removed.add(spec.name)
+3502: schema.check_key_values( || [3344]sp drop-call:schema.check_key_values({tou
+3503: {touched[name].attribute: value for name, value in literals.items() if name not in removed} || [3345]sp drop-compif:name not in removed
+3505: if instance is not None and source is not None and held is not None and changing and not fresh and basis: || [3349]sp drop-operand:instance is not None [3350]sp drop-operand:source is not None [3351]sp drop-operand:held is not None [3352]sp drop-operand:changing [3353]sp drop-operand:not fresh [3354]sp drop-operand:basis
+3515: now: Any = self.client._utcnow() if schema._timestamps else None || [3367]sp ifexp=True:schema._timestamps
+3530: if changing and schema.updated_at_field is not None and schema.updated_at_field.name not in touched: || [3384]sp drop-operand:changing [3386]sp drop-operand:schema.updated_at_field.name
+3535: if upsert and schema.created_at_field is not None and schema.created_at_field.name not in touched: || [3396]sp drop-operand:schema.created_at_field.name
+3540: automatic[field.name] = MISSING || [3400]sp drop-set:automatic[field.name] = MISS
+3544: provided = self._field_values_of(target) if instance is None else {} || [3403]sp ifexp=True:instance is None
+3545: in_key = self._values_in_key(key) if instance is None else {} || [3405]sp ifexp=True:instance is None
+3547: known = {**self._key_field_values(target), **literals} if instance is None else {} || [3407]sp ifexp=True:instance is None
+3551: loaded = held.stored if held is not None and held.loaded and not (fresh or held.behind) else None || [3414]sp drop-operand:held.loaded
+3553: unique_touched = [spec for spec in schema.unique_fields if spec.name in touched] if schema.unique_fields else  || [3421]sp ifexp=True:schema.unique_fields
+3561: assigned = {**literals, **{name: value for name, value in automatic.items() if value is not MISSING}} || [3427]sp drop-compif:value is not MISSING
+3565: changed |= {spec.name for spec in filled if spec.attribute not in held.stored and not spec.from_key} || [3440]sp drop-operand:not spec.from_key
+3568: creates = upsert and not (held is not None and held.loaded) || [3444]sp drop-operand:upsert
+3573: if spec.role is None and (set(spec.template.fields) & changed or (creates and spec.unique))  # type: ignore[un || [3455]sp drop-operand:spec.role is None [3460]sp drop-operand:creates and spec.unique
+3575: if schema._derived || [3451]sp ifexp=True:schema._derived
+3580: unfit = self._unfit(held, completion) if completion and instance is not None else [] || [3465]sp ifexp=True:completion and instance is n [3467]sp and/or:completion and instance is n [3468]sp drop-operand:completion [3469]sp drop-operand:instance is not None
+3581: if unfit: || [3472]sp if=False:unfit
+3583: parts.extend(schema._path(spec.attribute).exists() for spec in unfit) || [3473]s drop-call:parts.extend((schema._path(s
+3590: if spec.separators and spec.name not in assigned and spec.codec.dynamo_type != "N" || [3476]sp drop-compif:spec.separators and spec.nam [3477]sp and/or:spec.separators and spec.nam [3478]sp drop-operand:spec.separators [3479]sp drop-operand:spec.name not in assigned [3480]sp drop-operand:spec.codec.dynamo_type != 'N
+3592: if derived_specs || [3474]sp ifexp=True:derived_specs
+3596: derived_specs || [3486]sp drop-operand:derived_specs
+3597: and loaded is not None || [3487]sp drop-operand:loaded is not None
+3598: and (separated or any(spec.relies_on for spec in derived_specs)) || [3488]sp drop-operand:separated or any((spec.relie
+3599: and self._breaks_keys(derived_specs, loaded, actions_list, assigned, separated) || [3489]sp drop-operand:self._breaks_keys(derived_sp
+3609: upsert || [3497]sp drop-operand:upsert
+3610: and not creates || [3498]sp drop-operand:not creates
+3611: and expected is None  # a version that is checked requires the item || [3499]sp drop-operand:expected is None
+3612: and held is not None || [3500]sp drop-operand:held is not None
+3614: spec not in unique_touched || [3506]sp drop-operand:spec not in unique_touched
+3616: held.behind || [3510]sp drop-operand:held.behind
+3619: or (spec.template is not None and schema.render_template(spec, schema.values(source)) is not None) || [3516]sp drop-operand:schema.render_template(spec,
+3626: needs_read = (bool(unique_touched) or bool(unfit)) and stored_old is None || [3527]sp drop-operand:bool(unfit)
+3629: if derived_specs and stored_old is None: || [3532]sp drop-operand:derived_specs
+3637: if stored_old is None and not upsert: || [3542]sp if=False:stored_old is None and (not 
+3638: raise ItemNotFoundError( || [3548]sp drop-raise:raise ItemNotFoundError(f'{s
+3641: if stored_old is None and needs_item: || [3550]sp if=False:stored_old is None and needs
+3642: raise self._item_gone(key, None) || [3555]s drop-raise:raise self._item_gone(key, N
+3646: if derived_specs: || [3563]sp if=True:derived_specs
+3651: fills = upsert and stored_old is not None  # the fields that the item lacks || [3566]sp and/or:upsert and stored_old is not [3567]sp drop-operand:upsert [3568]sp drop-operand:stored_old is not None [3569]sp cmp:stored_old is not None
+3652: if fills or any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union- || [3570]sp if=True:fills or any((computed.inter [3573]sp drop-operand:fills
+3665: already = [problem for problem in schema.decode_problems(base) if problem.path in computed] || [3581]s drop-compif:problem.path in computed
+3674: raise || [3588]u drop-raise:raise
+3676: known.update(schema.decode_stored(stored_old)) || [3592]sp drop-call:known.update(schema.decode_s
+3677: elif instance is not None: || [3594]sp if=False:instance is not None
+3695: spec.role is None || [3610]s drop-operand:spec.role is None
+3697: and not storing.keys().isdisjoint(spec.template.fields)  # type: ignore[union-attr]  # ty: ignore[missing-unio || [3612]s drop-operand:not storing.keys().isdisjoin
+3709: landed = self._holds_earlier(instance, stored_old, view, write_seed if repeat_guard else None) || [3621]s ifexp=True:repeat_guard
+3712: parts.append(F(WRITE_ID_ATTRIBUTE) == landed) || [3626]s drop-call:parts.append(F(WRITE_ID_ATTR [3627]s cmp:F(WRITE_ID_ATTRIBUTE) == lan
+3715: if spec.unique: || [3631]sp if=True:spec.unique
+3721: if stored_old is not None and expected is None: || [3641]sp drop-operand:expected is None
+3728: if name not in assigned and not schema.fields[name].from_key:  # (its key cannot change) || [3647]sp drop-operand:name not in assigned
+3732: sources = {name for spec in derived_specs for name in spec.template.fields} & computed  # type: ignore[union-a || [3652]sp arith:{name for spec in derived_sp
+3733: for action in actions if sources else (): || [3653]sp ifexp=True:sources
+3735: if target_field is not None and target_field.name in sources: || [3656]sp if=True:target_field is not None and [3658]sp and/or:target_field is not None and [3659]sp drop-operand:target_field is not None [3660]sp drop-operand:target_field.name in sources
+3739: if upsert: || [3665]sp if=True:upsert
+3749: continue || [3681]s swap-jump:continue
+3758: if unique_touched and stored_old is not None: || [3692]sp drop-operand:unique_touched
+3767: stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None || [3705]sp drop-operand:expected is None [3706]sp drop-operand:user_condition is None
+3768: storing = changing and schema.write_ids and (standalone or write_seed is not None) || [3711]sp drop-operand:changing [3713]sp drop-operand:standalone or write_seed is 
+3771: if state is not None and state.pending and instance is not None: || [3730]sp drop-operand:instance is not None
+3780: if repeat_guard and write_id is not None: || [3737]sp if=True:repeat_guard and write_id is [3739]sp and/or:repeat_guard and write_id is [3740]sp drop-operand:repeat_guard [3741]sp drop-operand:write_id is not None
+3782: if write_id is not None: || [3744]sp if=True:write_id is not None
+3802: if unique_touched: || [3750]sp if=True:unique_touched
+3806: if spec.name in removed or literals[spec.name] is None || [3756]sp drop-operand:literals[spec.name] is None
+3810: self._plan_guards(plan, stored_old or {}, new_values, key, unique_touched) || [3762]sp drop-operand:{}
+## Repository._plan_update.apply
+3815: if changing: || [3766]sp if=True:changing
+3825: exact = expected is not None and stored_old is not None and field is not None || [3772]sp drop-operand:expected is not None [3773]sp drop-operand:stored_old is not None [3774]sp drop-operand:field is not None
+3826: if exact and field is not None and stored_old is not None and stored_old is not loaded: || [3781]sp drop-operand:exact [3782]sp drop-operand:field is not None [3783]sp drop-operand:stored_old is not None [3784]sp drop-operand:stored_old is not loaded
+3829: write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read, view=view || [3790]sp drop-kw:self._refreshed_after_commit [3791]sp drop-kw:self._refreshed_after_commit
+3834: self._take(instance, write.basis, attributes, applied=changing) || [3796]sp drop-kw:self._take(applied=changing)
+## Repository._plan_update.after
+3837: if changing and instance is not None: || [3800]sp drop-operand:changing
+## Repository._plan_update.evaluated
+3842: return self._evaluate(stored_old if stored_old is not None else dict(key), actions_list, rendered_update) || [3805]sp ifexp=True:stored_old is not None
+## Repository._plan_update
+3853: instance=instance, || [3808]sp drop-kw:_WritePlan(instance=instance
+3857: rendered_from=rendered_from or None, || [3816]sp drop-operand:None
+3861: write.stores_version = stored_version || [3818]sp drop-set:write.stores_version = store
+3868: write.found = view.found if view is not None else () || [3824]sp drop-set:write.found = view.found if  [3826]sp ifexp=False:view is not None
+3871: if not changing and expected is not None and schema.version_field is not None: || [3832]sp drop-operand:expected is not None [3833]sp drop-operand:schema.version_field is not 
+## Repository._update_basis
+3880: values = {name: get(instance, name) for name, *_ in schema._changeable} if upsert else {} || [3839]sp ifexp=True:upsert
+## Repository._unfit
+3894: stored = (held.stored if held is not None and held.loaded else None) or {} || [3849]sp drop-operand:held.stored if held is not N [3851]sp ifexp=True:held is not None and held.lo [3852]sp ifexp=False:held is not None and held.lo [3853]sp and/or:held is not None and held.lo [3854]sp drop-operand:held is not None [3855]sp drop-operand:held.loaded [3856]sp cmp:held is not None
+3898: if spec.separators and spec.stored: || [3857]sp if=True:spec.separators and spec.sto [3859]sp and/or:spec.separators and spec.sto [3860]sp drop-operand:spec.separators [3861]sp drop-operand:spec.stored
+3902: if schema.encode_field(spec, value) != stored.get(spec.attribute): || [3863]s if=True:schema.encode_field(spec, va
+## Repository._read_missing
+3954: names = {name for spec in derived if spec.template is not None for name in spec.template.fields} || [3874]sp drop-compif:spec.template is not None
+3958: if spec.name in names - known.keys() and (spec is created_at or spec.empty() is MISSING) || [3878]sp drop-operand:spec is created_at or spec.e
+3961: return {} || [3888]sp return-None:return {}
+3969: elif _makes_value(spec) and given.get(spec.name) is not None:  # as the instance has shown it || [3899]s drop-operand:_makes_value(spec)
+## Repository._field_values_of
+4031: return {name: value for name, value in named.items() if name in fields and fields[name].role is None} || [3937]s drop-compif:name in fields and fields[na [3938]s and/or:name in fields and fields[na [3939]s drop-operand:name in fields [3940]s drop-operand:fields[name].role is None
+4032: if not isinstance(target, Mapping): || [3944]sp if=False:not isinstance(target, Mappi
+4033: return {} || [3945]u return-None:return {} [3946]u drop-return:return {}
+4035: if set(target) == key_names:  # a stored key: the values its templates used are unknown || [3948]sp if=False:set(target) == key_names
+4036: return {} || [3950]sp drop-return:return {}
+4037: return {name: value for name, value in target.items() if name in self.schema.fields} || [3952]s drop-compif:name in self.schema.fields
+## Repository._key_field_values
+4041: if _key_values_of(target) is not None: || [3953]sp if=True:_key_values_of(target) is no [3954]sp if=False:_key_values_of(target) is no
+4043: if not isinstance(target, Mapping): || [3956]sp if=False:not isinstance(target, Mappi
+4044: return {} || [3957]u return-None:return {} [3958]u drop-return:return {}
+4047: if spec.template is None and spec.attribute in target: || [3962]sp drop-operand:spec.template is None
+4050: except (ValueError, TypeError): || [3966]u drop-except:except ValueError [3967]u drop-except:except TypeError
+4051: continue || [3968]u drop-jump:continue [3969]u swap-jump:continue
+## Repository._values_in_key
+4061: if not self.schema.key_parsers: || [3973]sp if=False:not self.schema.key_parsers
+4062: return {} || [3974]sp return-None:return {} [3975]sp drop-return:return {}
+## Repository._upsert_completion
+4102: schema.type_attribute is not None || [3988]sp drop-operand:schema.type_attribute is not
+4103: and schema.entity is not None || [3989]sp drop-operand:schema.entity is not None
+4118: elif in_key and spec.name in in_key: || [4019]sp drop-operand:in_key
+4130: _KnownValues({**(known or {}), **(in_key or {}), **provided}, schema.fields) || [4037]s drop-operand:{} [4038]s and/or:in_key or {} [4039]s drop-operand:in_key [4040]s drop-operand:{}
+4135: continue || [4034]s swap-jump:continue
+4136: if value is not None: || [4041]s if=True:value is not None
+4144: value = spec.initial({**(known or {}), **provided, **values}) || [4045]sp and/or:known or {} [4046]sp drop-operand:known [4047]sp drop-operand:{}
+4146: if value is MISSING and not spec.optional: || [4057]s and/or:value is MISSING and (not sp [4058]s drop-operand:value is MISSING [4059]s drop-operand:not spec.optional
+4154: continue || [4075]s swap-jump:continue
+4160: if encoded is None or (isinstance(encoded, (set, frozenset)) and not encoded): || [4078]sp if=False:encoded is None or (isinstan [4079]sp and/or:encoded is None or (isinstan [4080]sp drop-operand:encoded is None [4081]sp drop-operand:isinstance(encoded, (set, fr
+4161: continue || [4087]s drop-jump:continue [4088]s swap-jump:continue
+4171: if any(spec.template is not None for spec in schema.key_fields()): || [4095]s if=True:any((spec.template is not No
+## Repository._refreshed_after_commit
+4187: exact: bool = True, || [4100]sp default:default True -> False in Rep
+4188: read: bool = True, || [4101]sp default:default True -> False in Rep
+4205: if exact and stored is not None and (view is not None or state is None or not (state.partial or state.behind)) || [4106]sp drop-operand:stored is not None [4107]sp drop-operand:view is not None or state is [4110]sp drop-operand:view is not None [4111]sp drop-operand:state is None [4113]sp cmp:view is not None [4114]sp cmp:state is None [4116]sp and/or:state.partial or state.behin [4117]sp drop-operand:state.partial [4118]sp drop-operand:state.behind
+4208: except DynamoxyError: || [4119]u drop-except:except DynamoxyError
+4212: if read: || [4129]sp if=True:read
+4215: write.gone = read and current is None || [4133]sp drop-operand:read
+4218: if write.basis is not None: || [4124]s if=True:write.basis is not None
+4221: self._fall_behind(instance) || [4127]u drop-call:self._fall_behind(instance)
+4223: if current is None and state is not None: || [4140]sp drop-operand:state is not None
+## Repository._explain_evaluated
+4237: already = [problem for problem in schema.decode_problems(stored) if problem.path in refused] || [4145]s drop-compif:problem.path in refused
+4240: if problems: || [4149]s if=True:problems
+## Repository._evaluate
+4256: if rendered is None: || [4152]sp if=True:rendered is None
+4261: return _core._apply_update(item, expression, names=names or None, values=values or None) || [4159]sp drop-operand:None [4162]sp drop-operand:None
+## Repository.patch
+4413: self.schema.check_expression(condition) || [4187]sp drop-call:self.schema.check_expression
+4415: if given and rules is not None: || [4193]sp drop-operand:given
+4417: if upsert and given and self._own(target) is None:  # without values, nothing is created || [4203]sp drop-operand:self._own(target) is None
+4419: if self.schema.key_parsers: || [4206]s if=True:self.schema.key_parsers [4207]s if=False:self.schema.key_parsers
+4420: known |= self._values_in_key(self._target_key(target)).keys() || [4208]s drop-aug:known |= self._values_in_key
+## Repository._patch_whole
+4445: if own is not None: || [4223]sp if=False:own is not None
+4446: self._refuse_forgetting(own, "patch()") || [4224]sp drop-call:self._refuse_forgetting(own,
+4448: puts = state.puts if state is not None else 0 || [4232]sp num+1:0
+4455: basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=bool(expected)) || [4243]sp bool:True
+4457: basis.actions = [ || [4244]sp drop-set:basis.actions = [path.remove
+4458: path.remove() if given[name].encoded is None else UpdateAction("SET", path, Value(given[name].encoded)) || [4245]sp ifexp=True:given[name].encoded is None [4246]sp ifexp=False:given[name].encoded is None
+4461: basis.keep() || [4247]sp drop-call:basis.keep()
+## Repository._patch_whole.change
+4475: if earlier.patch is not None and not earlier.late and self._same_patch(earlier.patch, call): || [4254]sp drop-operand:not earlier.late
+4476: self._emit_settled("patch") || [4258]sp drop-call:self._emit_settled('patch')
+4480: self._check_follows(own, earlier, item) || [4260]sp drop-call:self._check_follows(own, ear
+4481: if not any(earlier is one for one in found): || [4261]sp if=True:not any((earlier is one for  [4263]sp cmp:earlier is one
+4482: found.insert(0, earlier) || [4265]sp num+1:0
+4483: self._emit_settled("patch") || [4266]sp drop-call:self._emit_settled('patch')
+4484: elif version is not None and expected and item.get(version.attribute) != expected: || [4270]sp drop-operand:version is not None
+## Repository._patch_whole
+4497: if stored is None or self._not_own(stored): || [4293]sp drop-operand:self._not_own(stored)
+4505: if own is not None and basis is not None: || [4301]sp and/or:own is not None and basis is [4302]sp drop-operand:own is not None [4303]sp drop-operand:basis is not None
+4510: if settled is not None and own is not None and state is not None and basis is not None: || [4318]sp drop-operand:own is not None [4319]sp drop-operand:state is not None [4320]sp drop-operand:basis is not None
+4512: if earlier.basis is not None:  # with what its hook changed || [4325]sp if=True:earlier.basis is not None
+4513: basis.stores = {**(earlier.basis.stores or {}), **(basis.stores or {})} || [4330]sp drop-operand:{} [4331]sp and/or:basis.stores or {} [4332]sp drop-operand:basis.stores [4333]sp drop-operand:{}
+4514: basis.actions = earlier.basis.actions || [4334]sp drop-set:basis.actions = earlier.basi
+4521: return self._load_written(left, "patch", applied=edit.written) || [4347]s drop-kw:self._load_written(applied=e
+4524: if edit.written: || [4348]sp if=True:edit.written
+4528: if edit.left is None and version is not None: || [4360]sp drop-operand:edit.left is None
+4530: self._take(own, basis, left, "patch", applied=edit.written) || [4366]sp drop-kw:self._take(applied=edit.writ
+4531: except Exception: || [4351]u drop-except:except Exception
+4532: if edit.written: || [4352]u if=True:edit.written [4353]u if=False:edit.written
+4533: self._fall_behind(own) || [4354]u drop-call:self._fall_behind(own)
+4534: raise || [4355]u drop-raise:raise
+4536: _drop_pending(state, found) || [4356]sp drop-finally:_drop_pending(state, found) [4367]sp drop-call:_drop_pending(state, found)
+4537: _end_pending(state, pending, left) || [4368]sp drop-call:_end_pending(state, pending,
+## Repository._patched_basis
+4549: stores, version = basis.stores or {}, self.schema.version_field || [4374]sp drop-operand:{}
+4553: changed = [name for name in left.keys() | edit.item.keys() if not _same_stored(left, edit.item, name)] || [4381]sp arith:left.keys() | edit.item.keys
+4554: basis.stores = stores = {**stores, **dict.fromkeys(changed, True)} || [4383]sp bool:True
+4555: basis.actions = [ || [4384]sp drop-set:basis.actions = [UpdateActio
+4560: basis.values = {name: value for name, value in (basis.values or {}).items() if fields[name].attribute in store || [4387]sp drop-set:basis.values = {name: value  [4388]sp drop-compif:fields[name].attribute in st [4391]sp drop-operand:{}
+## Repository._keep_cut_patch
+4582: _drop_pending(state, found) || [4395]sp drop-call:_drop_pending(state, found)
+4583: _end_pending(state, pending, edit.left) || [4396]sp drop-call:_end_pending(state, pending,
+4586: if edit.left is not None: || [4399]sp if=True:edit.left is not None
+4587: with contextlib.suppress(Exception):  # the patch's own error is raised || [4401]sp drop-suppress:with contextlib.suppress(Exc
+4593: write = next((one for one in reversed(cut) if self.shares_table(one.repository)), None) || [4412]sp drop-compif:self.shares_table(one.reposi
+4603: if version is not None and write.prepared is not None: || [4422]sp drop-operand:write.prepared is not None
+4604: write.new_version = write.prepared[0].get(version.attribute) || [4426]s num+1:0
+4605: left = write.prepared[0] if write.prepared is not None else None || [4427]sp ifexp=True:write.prepared is not None
+4609: write.patch = call if write.prepared is not None else None || [4432]sp ifexp=True:write.prepared is not None
+## Repository._update
+4673: unsettled = [write for write in pending if not write.late] if pending else pending || [4462]sp ifexp=True:pending [4463]sp ifexp=False:pending [4464]sp drop-compif:not write.late
+4674: puts = state.puts if state is not None else 0 || [4467]sp num+1:0
+4678: looked = token is not None and own is not None and self._may_be_renamed(own, pending) || [4469]sp drop-operand:token is not None [4472]sp cmp:token is not None
+4679: if looked and token is not None and own is not None: || [4475]sp if=False:looked and token is not None [4478]sp drop-operand:token is not None [4479]sp drop-operand:own is not None [4480]sp cmp:token is not None [4481]sp cmp:own is not None
+4680: check_token(token) || [4482]sp drop-call:check_token(token)
+4686: if found is None: || [4486]sp if=True:found is None
+4698: basis = sent[-1].basis if sent else basis || [4501]sp ifexp=False:sent
+4701: if sent and token is None: || [4509]sp drop-operand:token is None
+4705: if state is not None and token is None: || [4518]sp if=False:state is not None and token 
+4706: self._answered(state, sent[-1]) || [4524]sp drop-call:self._answered(state, sent[-
+4707: return loaded if own is None else own || [4528]sp ifexp=True:own is None
+4711: basis = basis or self._update_basis(own, actions, upsert=upsert) || [4531]sp drop-operand:basis
+4717: if same is not earlier and earlier.basis is not None: || [4538]sp if=False:same is not earlier and earl [4541]sp drop-operand:earlier.basis is not None [4543]sp cmp:earlier.basis is not None
+4718: answers.settled = (earlier.basis,)  # which holds another update than this one || [4544]s drop-set:answers.settled = (earlier.b
+## Repository._first_attempt
+4742: chain = found.basis.chain() if found.basis is not None else [] || [4551]sp ifexp=True:found.basis is not None
+4745: if not stored and one.basis is not None and any(one.basis is known for known in chain): || [4557]sp drop-operand:not stored [4558]sp drop-operand:one.basis is not None
+4747: stored = all(known.stores is not None and not one.basis.at < known.at < basis.at for known in since) || [4565]sp drop-operand:known.stores is not None [4569]sp boundary:one.basis.at < known.at < ba [4570]sp boundary:one.basis.at < known.at < ba
+4748: waits = stored and one.mode == "update" and not one.told and (token is None or one.token in (None, token)) || [4573]sp drop-operand:one.mode == 'update' [4574]sp drop-operand:not one.told
+4749: if waits and one.call is not None and self._same_update(one.call, call): || [4587]sp drop-operand:one.call is not None
+4751: return None || [4592]sp drop-return:return None
+## Repository._basis_of_same
+4759: fields, stores = self.schema.fields, basis.stores or {} || [4595]sp drop-operand:{}
+4761: then = before.values or {} if before is not None else {} || [4596]sp ifexp=True:before is not None [4597]sp ifexp=False:before is not None [4598]sp and/or:before.values or {} [4599]sp drop-operand:before.values [4600]sp drop-operand:{}
+4765: if stores.get(fields[name].attribute, True) || [4606]sp and/or:stores.get(fields[name].attr [4607]sp drop-operand:stores.get(fields[name].attr [4609]sp bool:True
+4766: or (name in then and not self.schema.differs(name, value, then[name])) || [4608]sp drop-operand:name in then and (not self.s
+4768: if before is not None: || [4615]sp if=True:before is not None
+4770: if before.reads is basis.reads: || [4618]sp if=True:before.reads is basis.reads
+## Repository._update_once
+4795: target, actions, condition, upsert, standalone=True, hooked=hooked, view=view, basis=basis || [4631]sp drop-kw:self._plan_update(hooked=hoo
+4797: write.puts = puts || [4635]sp drop-set:write.puts = puts
+## Repository._update_once.replan
+4802: target, actions, condition, upsert, standalone=True, fresh=True, view=view, basis=write.basis || [4640]sp drop-kw:self._plan_update(view=view)
+## Repository._update_once
+4815: settled=lambda item: self._found_in(sent[-1].known or (), item, view) is not None, || [4645]sp drop-kw:self._execute_replanning(set [4651]sp drop-operand:sent[-1].known
+4820: return own || [4658]sp return-None:return own
+4822: loaded = self._load_written(attributes, "update", applied=bool(actions)) || [4660]sp drop-kw:self._load_written(applied=b
+4823: if last.unread is not None or last.gone:  # evaluated on the item that the plan read || [4665]sp drop-operand:last.gone
+## Repository._finish_transaction
+4834: state = self.schema.state(own) if own is not None else None || [4670]sp ifexp=False:own is not None
+4835: if own is not None and write.expected is not None and not (state is not None and state.behind): || [4674]sp drop-operand:own is not None [4676]sp drop-operand:not (state is not None and s [4681]sp drop-operand:state is not None [4683]sp cmp:state is not None
+4844: write.gone = attributes is None || [4689]sp drop-set:write.gone = attributes is N
+4849: if attributes is None and write.evaluated is not None: || [4691]sp if=True:attributes is None and write [4693]sp and/or:attributes is None and write [4694]sp drop-operand:attributes is None [4695]sp drop-operand:write.evaluated is not None
+4852: if attributes is not None and own is not None: || [4700]sp if=True:attributes is not None and o [4702]sp and/or:attributes is not None and o [4703]sp drop-operand:attributes is not None [4704]sp drop-operand:own is not None
+4854: write.applied = True || [4708]sp drop-set:write.applied = True [4709]sp bool:True
+4858: if attributes is None: || [4715]sp if=False:attributes is None
+4859: raise ItemNotFoundError( || [4716]u drop-raise:raise ItemNotFoundError(f'{s
+4863: write.applied = True || [4718]sp drop-set:write.applied = True [4719]sp bool:True
+4864: if own is not None and (write.unread is not None or write.gone): || [4728]sp drop-operand:write.gone
+4866: if write.after is not None: || [4731]sp if=True:write.after is not None
+## Repository._with_token
+4878: hooked: bool = False, || [4735]sp default:default False -> True in Rep
+4892: transaction._repositories[self.model_class] = self || [4737]sp drop-set:transaction._repositories[se
+4901: raise || [4744]s drop-raise:raise
+4903: transaction._sent = None || [4745]sp drop-finally:transaction._sent = None [4747]sp drop-set:transaction._sent = None
+4905: state = self.schema.state(write.owner) if write.owner is not None else None || [4750]sp ifexp=False:write.owner is not None
+4906: if view is not None and state is not None: || [4752]sp if=False:view is not None and state i [4755]sp drop-operand:state is not None [4757]sp cmp:state is not None
+4907: _drop_pending(state, [one for one in view.found if one.write_id != write.shown]) || [4758]sp drop-call:_drop_pending(state, [one fo
+## Repository._update_with_token
+4920: hooked: bool = False, || [4760]sp default:default False -> True in Rep
+4933: return target || [4770]sp return-None:return target
+4937: item = await self._get_raw(key, consistent=True) || [4774]sp drop-kw:self._get_raw(consistent=Tru [4775]sp bool:True
+## Repository._applied_unread
+4949: again = "the same update with the same token returns the item" if self.schema.write_ids else "read the item" || [4780]s ifexp=True:self.schema.write_ids [4781]s ifexp=False:self.schema.write_ids
+## Repository._plan_delete
+4963: hooked: bool = False, || [4786]sp default:default False -> True in Rep
+4984: if not fresh and not hooked and instance is not None and hooks.has("before_delete", type(instance)): || [4795]sp drop-operand:hooks.has('before_delete', t
+5004: stale = loaded is not None and not parts  # guards of the values as loaded, and nothing else || [4829]sp and/or:loaded is not None and (not  [4830]sp drop-operand:loaded is not None [4831]sp drop-operand:not parts [4833]sp un-not:not parts
+5028: if old is not None: || [4856]sp if=True:old is not None
+5032: puts = held.puts if held is not None else 0 || [4863]sp num+1:0
+## Repository._plan_delete.apply
+5038: if state is not None: || [4871]sp if=True:state is not None
+## Repository._plan_delete.after
+5045: if instance is not None and hooks.has("after_delete", type(instance)): || [4880]sp drop-operand:hooks.has('after_delete', ty
+## Repository._plan_delete
+5052: write.found = view.found if view is not None else () || [4887]sp drop-set:write.found = view.found if  [4889]sp ifexp=False:view is not None
+5053: write.checks_absence_only = absent and len(parts) == 1 || [4891]sp and/or:absent and len(parts) == 1 [4892]sp drop-operand:absent [4893]sp drop-operand:len(parts) == 1
+5058: write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1 || [4898]sp drop-operand:old is not None [4900]sp drop-operand:len(plan.operations) > 1 [4902]sp boundary:len(plan.operations) > 1
+## Repository._delete
+5109: puts = state.puts if state is not None else 0 || [4918]sp ifexp=False:state is not None [4919]sp num+1:0
+5112: hooked = token is not None and own is not None and self._may_be_renamed(own, pending) || [4921]sp drop-operand:token is not None
+5113: if hooked and token is not None and own is not None: || [4930]sp drop-operand:token is not None [4931]sp drop-operand:own is not None
+5114: check_token(token) || [4934]s drop-call:check_token(token)
+5122: await self._plan_delete(target, condition, standalone=True, view=view, hooked=True) || [4942]s drop-kw:self._plan_delete(standalone [4944]s drop-kw:self._plan_delete(hooked=Tru [4945]s bool:True [4946]s bool:True
+5123: if many || [4941]s ifexp=False:many
+5145: (w for w in reversed((state.pending if state else None) or ()) if w.mode == "delete"), None || [4952]sp drop-compif:w.mode == 'delete'
+5149: if not gone or earlier is None or state is None or many or (sent and sent[-1].written): || [4967]sp drop-operand:state is None [4968]sp drop-operand:many [4969]sp drop-operand:sent and sent[-1].written [4974]sp drop-operand:sent
+5150: if sent and token is None: || [4978]sp if=False:sent and token is None [4981]sp drop-operand:token is None [4982]sp cmp:token is None
+5151: self._keep_pending(state, sent[-1], error, kept=True) || [4983]sp drop-call:self._keep_pending(state, se [4984]sp drop-kw:self._keep_pending(kept=True [4986]sp bool:True
+5156: _end_pending(state, list(state.pending or ()), deleted=True) || [4988]sp drop-call:_end_pending(state, list(sta [4989]sp drop-kw:_end_pending(deleted=True) [4990]sp and/or:state.pending or () [4991]sp drop-operand:state.pending [4992]sp drop-operand:() [4993]sp bool:True
+5158: earlier.puts = puts || [4995]sp drop-set:earlier.puts = puts
+5160: return self._load_written(stored, "delete") if stored is not None and token is None else None || [5002]sp drop-operand:stored is not None
+5162: if sent and token is None: || [5007]sp if=True:sent and token is None [5009]sp and/or:sent and token is None [5010]sp drop-operand:sent [5011]sp drop-operand:token is None
+5166: if state is not None: || [5029]sp if=False:state is not None
+5167: self._answered(state, sent[-1]) || [5030]sp drop-call:self._answered(state, sent[-
+5168: return self._load_written(deleted, "delete") if deleted is not None and not many else None || [5038]sp drop-operand:not many
+## Repository._delete_once
+5181: state = self.schema.state(target) if isinstance(target, self.model_class) else None || [5042]sp ifexp=False:isinstance(target, self.mode
+5182: earlier = any(write.mode == "delete" for write in (state.pending if state is not None else None) or ()) || [5043]sp cmp:write.mode == 'delete' [5045]sp drop-operand:state.pending if state is no [5048]sp ifexp=False:state is not None
+5183: sent.append(planned or await self._plan_delete(target, condition, standalone=True, hooked=hooked, view=view)) || [5053]sp drop-kw:self._plan_delete(standalone [5056]sp bool:True
+5189: lambda: self._plan_delete(target, condition, fresh=True, standalone=True, view=view), || [5060]sp drop-kw:self._plan_delete(standalone [5061]sp drop-kw:self._plan_delete(view=view) [5063]sp bool:True
+5190: settled=lambda item: ( || [5057]sp drop-kw:self._execute_replanning(set
+5191: (item is None and earlier) or self._found_in(sent[-1].known or (), item, view) is not None || [5064]sp and/or:item is None and earlier or  [5065]sp drop-operand:item is None and earlier [5066]sp drop-operand:self._found_in(sent[-1].know [5068]sp drop-operand:item is None [5070]sp cmp:item is None [5072]sp and/or:sent[-1].known or () [5073]sp drop-operand:sent[-1].known [5074]sp drop-operand:()
+5195: if deleted is None and len(write.plan.operations) > 1:  # transactions return no item || [5080]sp drop-operand:deleted is None
+## Repository._execute_replanning
+5221: write.puts = sent[0].puts  # planned again, it is the same call || [5112]sp drop-set:write.puts = sent[0].puts
+5225: write.applied || [5094]sp drop-operand:write.applied
+5226: or type(error) is not ConditionalCheckFailedError || [5095]t drop-operand:type(error) is not Condition
+5229: or (settled is not None and settled(error.item)) || [5107]sp drop-operand:settled is not None
+5230: or replans >= _REPLANS || [5110]sp boundary:replans >= _REPLANS
+5233: if replans: || [5117]sp if=True:replans
+5234: await asyncio.sleep(random.uniform(0, min(_REPLAN_MAX_DELAY, _REPLAN_BASE_DELAY * 2**replans)))  # noqa: S311 || [5122]sp num+1:2
+5236: raise AssertionError("unreachable") || [5124]u drop-raise:raise AssertionError('unreac
+## Repository._conflict
+5243: if type(error) is ConditionalCheckFailedError and write.outdated(stored): || [5129]sp if=True:type(error) is ConditionalCh [5131]sp and/or:type(error) is ConditionalCh [5132]sp drop-operand:type(error) is ConditionalCh [5133]sp drop-operand:write.outdated(stored)
+5246: if explained is not None: || [5135]sp if=True:explained is not None
+5248: if isinstance(error, ConditionalCheckFailedError): || [5139]sp if=True:isinstance(error, Conditiona
+## Repository._specific_conflict
+5260: if mode == "create" and stored is not None: || [5154]sp drop-operand:stored is not None
+5262: f"{name} already exists (see .key)", model=self.model_class, key=key, item=stored, cause=error || [5159]sp drop-kw:ItemAlreadyExistsError(model [5162]sp drop-kw:ItemAlreadyExistsError(cause
+5265: return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key) || [5174]sp drop-kw:ItemNotFoundError(model=self
+5268: if version is not None and (mode in ("save", "update", "delete")) and (expected or mode == "save"): || [5187]sp drop-operand:version is not None
+5269: if stored is None and (expected or write.loaded): || [5200]sp drop-operand:expected or write.loaded
+5271: if stored is not None and stored_version != (expected or None): || [5210]sp drop-operand:stored is not None [5216]sp drop-operand:None
+5273: return None || [5219]sp drop-return:return None
+## Repository._version_conflict
+5295: held = stored.get(version.attribute) if version is not None else None || [5225]sp ifexp=True:version is not None
+5298: message, model=self.model_class, key=key, expected_version=expected, item=stored, cause=cause || [5228]sp drop-kw:VersionConflictError(model=s [5232]sp drop-kw:VersionConflictError(cause=c
+## Repository._cancellation
+5304: if reason.code == "ValidationError": || [5233]sp if=True:reason.code == 'ValidationEr
+5309: if reason.code != "ConditionalCheckFailed" or reason.index >= len(write.plan.explain): || [5243]sp drop-operand:reason.index >= len(write.pl [5245]sp boundary:reason.index >= len(write.pl
+5313: if specific is not None: || [5248]sp if=True:specific is not None
+## Repository.explain_failure
+5321: if explain is None: || [5254]sp if=False:explain is None
+5322: return None || [5255]u drop-return:return None
+5331: cause=cause, || [5264]sp drop-kw:UniqueConstraintError(cause=
+5344: cause=cause, || [5271]s drop-kw:UniqueConstraintError(cause=
+5357: elif write.absent and item is not None: || [5286]sp drop-operand:item is not None
+5362: if item is not None || [5292]sp ifexp=True:item is not None
+5365: elif write.outdated(item): || [5294]sp if=True:write.outdated(item)
+5369: failed.key = write.key || [5298]sp drop-set:failed.key = write.key
+5372: if value is not None: || [5299]sp if=True:value is not None [5300]sp if=False:value is not None
+5373: setattr(failed, name, value) || [5301]sp drop-call:setattr(failed, name, value)
+## Repository._check_unique_model
+5383: if partition is None or partition.codec.key_type() != "S": || [5307]sp if=False:partition is None or partiti [5308]sp and/or:partition is None or partiti [5309]sp drop-operand:partition is None [5310]sp drop-operand:partition.codec.key_type() !
+5384: raise TypeError( || [5313]u drop-raise:raise TypeError(f'{self.mode
+## Repository.rewrite
+5425: page_size: int = 100, || [5326]sp default:default 100 -> 101 in Reposi
+5513: if not max_read_units > 0: || [5344]sp num+1:0
+## Repository._rewrite_places
+5533: isinstance(segments, bool) or not isinstance(segments, int) or not 1 <= segments <= MAX_SEGMENTS || [5366]sp drop-operand:not isinstance(segments, int [5371]sp boundary:1 <= segments <= MAX_SEGMENT
+## Repository.repair_unique
+5578: self._check_unique_model() || [5395]sp drop-call:self._check_unique_model()
+5581: report = await self.verify_unique(segments=segments) || [5398]sp drop-kw:self.verify_unique(segments=
+5584: if report.duplicates and not (skip_duplicates or dry_run): || [5410]sp drop-operand:dry_run
+5620: done = [fix for fix, ok in zip(fixes, applied, strict=True) if ok] || [5428]sp drop-kw:zip(strict=True) [5429]sp bool:True
+5627: skipped=tuple(fix for fix, ok in zip(fixes, applied, strict=True) if not ok), || [5450]sp drop-kw:zip(strict=True) [5451]sp bool:True
+## Repository._holds_no_item
+5640: if schema.type_attribute is not None and schema.entity is not None: || [5454]s and/or:schema.type_attribute is not [5455]s drop-operand:schema.type_attribute is not [5456]s drop-operand:schema.entity is not None
+5648: for start in range(0, len(names), 100):  # IN takes at most 100 values || [5475]s num+1:100
+5649: condition = condition | F(attribute).is_in(names[start : start + 100]) || [5478]s num+1:100
+## Repository._holds
+5657: if schema.type_attribute is not None and schema.entity is not None: || [5486]s and/or:schema.type_attribute is not [5487]s drop-operand:schema.type_attribute is not [5488]s drop-operand:schema.entity is not None
+## Repository._apply_unique_fix
+5712: table=self.table_name, || [5542]s drop-kw:self.client.call(table=self.
+5713: model=self.model_class, || [5543]s drop-kw:self.client.call(model=self.
+5718: if "ConditionalCheckFailed" in codes and codes <= {"ConditionalCheckFailed", "None"}: || [5529]s if=True:'ConditionalCheckFailed' in  [5531]s and/or:'ConditionalCheckFailed' in  [5532]s drop-operand:'ConditionalCheckFailed' in  [5533]s drop-operand:codes <= {'ConditionalCheckF
+5720: raise || [5538]u drop-raise:raise
+## Repository._settle_unique_fix
+5739: guard = await self._get_raw(key, consistent=True) || [5550]s drop-kw:self._get_raw(consistent=Tru
+5745: done = guard is not None and stored_identity(guard.get("_owner")) == stored_identity(owner) || [5557]s drop-operand:stored_identity(guard.get('_
+## Repository.batch_put
+5785: if hooks.has("before_save", type(instance)): || [5569]sp if=True:hooks.has('before_save', typ
+5789: prepared.pop(identity, None) || [5571]sp drop-call:prepared.pop(identity, None)
+5793: prepared[identity] = (instance, item, changes, basis, state.puts if state is not None else 0) || [5573]sp ifexp=True:state is not None [5574]sp ifexp=False:state is not None [5575]sp num+1:0
+5808: if state is not None: || [5584]sp if=True:state is not None [5585]sp if=False:state is not None
+5809: state.note_write(item, puts) || [5586]sp drop-call:state.note_write(item, puts)
+## Repository.batch_delete
+5829: if self._own(target) is not None and hooks.has("before_delete", type(target)): || [5597]sp drop-operand:hooks.has('before_delete', t
+5845: if state is not None: || [5611]s if=True:state is not None
+5846: state.note_write(self._target_key(target), puts.get(id(state), 0)) || [5614]s num+1:0
+## Repository.delete_many
+5851: self, targets: Iterable[M | Mapping[str, Any] | Any] | AsyncIterable[M], *, concurrency: int = 4 || [5617]sp default:default 4 -> 5 in Repository
+## Repository._batch_write
+5903: table=self.table_name, || [5631]sp drop-kw:self.client.call(table=self.
+## Repository._run_hooks
+5928: if hooks.has(point, type(instance)): || [5635]sp if=True:hooks.has(point, type(instan
+## projects_attribute
+5953: included = (schema.fields[name].attribute if name in schema.fields else name for name in projection.attributes || [5659]s ifexp=True:name in schema.fields [5660]s ifexp=False:name in schema.fields
+5954: return projection.type == "INCLUDE" and attribute in included || [5661]s return-None:return projection.type == 'I [5663]s drop-operand:projection.type == 'INCLUDE' [5665]s cmp:projection.type == 'INCLUDE'
+## _key_values_of
+5970: if isinstance(target, tuple) and target and type(target[0]) is KeyValue: || [5677]sp drop-operand:target [5678]sp drop-operand:type(target[0]) is KeyValue [5680]sp num+1:0
+5972: return None || [5683]sp drop-return:return None
+## guard_partition
+5984: partition is not None || [5686]sp drop-operand:partition is not None
+5985: and attribute == partition.attribute || [5687]sp drop-operand:attribute == partition.attri
+## index_argument
+5999: return f"index={spec.name!r}" || [5700]u return-None:return f'index={spec.name!r}
+## key_schema
+6011: if cached is None: || [5703]sp if=True:cached is None
+## _key_schema
+6029: partition = spec.partition_key if spec is not None else schema.partition_key || [5719]sp ifexp=False:spec is not None
+6034: if owner is None: || [5723]sp if=True:owner is None
+6035: owner = f"{model}.query({index_argument(schema, spec) if spec is not None else ''})" || [5726]sp ifexp=False:spec is not None
+6044: if target is spec or target_sort is None or target_partition is None: || [5730]sp drop-operand:target is spec [5732]sp drop-operand:target_partition is None
+6046: if target_partition.attribute != partition.attribute or target_sort.attribute in alternatives: || [5739]sp if=False:target_partition.attribute ! [5740]sp and/or:target_partition.attribute ! [5741]sp drop-operand:target_partition.attribute ! [5742]sp drop-operand:target_sort.attribute in alt
+6047: continue || [5745]sp drop-jump:continue [5746]sp swap-jump:continue
+6058: target=f"index {spec.name!r}" if spec is not None else "the table", || [5773]sp ifexp=False:spec is not None
+6061: sort_type=sort.codec.key_type() if sort is not None else None, || [5777]sp ifexp=False:sort is not None
+## _reader_options
+6111: if query: || [5790]sp if=True:query
+6125: if type_attribute is not None and entity is not None: || [5808]sp and/or:type_attribute is not None a [5809]sp drop-operand:type_attribute is not None [5810]sp drop-operand:entity is not None
+6133: sort_key = spec.sort_key if spec is not None else table_sort || [5819]s ifexp=True:spec is not None
+6134: if sort_key is not None and sort_key.attribute == type_attribute: || [5821]s if=True:sort_key is not None and sor [5823]s and/or:sort_key is not None and sor [5824]s drop-operand:sort_key is not None [5825]s drop-operand:sort_key.attribute == type_a
+6141: prefixes = tuple(sorted(prefixed_models(schema.table or ""))) if table_sort is not None else () || [5839]s ifexp=True:table_sort is not None [5843]s drop-operand:''
+6147: options["checks"] = (_entity_check(type_attribute, entity, keyed=False),) || [5861]s bool:False
+6148: if table_sort is not None and prefixes: || [5864]s and/or:table_sort is not None and p [5865]s drop-operand:table_sort is not None [5866]s drop-operand:prefixes
+6151: elif prefix is not None and table_sort is not None: || [5873]sp drop-operand:table_sort is not None
+6155: if not query or table_sort.attribute not in query_keys: || [5880]s drop-operand:table_sort.attribute not in 
+6157: elif spec is not None and (spec.sort_key is None or spec.sort_key.attribute != table_sort.attribute): || [5884]s if=True:spec is not None and (spec.s [5885]s if=False:spec is not None and (spec.s [5888]s drop-operand:spec.sort_key is None or spe [5890]s and/or:spec.sort_key is None or spe [5891]s drop-operand:spec.sort_key is None [5892]s drop-operand:spec.sort_key.attribute != t [5893]s cmp:spec.sort_key is None [5894]s cmp:spec.sort_key.attribute != t
+6158: options["checks"] = (_prefix_check(table_sort.attribute, prefix),) || [5895]s drop-set:options['checks'] = (_prefix
+6159: elif schema.unique_fields and schema.partition_key is not None: || [5896]sp if=True:schema.unique_fields and sch [5898]sp and/or:schema.unique_fields and sch [5899]sp drop-operand:schema.unique_fields [5900]sp drop-operand:schema.partition_key is not 
+6163: if spec is not None || [5903]s ifexp=False:spec is not None
+6166: if not query or partition not in target_keys: || [5910]s drop-operand:partition not in target_keys
+6170: parts, checks = _rest_selection(schema, spec, claims, query_keys if query else set()) || [5916]s ifexp=True:query
+6174: options["auto_filter"] = parts[0] if len(parts) == 1 else and_(*parts) || [5924]s ifexp=False:len(parts) == 1
+6175: if checks: || [5927]s if=True:checks
+6177: sort = (spec.sort_key if spec is not None else schema.sort_key) if query else None || [5930]sp ifexp=True:query [5933]sp ifexp=False:spec is not None
+6179: typed = type_attribute is not None and entity is not None || [5936]sp and/or:type_attribute is not None a [5937]sp drop-operand:type_attribute is not None [5938]sp drop-operand:entity is not None [5939]sp cmp:type_attribute is not None [5940]sp cmp:entity is not None
+6180: if template is not None and template.prefix and not typed: || [5945]sp drop-operand:template.prefix [5946]sp drop-operand:not typed
+6181: if template.is_constant: || [5950]s if=False:template.is_constant
+6182: options["where_checks"] = (_value_check(sort.attribute, template.template),)  # type: ignore[union-attr]  # ty || [5951]u drop-set:options['where_checks'] = (_
+6185: elif prefix is not None and sort is not None and table_sort is not None and sort.attribute == table_sort.attri || [5958]sp drop-operand:table_sort is not None
+6191: schema.fields[name].attribute if name in schema.fields else name for name in spec.projection.attributes || [5973]s ifexp=True:name in schema.fields [5974]s ifexp=False:name in schema.fields
+6193: if type_attribute is not None: || [5975]s if=True:type_attribute is not None [5976]s if=False:type_attribute is not None
+6194: held.add(type_attribute) || [5977]s drop-call:held.add(type_attribute)
+## _rest_selection
+6216: if attribute in query_keys or (spec is not None and not projects_attribute(schema, spec, attribute)): || [5980]s if=True:attribute in query_keys or ( [5988]s drop-operand:not projects_attribute(schem
+6221: for start in range(0, len(names), 100): || [5993]s num+1:100
+6223: parts.append(~(path == chunk[0]) if len(chunk) == 1 else ~path.is_in(chunk)) || [5998]s ifexp=False:len(chunk) == 1
+6225: if claims.prefixes and sort is not None: || [6004]s and/or:claims.prefixes and sort is  [6005]s drop-operand:claims.prefixes [6006]s drop-operand:sort is not None
+6227: if sort.attribute in query_keys: || [6008]s if=True:sort.attribute in query_keys
+## _same_value
+6270: except (ValueError, TypeError, ArithmeticError): || [6038]u drop-except:except ValueError [6039]u drop-except:except TypeError [6040]u drop-except:except ArithmeticError
+6271: return False || [6041]u drop-return:return False [6042]u bool:False
+## _value_check
+6293: return ItemCheck((attribute,), functools.partial(_has_value, attribute, expected)) || [6050]u return-None:return ItemCheck((attribute,
+## _lacks_entities
+6302: return not (isinstance(value, str) and value in entities) || [6056]s drop-operand:isinstance(value, str)
+## _is_typed_or_lacks_prefixes
+6310: return typed in item or _lacks_prefixes(attribute, prefixes, item) || [6063]s drop-operand:typed in item
+## _has_prefix
+6315: return isinstance(value, str) and value.startswith(prefix) || [6068]s drop-operand:isinstance(value, str)
+## _has_value
+6319: return item.get(attribute) == expected || [6070]u return-None:return item.get(attribute) = [6071]u cmp:item.get(attribute) == expec

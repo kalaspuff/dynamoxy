@@ -1,0 +1,18 @@
+## Unchanged.of
+106: return None, () || [42]u return-None:return (None, ()) [43]u drop-return:return (None, ())
+## Unchanged.follow
+112: self.unread = True || [47]s drop-set:self.unread = True [48]s bool:True
+## Edit.run
+173: with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time || [80]s drop-suppress:with contextlib.suppress(Exc
+196: await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311 || [123]t num+1:0
+203: return failure  # the item is the one that was read: a condition of the caller's does not hold || [147]s drop-return:return failure
+213: raise AssertionError("unreachable") || [153]u drop-raise:raise AssertionError('unreac
+## Edit._read_what_save_wrote
+237: if now is None or self.repository._not_own(now): || [185]s if=False:now is None or self.reposito [188]s drop-operand:self.repository._not_own(now
+238: self.gone = True || [190]s drop-set:self.gone = True [191]s bool:True
+## conflicts
+247: return _codes(error) <= {"TransactionConflict", "ConditionalCheckFailed", "None"} || [199]s boundary:_codes(error) <= {'Transacti
+## differences
+302: if spec.attribute in base and same_value(base[spec.attribute], schema.render_template(spec, before)) || [260]s drop-operand:spec.attribute in base
+## unchanged
+346: parts.append(F(name).is_type("NULL")) || [279]s drop-call:parts.append(F(name).is_type

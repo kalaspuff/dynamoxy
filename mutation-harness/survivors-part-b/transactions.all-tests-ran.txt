@@ -1,0 +1,28 @@
+## Transaction.commit
+408: return || [145]s drop-return:return
+441: settled = await self._settled_items(error, plans, read=False) || [178]s drop-kw:self._settled_items(read=Fal [179]s bool:False
+447: raise || [183]u drop-raise:raise
+496: if plan.owner is not None and plan.mode == "update": || [213]s if=True:plan.owner is not None and p [215]s and/or:plan.owner is not None and p [216]s drop-operand:plan.owner is not None [217]s drop-operand:plan.mode == 'update'
+498: if plan.basis is not None: || [220]s if=True:plan.basis is not None
+501: plan.repository._fall_behind(plan.owner) || [223]u drop-call:plan.repository._fall_behind
+528: continue || [286]u drop-jump:continue [287]u swap-jump:continue
+## Transaction._settle
+605: if isinstance(error, WriteOutcomeUnknownError): || [365]s if=False:isinstance(error, WriteOutco
+606: raise error from None  # the transaction's outcome is what matters; the read changes nothing || [366]s drop-raise:raise error from None
+## Transaction._settled_items
+670: self._emit_settled(plans[0]) || [459]s drop-call:self._emit_settled(plans[0])
+672: self._emit_settled(plans[0] if plans else None) || [463]s ifexp=True:plans [464]s ifexp=False:plans
+## Transaction._only_deletes.cut
+697: state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None || [502]s ifexp=False:plan.owner is not None
+698: return state is not None and any(write.mode == "delete" for write in state.pending or ()) || [503]s return-None:return state is not None and [506]s drop-operand:any((write.mode == 'delete'  [508]s cmp:write.mode == 'delete' [510]s drop-operand:state.pending
+## Transaction._all_gone
+711: if await plan.repository._get_raw(plan.key, consistent=True) is not None: || [529]s drop-kw:plan.repository._get_raw(con
+## Transaction._item_described
+814: if plan is not None: || [623]s if=True:plan is not None
+816: return None || [627]u drop-return:return None
+## Transaction._explain
+823: reasons.append(reason) || [631]s drop-call:reasons.append(reason)
+824: continue || [633]s swap-jump:continue
+## _model_of
+878: continue || [683]s swap-jump:continue
+883: elif not issubclass(model, path.model): || [690]s if=True:not issubclass(model, path.m

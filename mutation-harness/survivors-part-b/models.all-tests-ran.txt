@@ -1,0 +1,62 @@
+## NativeAdapter
+200: dict_backed = True || [10]u bool:True
+## NativeAdapter.load
+216: instance.__dict__.update(values) || [15]u drop-call:instance.__dict__.update(val
+217: return instance || [16]u return-None:return instance
+## NativeAdapter.load_into
+239: attributes[_STATE] = ModelState(stored, repository) || [24]u drop-set:attributes[_STATE] = ModelSt
+## NativeAdapter.load_partial
+252: del unset || [30]s drop-del:del unset
+## Document
+280: __dynamoxy_options__: ClassVar[ModelOptions] = ModelOptions(abstract=True) || [38]u drop-kw:ModelOptions(abstract=True) [39]u bool:True
+## Document._collect_fields
+295: continue || [53]u drop-jump:continue [54]u swap-jump:continue
+306: attribute = Attr(**({} if value is MISSING else {"default": value})) || [60]s ifexp=True:value is MISSING [61]s ifexp=False:value is MISSING
+307: setattr(cls, name, attribute) || [62]s drop-call:setattr(cls, name, attribute
+317: fields[name] = inherited || [69]s drop-set:fields[name] = inherited
+## Document.__init__
+355: f"{name}=..." for name in [name for name in schema.fields if name in schema._settable][:3] || [86]s drop-compif:name in schema._settable
+359: f"not {len(positional)} positional argument{'s' if len(positional) > 1 else ''}" || [90]s ifexp=False:len(positional) > 1
+377: continue  # the values before it are incomplete, and the constructor raises anyway || [110]s swap-jump:continue
+380: except ValueError as error: || [111]u drop-except:except ValueError
+381: errors.append(FieldError(name, str(error))) || [112]u drop-call:errors.append(FieldError(nam
+382: continue || [113]u drop-jump:continue [114]u swap-jump:continue
+387: continue || [119]s swap-jump:continue
+## Document.__eq__
+412: if type(other) is not type(self): || [134]s if=False:type(other) is not type(self
+413: return NotImplemented || [135]u return-None:return NotImplemented [136]u drop-return:return NotImplemented
+## Document.validate
+452: schema_of(type(self)).validate(self) || [145]u drop-call:schema_of(type(self)).valida
+## Document.__deepcopy__
+502: memo[id(self)] = clone || [167]s drop-set:memo[id(self)] = clone
+## _deep
+545: if value.__class__ in _SHARED_DEFAULTS or isinstance(value, enum.Enum): || [180]s drop-operand:isinstance(value, enum.Enum)
+## own_annotations
+616: return dict(inspect.get_annotations(cls)) || [218]u return-None:return dict(inspect.get_anno
+## _is_class_var
+623: return annotation.replace("typing.", "").startswith("ClassVar") || [221]s return-None:return annotation.replace('t [222]s drop-return:return annotation.replace('t
+626: return forward.replace("typing.", "").startswith("ClassVar") || [225]u return-None:return forward.replace('typi [226]u drop-return:return forward.replace('typi
+## _plain
+636: return {key: _plain(element) for key, element in value.items()} || [244]s drop-return:return {key: _plain(element)
+## _unwrap_attr
+647: return typing.Annotated[_unwrap_attr(base), *metadata]  # pyrefly: ignore[invalid-annotation] || [248]u return-None:return typing.Annotated[_unw [249]u drop-return:return typing.Annotated[_unw
+## _Persistence.delete
+1125: if token is None:  # repositories that override delete() without token= keep working || [369]s if=False:token is None
+1126: return await repository.delete(self, condition=condition) || [371]s drop-return:return await repository.dele
+## _Persistence.update
+1157: if token is None:  # repositories that override update() without token= keep working || [378]s if=False:token is None
+1158: return await repository.update(self, *actions, condition=condition, upsert=upsert) || [380]s drop-return:return await repository.upda
+## _target
+1430: where = spec.name if spec is not None else str(root) || [440]s ifexp=False:spec is not None
+1433: if codec is not None: || [441]s if=True:codec is not None
+1434: codec = codec.element() if isinstance(element, int) else codec.member(element) || [444]s ifexp=False:isinstance(element, int)
+## _checked
+1455: if isinstance(error, ValidationError) and error.errors: || [459]s if=False:isinstance(error, Validation
+1456: raise  # it names the field of a nested document || [463]u drop-raise:raise
+## _add_action
+1506: kind = codec.dynamo_type if codec is not None else None || [494]s ifexp=True:codec is not None
+1531: element_codec = codec.element() if codec is not None else None || [525]s ifexp=True:codec is not None
+## Model
+1570: __dynamoxy_options__: ClassVar[ModelOptions] = ModelOptions(abstract=True) || [530]u drop-kw:ModelOptions(abstract=True) [531]u bool:True
+## _api_names
+1630: return frozenset(name for cls in classes for name in vars(cls) if not name.startswith("_")) || [553]u return-None:return frozenset((name for c [554]u drop-compif:not name.startswith('_')

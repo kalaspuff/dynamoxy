@@ -1,0 +1,621 @@
+## KeyTemplate.__init__
+154: if not isinstance(template, str) or not template: || [6]sp drop-operand:not isinstance(template, str
+166: parts.append((literal, field_name, spec or "")) || [27]sp drop-operand:''
+## KeyTemplate.prefix
+214: if name is not None: || [55]sp if=True:name is not None
+## KeyTemplate.fits
+243: if found < 0: || [92]s boundary:found < 0 [93]s num+1:0
+## KeyTemplate.render
+267: continue || [102]sp swap-jump:continue
+269: if value is None: || [104]sp if=False:value is None
+270: return None || [105]s drop-return:return None
+## KeyTemplate.text
+284: stored = codec.encode(value) if codec is not None else value || [113]sp ifexp=True:codec is not None
+290: if isinstance(value, datetime) and value.tzinfo is not None: || [124]sp drop-operand:value.tzinfo is not None
+295: inner = _inner_codec(codec) if codec is not None else None || [131]sp ifexp=True:codec is not None
+300: if isinstance(stored, Decimal): || [138]sp if=True:isinstance(stored, Decimal) [139]sp if=False:isinstance(stored, Decimal)
+301: return number_text(stored) || [141]sp drop-return:return number_text(stored)
+## KeyTemplate.missing
+319: elif codec is not None and codec.encode(value) is None: || [152]s drop-operand:codec is not None
+## Projection
+360: _pending: tuple[str | FieldPath[Any], ...] = field(default=(), compare=False, repr=False) || [166]u drop-kw:field(default=()) [167]u drop-kw:field(compare=False) [168]u drop-kw:field(repr=False) [169]u bool:False [170]u bool:False
+## _IndexDeclaration.__init__
+435: if projection is None or projection == "ALL": || [208]s drop-operand:projection == 'ALL'
+## _IndexDeclaration.spec
+459: if self.owner is None or self.name is None: || [232]s drop-operand:self.name is None
+## _field_name
+465: if value is None or isinstance(value, str): || [240]s drop-operand:value is None
+## _check_field_argument
+486: if isinstance(name, str) and getattr(builtins, name, None) is value: || [260]s drop-operand:getattr(builtins, name, None
+## Constraints.check
+581: if value is None: || [278]sp if=False:value is None
+582: return None || [279]u drop-return:return None
+584: if min_length is not None or max_length is not None: || [280]sp if=True:min_length is not None or ma
+595: if pattern is not None and isinstance(value, str) and _regex(pattern).fullmatch(value) is None: || [312]sp drop-operand:isinstance(value, str)
+598: if ge is None and gt is None and le is None and lt is None: || [319]sp if=False:ge is None and gt is None an [322]sp drop-operand:gt is None [323]sp drop-operand:le is None [324]sp drop-operand:lt is None [326]sp cmp:gt is None [327]sp cmp:le is None [328]sp cmp:lt is None
+599: return None || [329]sp drop-return:return None
+613: return None || [338]sp drop-return:return None
+## FieldSpec
+681: default_factory_takes_data: bool = False || [343]u bool:False
+684: unique: bool = False || [344]u bool:False
+686: constraints: Constraints = field(default_factory=Constraints) || [345]u drop-kw:field(default_factory=Constr
+689: immutable: bool = False || [346]u bool:False
+690: repr: bool = True || [347]u bool:True
+694: from_key: FromKeyMode = False || [348]u bool:False
+## FieldSpec.initial
+744: return self.default_factory({name: value for name, value in (data or {}).items() if name[:2] != "__"}) || [378]s drop-compif:name[:2] != '__' [381]s drop-operand:{} [382]s num+1:2
+747: if default.__class__ in _SHARED_DEFAULTS or isinstance(default, enum.Enum): || [386]sp if=False:default.__class__ in _SHARED [387]sp and/or:default.__class__ in _SHARED [388]sp drop-operand:default.__class__ in _SHARED [389]sp drop-operand:isinstance(default, enum.Enu
+748: return default || [392]sp drop-return:return default
+## FieldSpec.empty
+760: if self.optional or self.set_on_writes or self.template is not None: || [398]sp drop-operand:self.set_on_writes [399]sp drop-operand:self.template is not None
+## FieldSpec.validate
+776: if value is not None and self.outside_validator is not None: || [410]sp drop-operand:value is not None
+## FieldSpec.check
+787: if not self.optional and not self.set_on_writes and self.template is None: || [421]sp drop-operand:not self.set_on_writes [422]sp drop-operand:self.template is None
+796: if self.separators: || [431]sp if=True:self.separators
+## FieldSpec.check_separators
+806: if not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum): || [439]sp drop-operand:isinstance(value, enum.Enum)
+809: rendered = value if isinstance(value, str) else _text(self.codec.encode(value)) || [443]sp ifexp=False:isinstance(value, str)
+## _unpickled_state
+863: forgotten = (None, given[0], frozenset(read)) if read is not None and given is not None else None || [456]s drop-operand:given is not None
+## ModelState
+924: unread: bool = False || [465]u bool:False
+929: puts: int = 0  # as reads, and so are the two below || [466]u num+1:0
+934: calls: int = 0  # as reads || [467]u num+1:0
+## ModelState.behind
+946: return self.unread or bool(self.astray) || [473]sp drop-operand:bool(self.astray)
+## ModelState.forget
+954: if self.stored is not None: || [475]sp if=True:self.stored is not None
+## ModelState.last
+963: return self.forgotten[1] if self.forgotten[0] is self.reads else None || [485]sp ifexp=True:self.forgotten[0] is self.re
+964: return self.given[0] if self.reads is None and self.given is not None else None  # of a pickle || [489]sp return-None:return self.given[0] if self [491]sp ifexp=False:self.reads is None and self. [493]sp drop-operand:self.reads is None [495]sp cmp:self.reads is None [497]sp num+1:0
+## ModelState.gave
+973: if self.given is not None and self.given[0] is self.last: || [506]sp drop-operand:self.given[0] is self.last
+975: return _Encoded(self.made[1]) if self.made is not None and self.made[0] is self.stored else {} || [518]sp drop-operand:self.made[0] is self.stored
+## ModelState.note_write
+979: if puts and (self.newest is None or puts >= self.newest[0]): || [523]sp if=True:puts and (self.newest is Non [525]sp and/or:puts and (self.newest is Non [526]sp drop-operand:puts [527]sp drop-operand:self.newest is None or puts  [530]sp drop-operand:puts >= self.newest[0] [532]sp boundary:puts >= self.newest[0]
+## ModelState._left_out
+989: return None if self.stored is not None or self.last is None else (None, self.last, self.read) || [538]sp ifexp=False:self.stored is not None or s [539]sp and/or:self.stored is not None or s [540]sp drop-operand:self.stored is not None [541]sp drop-operand:self.last is None
+## ModelState.__reduce__
+1006: given = (last, gave) if last is not None and (gave or self.stored is None) else None || [550]s ifexp=True:last is not None and (gave o [552]s and/or:last is not None and (gave o [553]s drop-operand:last is not None [554]s drop-operand:gave or self.stored is None
+1007: read = sorted(self.read) if self.stored is None and self.read is not None else None || [563]s drop-operand:self.stored is None
+## ModelOptions
+1088: abstract: bool = False || [592]u bool:False
+1090: write_ids: bool = True || [593]u bool:True
+1094: entity_field: bool = False || [594]u bool:False
+## models_for_table
+1128: return {entity: model for (name, entity), model in registered if name == table} || [599]s drop-compif:name == table
+## register_entity
+1134: if table is None or entity is None: || [601]sp if=False:table is None or entity is N [602]sp and/or:table is None or entity is N [603]sp drop-operand:table is None [604]sp drop-operand:entity is None
+1135: return || [607]sp drop-return:return
+1139: _registrations += 1 || [611]s num+1:1
+## resolve_options
+1158: resolved_table = table if table is not None else (inherited.table if not abstract else None) || [612]sp ifexp=True:table is not None [614]sp ifexp=True:not abstract [615]sp ifexp=False:not abstract
+1176: entity=entity if entity is not None else (model.__name__ if resolved_type_attribute else None), || [643]sp ifexp=True:entity is not None [645]sp ifexp=True:resolved_type_attribute [646]sp ifexp=False:resolved_type_attribute
+1178: abstract=abstract or resolved_table is None, || [638]sp drop-kw:ModelOptions(abstract=abstra [647]sp and/or:abstract or resolved_table i [648]sp drop-operand:abstract [649]sp drop-operand:resolved_table is None
+## register_model
+1188: if options.abstract: || [656]sp if=False:options.abstract
+1189: return || [657]s drop-return:return
+1190: register_entity(options.table, options.entity, model, options.type_attribute or "_type") || [659]sp and/or:options.type_attribute or '_ [660]sp drop-operand:options.type_attribute [661]sp drop-operand:'_type'
+## register_prefix
+1200: if table is None or prefix is None: || [666]sp drop-operand:table is None
+1204: _registrations += 1 || [673]s num+1:1
+## prefixed_models
+1211: return {prefix: model for (name, prefix), model in registered if name == table} || [675]sp drop-compif:name == table
+## prefix_of
+1222: if not isinstance(value, str): || [680]sp if=False:not isinstance(value, str)
+1223: return None || [681]u drop-return:return None
+1224: return max((prefix for prefix in prefixes if value.startswith(prefix)), key=len, default=None) || [683]sp drop-kw:max(key=len)
+## EntityClaims.nested
+1254: return EntityClaims({}, longer) if longer else None || [694]s ifexp=True:longer
+## EntityClaims.owner
+1264: model = entities.get(value) if isinstance(value, str) else None || [696]sp ifexp=True:isinstance(value, str)
+1267: if self.prefixes and sort_attribute is not None: || [702]sp if=True:self.prefixes and sort_attri [704]sp and/or:self.prefixes and sort_attri [705]sp drop-operand:self.prefixes [706]sp drop-operand:sort_attribute is not None
+1271: return None || [712]sp drop-return:return None
+## table_claims
+1284: if key[0] == table and other is not model: || [717]sp drop-operand:other is not model
+1286: prefixes = {prefix: other for (name, prefix), other in prefixed if name == table and other is not model} || [725]sp drop-operand:other is not model
+1287: return EntityClaims(typed, prefixes) if typed or prefixes else None || [729]sp ifexp=True:typed or prefixes
+## _inside
+1291: return "; ".join(str(problem) for problem in error.errors) or str(error) || [735]s and/or:'; '.join((str(problem) for  [736]s drop-operand:'; '.join((str(problem) for  [737]s drop-operand:str(error)
+## ModelSchema.__init__
+1338: self._claims: tuple[int, EntityClaims | None] = (-1, None) || [757]sp num+1:1
+1339: if self.type_attribute is not None and self.type_attribute in self.attributes: || [761]sp drop-operand:self.type_attribute is not N
+1349: self.is_table: bool = self.table is not None and not options.abstract || [772]sp and/or:self.table is not None and ( [773]sp drop-operand:self.table is not None [774]sp drop-operand:not options.abstract
+1351: self.write_ids: bool = options.write_ids and self.is_table || [780]sp drop-operand:self.is_table
+1375: if not spec.stored: || [815]sp if=False:not spec.stored
+1376: self.unstored[spec.attribute] = self.attributes.pop(spec.attribute) || [816]s drop-set:self.unstored[spec.attribute
+1393: if self.fields[name].template is not None: || [840]sp if=False:self.fields[name].template i
+1394: raise TypeError( || [841]u drop-raise:raise TypeError(f'{model.__n
+1397: if self.sort_key_prefix is not None and (self.sort_key is None or self.sort_key.codec.key_type() != "S"): || [850]sp drop-operand:self.sort_key.codec.key_type
+1404: if spec.role is not None: || [857]sp if=False:spec.role is not None
+1405: raise TypeError(f"{model.__name__}.{spec.name}: key attributes are unique already; remove unique=True") || [858]u drop-raise:raise TypeError(f'{model.__n
+1424: if self.is_table || [867]sp ifexp=True:self.is_table
+1428: reader(self.key_parsers) if self.key_parsers else None || [875]sp ifexp=True:self.key_parsers [876]sp ifexp=False:self.key_parsers
+## ModelSchema._refuse_ambiguous_keys
+1460: if found is not None: || [896]sp if=True:found is not None
+1464: continue || [902]sp swap-jump:continue
+## ModelSchema._held_to_limits
+1498: if not held: || [920]s if=False:not held
+1499: return found, {} || [922]s drop-return:return (found, {})
+1506: if spec.outside_validator is not None and spec.outside_validator not in spec.validators: || [927]s if=True:spec.outside_validator is no [929]s and/or:spec.outside_validator is no [930]s drop-operand:spec.outside_validator is no [931]s drop-operand:spec.outside_validator not i
+## ModelSchema._relied_on
+1515: if vars(fields[name].text_limits()) == vars(Constraints()): || [937]sp if=False:vars(fields[name].text_limit
+1516: continue || [938]sp drop-jump:continue [939]sp swap-jump:continue
+## ModelSchema._plan
+1536: if isinstance(codec, DateTimeCodec) and codec.format in ("epoch", "epoch_ms") || [954]sp drop-operand:codec.format in ('epoch', 'e
+1541: self._templated_keys: tuple[FieldSpec, ...] = tuple(spec for spec in self._key_specs if spec.template) || [959]sp drop-compif:spec.template
+1557: if any(numbers) and len(attributes) == 1: || [969]sp drop-operand:any(numbers)
+1567: spec for spec in fields if spec.immutable and spec.role is None and spec.template is None || [983]sp drop-operand:spec.role is None [984]sp drop-operand:spec.template is None
+1571: {self.type_attribute} if self.type_attribute is not None else set() || [989]sp ifexp=True:self.type_attribute is not N [990]sp ifexp=False:self.type_attribute is not N
+1578: if spec.template is None and not spec.set_on_writes || [994]sp drop-compif:spec.template is None and (n [995]sp and/or:spec.template is None and (n [996]sp drop-operand:spec.template is None [997]sp drop-operand:not spec.set_on_writes
+1585: (name, self.fields[name].validate if self.fields[name].outside_validator is not None else check) || [1002]sp ifexp=True:self.fields[name].outside_va
+1592: if spec.template is None and spec.separators: || [1004]sp if=True:spec.template is None and sp [1006]sp and/or:spec.template is None and sp [1007]sp drop-operand:spec.template is None [1008]sp drop-operand:spec.separators
+1595: plain.validate if plain.outside_validator is not None else _value_check(plain) || [1012]s ifexp=True:plain.outside_validator is n [1013]s ifexp=False:plain.outside_validator is n
+1604: spec.attribute: (spec.name, *_decoding(spec.codec)) for spec in fields if spec.stored || [1017]sp drop-compif:spec.stored
+1609: self.model.__name__, fields, parse_key=self._parse_key || [1019]sp drop-kw:_compile_decoder(parse_key=s
+1616: (name, attribute, _plain_container(spec.codec) or encode, _is_untyped(spec.codec)) || [1024]sp drop-operand:_plain_container(spec.codec)
+1618: if spec.role is None and spec.template is None and not spec.set_on_writes and not spec.from_key || [1027]sp drop-operand:spec.role is None [1028]sp drop-operand:spec.template is None [1030]sp drop-operand:not spec.from_key
+1630: self._other_fields = tuple(field for field, one in zip(self._changeable, whole, strict=True) if not one) || [1045]sp drop-compif:not one [1046]sp drop-kw:zip(strict=True) [1047]sp bool:True
+1635: self._data_factories: tuple[FieldSpec, ...] = tuple(spec for spec in fields if spec.default_factory_takes_data || [1050]sp drop-compif:spec.default_factory_takes_d
+1643: if getattr(self.adapter, "computes_value_defaults", False) || [1054]sp ifexp=False:getattr(self.adapter, 'compu
+1644: else tuple(spec for spec in fields if spec.default_factory_takes_data) || [1056]sp drop-compif:spec.default_factory_takes_d
+1670: if spec is self.created_at_field || [1075]sp drop-compif:spec is self.created_at_fiel
+1671: or (not spec.set_on_writes and any(spec.name == name for name, _ in self._epoch_fields)) || [1078]sp drop-operand:not spec.set_on_writes and a [1080]sp and/or:not spec.set_on_writes and a [1081]sp drop-operand:not spec.set_on_writes [1082]sp drop-operand:any((spec.name == name for n [1083]sp un-not:not spec.set_on_writes [1084]sp cmp:spec.name == name
+1674: self._dict_backed: bool = bool(getattr(self.adapter, "dict_backed", False)) || [1088]sp bool:False
+## ModelSchema.automatic_time
+1679: codec = spec.codec.inner if isinstance(spec.codec, OptionalCodec) else spec.codec || [1090]sp ifexp=True:isinstance(spec.codec, Optio [1091]sp ifexp=False:isinstance(spec.codec, Optio
+1682: return now if type(codec) is DateTimeCodec else codec.decode(codec.encode(now)) || [1094]sp ifexp=False:type(codec) is DateTimeCodec
+## ModelSchema._path
+1687: if path is None: || [1095]sp if=True:path is None
+## ModelSchema._check_entity_field
+1698: constant = spec.template is not None and spec.template.is_constant and spec.template.template == value || [1101]s drop-operand:spec.template.is_constant
+## ModelSchema.check_prefix
+1715: if prefix is None or self.sort_key is None: || [1112]sp drop-operand:self.sort_key is None
+1718: if not isinstance(value, str) or not value.startswith(prefix): || [1119]s drop-operand:not isinstance(value, str)
+## ModelSchema.rest_claims
+1740: if cached[0] != generation: || [1124]sp if=True:cached[0] != generation [1126]sp num+1:0
+1743: if table is not None and self.is_table and self.type_attribute is None: || [1130]sp drop-operand:table is not None [1131]sp drop-operand:self.is_table
+## ModelSchema._key_owners
+1753: if owners is None: || [1145]sp if=True:owners is None
+1759: self._key_owners_cache = owners || [1150]sp drop-set:self._key_owners_cache = own
+## ModelSchema.check_key_values
+1775: kind = "text" if isinstance(value, str) else "binary value" || [1159]s ifexp=False:isinstance(value, str)
+1778: if keyed == "the table" || [1160]s ifexp=True:keyed == 'the table' [1161]s ifexp=False:keyed == 'the table'
+## ModelSchema.check_claims
+1809: if partition is not None: || [1164]sp if=True:partition is not None [1165]sp if=False:partition is not None
+1811: if isinstance(value, str) and value.startswith(GUARD_PREFIX): || [1167]sp if=False:isinstance(value, str) and v
+1829: key_field = self.sort_key if self.sort_key is not None else self.partition_key || [1179]s ifexp=True:self.sort_key is not None [1180]s ifexp=False:self.sort_key is not None
+1830: path = key_field.name if key_field is not None else "key" || [1181]s ifexp=True:key_field is not None [1182]s ifexp=False:key_field is not None
+## ModelSchema._resolve_field
+1843: if name == "": || [1196]s if=False:name == ''
+1844: raise TypeError( || [1197]s drop-raise:raise TypeError(f'{self.mode
+1848: if name is None: || [1199]s if=False:name is None
+1849: raise TypeError(f"{self.model.__name__}: {what} is required") || [1200]u drop-raise:raise TypeError(f'{self.mode
+1850: spec = self.fields.get(name) or self.attributes.get(name) || [1203]s drop-operand:self.attributes.get(name)
+## ModelSchema._add_index
+1881: if name is None: || [1226]s if=False:name is None
+1882: raise TypeError(f"{self.model.__name__}: an index has no name") || [1227]u drop-raise:raise TypeError(f'{self.mode
+1886: if self.partition_key is None or self.sort_key is None: || [1236]s drop-operand:self.partition_key is None
+1902: self._key_owners_cache = None || [1250]s drop-set:self._key_owners_cache = Non
+## ModelSchema.values
+1908: if self._dict_backed: || [1251]sp if=True:self._dict_backed [1252]sp if=False:self._dict_backed
+1910: return {name: stored.get(name) for name in self.fields} || [1254]sp drop-return:return {name: stored.get(nam
+1912: return {name: get(instance, name) for name in self.fields} || [1255]u return-None:return {name: get(instance, 
+## ModelSchema.render_template
+1930: if self.key_parsers and rendered is not None and spec.role is not None: || [1259]sp if=True:self.key_parsers and rendere [1261]sp and/or:self.key_parsers and rendere [1262]sp drop-operand:self.key_parsers [1263]sp drop-operand:rendered is not None [1264]sp drop-operand:spec.role is not None
+## ModelSchema.render_update
+1940: self.check_relied(spec, values) || [1269]sp drop-call:self.check_relied(spec, valu
+## ModelSchema.check_relied
+1953: if value is None: || [1272]s if=False:value is None
+1954: continue || [1273]u drop-jump:continue [1274]u swap-jump:continue
+## ModelSchema.encode
+1999: return self.encode_values(self.values(instance), include_type=include_type) || [1288]sp drop-kw:self.encode_values(include_t
+## ModelSchema.encode_values
+2001: def encode_values(self, values: Mapping[str, Any], *, include_type: bool = True) -> dict[str, Any]: || [1289]sp default:default True -> False in Mod
+2009: if self._derived: || [1290]sp if=True:self._derived
+2011: return self._encode_rendered(values, include_type=include_type) || [1293]sp drop-kw:self._encode_rendered(includ
+## ModelSchema._encode_rendered
+2021: continue || [1300]sp drop-jump:continue
+2028: if include_type and self.type_attribute is not None and self.entity is not None: || [1310]sp drop-operand:include_type [1311]sp drop-operand:self.type_attribute is not N [1312]sp drop-operand:self.entity is not None
+## ModelSchema._documents
+2034: return tuple(spec for spec in self.fields.values() if _holds_documents(spec.codec)) || [1318]sp drop-compif:_holds_documents(spec.codec)
+## ModelSchema.check_documents
+2048: if encoded is not None and (problem := unreadable_document(spec.codec, encoded)) is not None: || [1322]sp drop-operand:encoded is not None
+## ModelSchema._missing_key
+2074: missing = spec.template.missing(values, self.codecs) if spec.template is not None else [] || [1335]s ifexp=True:spec.template is not None
+2075: detail = f" ({', '.join(missing)})" if missing else "" || [1337]s ifexp=True:missing
+## ModelSchema.decode_given
+2087: except ItemDecodeError as error: || [1340]u drop-except:except ItemDecodeError
+2088: raise self._refused(spec, value, ValidationError(unreadable(error))) from None || [1341]u drop-raise:raise self._refused(spec, va
+## ModelSchema.decode_problems
+2095: if spec is None: || [1345]s if=False:spec is None
+2096: continue || [1346]s drop-jump:continue
+2103: self._key_part(item, problems) || [1353]s drop-call:self._key_part(item, problem
+## ModelSchema.decode_stored
+2114: except (*_DECODE_ERRORS, ItemDecodeError): || [1356]s drop-except:except ItemDecodeError
+2116: if not problems: || [1358]s if=False:not problems
+2117: raise || [1359]u drop-raise:raise
+## ModelSchema.stored_error
+2122: key = self.key_values(item) if self.is_table else None || [1363]s ifexp=True:self.is_table
+2124: f"cannot decode {self.model.__name__} from a stored item{' (see .key)' if key else ''}: " || [1367]s ifexp=True:key [1368]s ifexp=False:key
+## ModelSchema.decode_attributes
+2143: values[name] = raw if decode is None or raw.__class__ is unchanged else decode(raw) || [1375]sp ifexp=False:decode is None or raw.__clas [1376]sp and/or:decode is None or raw.__clas [1377]sp drop-operand:decode is None [1378]sp drop-operand:raw.__class__ is unchanged
+## ModelSchema.decode_values
+2152: if name not in values: || [1388]s if=True:name not in values
+## ModelSchema.check_stored
+2185: if guards and partition is not None: || [1394]sp if=True:guards and partition is not  [1396]sp and/or:guards and partition is not  [1397]sp drop-operand:guards [1398]sp drop-operand:partition is not None
+2187: if isinstance(value, str) and value.startswith(GUARD_PREFIX): || [1403]sp drop-operand:isinstance(value, str)
+## ModelSchema.other_entity
+2224: if prefix is not None and self.sort_key is not None: || [1414]sp if=False:prefix is not None and self. [1417]sp drop-operand:self.sort_key is not None [1419]sp cmp:self.sort_key is not None
+2226: if isinstance(value, str) and not value.startswith(prefix): || [1423]s drop-operand:isinstance(value, str)
+2227: return model_of_prefix(prefixed_models(self.table or ""), value), ( || [1428]s and/or:self.table or '' [1429]s drop-operand:self.table [1430]s drop-operand:''
+2236: if stored is None and self.sort_key is not None: || [1444]sp drop-operand:self.sort_key is not None
+2238: other = model_of_prefix(prefixed_models(self.table or ""), item.get(self.sort_key.attribute)) || [1449]sp drop-operand:''
+2239: if other is not None and other is not self.model: || [1454]sp drop-operand:other is not self.model
+2244: return None || [1459]sp drop-return:return None
+2245: if stored == self.entity or not isinstance(stored, str): || [1464]sp drop-operand:not isinstance(stored, str)
+2247: other = models_for_table(self.table or "").get(stored) || [1470]s drop-operand:''
+## ModelSchema._decode
+2260: if values is None: || [1475]sp if=True:values is None
+2263: if self._value_defaults: || [1483]sp if=True:self._value_defaults
+2266: if load_stored is not None: || [1486]sp if=True:load_stored is not None
+2268: if self._loads_beside: || [1488]sp if=True:self._loads_beside
+2272: except ItemDecodeError: || [1477]s drop-except:except ItemDecodeError
+2273: raise || [1478]u drop-raise:raise
+2278: key=self.key_values(item) if self.is_table else None, || [1481]s ifexp=True:self.is_table
+2281: if state is not None: || [1493]u if=True:state is not None [1494]u if=False:state is not None
+2282: state.stored = stored || [1495]u drop-set:state.stored = stored
+2283: state.repository = repository || [1496]u drop-set:state.repository = repositor
+2284: return instance || [1497]u return-None:return instance
+## ModelSchema._remade
+2301: if spec.role is None || [1505]sp drop-compif:spec.role is None and spec.t [1506]sp and/or:spec.role is None and spec.t [1507]sp drop-operand:spec.role is None
+2302: and spec.template is None || [1508]sp drop-operand:spec.template is None
+2303: and not spec.set_on_writes || [1509]sp drop-operand:not spec.set_on_writes
+2304: and not spec.from_key || [1510]sp drop-operand:not spec.from_key
+2305: and (_makes_values(spec.codec, set()) or _makes_value(spec)) || [1511]sp drop-operand:_makes_values(spec.codec, se [1517]sp drop-operand:_makes_values(spec.codec, se
+## ModelSchema.unsaved
+2329: elif self._dict_backed: || [1521]sp if=True:self._dict_backed [1522]sp if=False:self._dict_backed
+2333: if given and type(given) is _Encoded: || [1526]sp drop-operand:given
+2343: value, was = get(name), stored.get(other[1]) || [1534]sp num+1:1
+2344: if type(value) is not type(was) or type(value) not in _ATOMS: || [1535]sp if=True:type(value) is not type(was) [1539]sp drop-operand:type(value) not in _ATOMS [1541]sp cmp:type(value) not in _ATOMS
+2353: if encode is kind:  # a list or dict of plain values, stored as it is: != tells all || [1557]sp if=False:encode is kind
+2354: if value == was and kind is type(was): || [1559]sp if=False:value == was and kind is typ [1562]sp drop-operand:kind is type(was) [1564]sp cmp:kind is type(was)
+2355: continue || [1565]sp drop-jump:continue [1566]sp swap-jump:continue
+2356: elif (value is was and kind in _ATOMS) or value is MISSING: || [1568]sp if=False:value is was and kind in _AT [1569]sp and/or:value is was and kind in _AT [1570]sp drop-operand:value is was and kind in _AT [1571]sp drop-operand:value is MISSING [1574]sp drop-operand:kind in _ATOMS [1576]sp cmp:kind in _ATOMS
+2357: continue || [1578]sp drop-jump:continue [1579]sp swap-jump:continue
+2359: encoded = None if value is None else encode(value) || [1582]sp ifexp=False:value is None
+2360: if encoded is was or (not untyped and encoded == was and type(encoded) is type(was)): || [1584]sp if=False:encoded is was or (not untyp [1585]sp and/or:encoded is was or (not untyp [1586]sp drop-operand:encoded is was [1587]sp drop-operand:not untyped and encoded == w [1592]sp drop-operand:type(encoded) is type(was) [1595]sp cmp:type(encoded) is type(was)
+2361: continue || [1596]sp drop-jump:continue
+2362: if item is not None and _is_stored(encoded, was, untyped=untyped): || [1599]sp if=False:item is not None and _is_sto [1601]sp drop-operand:item is not None [1603]sp cmp:item is not None [1604]sp drop-kw:_is_stored(untyped=untyped)
+2363: continue || [1605]sp drop-jump:continue [1606]sp swap-jump:continue
+## ModelSchema.differs
+2376: return name in self._document_names and self._stores_apart(name, value, other) || [1625]sp return-None:return name in self._documen [1626]sp and/or:name in self._document_names [1627]sp drop-operand:name in self._document_names [1628]sp drop-operand:self._stores_apart(name, val [1629]sp cmp:name in self._document_names
+## ModelSchema.reads_alike
+2382: both = was is not MISSING and now is not MISSING || [1630]sp and/or:was is not MISSING and now i [1631]sp drop-operand:was is not MISSING [1632]sp drop-operand:now is not MISSING [1633]sp cmp:was is not MISSING [1634]sp cmp:now is not MISSING
+2383: if was is now or (both and stored_identity(was) == stored_identity(now)): || [1636]sp if=False:was is now or (both and stor [1637]sp and/or:was is now or (both and stor [1638]sp drop-operand:was is now [1639]sp drop-operand:both and stored_identity(was [1642]sp drop-operand:both
+2384: return True || [1645]sp drop-return:return True
+2386: return value is not MISSING and self._is_same(name, value, self._read(name, attribute, other)) || [1649]sp drop-operand:value is not MISSING
+## ModelSchema._is_same
+2392: return name not in self._document_names or not self._stores_apart(name, value, other) || [1658]sp drop-operand:name not in self._document_n
+## ModelSchema._stores_alike
+2397: if encode is None or type(value) is not type(other) or type(value) in _ATOMS or encode is type(value): || [1663]sp if=False:encode is None or type(value [1664]sp and/or:encode is None or type(value [1665]sp drop-operand:encode is None [1666]sp drop-operand:type(value) is not type(othe [1667]sp drop-operand:type(value) in _ATOMS [1668]sp drop-operand:encode is type(value)
+2398: return False || [1673]sp drop-return:return False
+2401: except Exception:  # noqa: BLE001 - codecs raise anything: no value that is stored || [1675]u drop-except:except Exception
+2402: return False || [1676]u drop-return:return False [1677]u bool:False
+## ModelSchema._stores_apart
+2412: if encode is None or value is other: || [1684]s if=False:encode is None or value is o [1685]s and/or:encode is None or value is o [1686]s drop-operand:encode is None [1687]s drop-operand:value is other
+2413: return False || [1690]u drop-return:return False [1691]u bool:False
+2416: return not _is_stored(encoded, encode(other), untyped=True) and _is_stored( || [1699]s drop-operand:_is_stored(encoded, encode(v [1702]s bool:True
+2417: encoded, encode(value), untyped=True || [1704]s bool:True
+2419: except Exception:  # noqa: BLE001 - codecs raise anything: Python's answer stands || [1692]u drop-except:except Exception
+2420: return False || [1693]u drop-return:return False [1694]u bool:False
+## ModelSchema._read
+2428: if _makes_value(spec): || [1713]sp if=False:_makes_value(spec)
+2429: return MISSING || [1714]s return-None:return MISSING [1715]s drop-return:return MISSING
+2431: return empty if empty is not MISSING else spec.initial() if spec.has_default else None || [1719]sp ifexp=False:empty is not MISSING [1720]sp ifexp=True:spec.has_default
+2432: except Exception:  # noqa: BLE001 - codecs and default factories raise anything || [1705]u drop-except:except Exception
+2433: return MISSING || [1706]u return-None:return MISSING [1707]u drop-return:return MISSING
+## ModelSchema._loads_alike
+2451: return eval(f"lambda now, was: {same or True}", {"__builtins__": {}})  # type: ignore[no-any-return]  # noqa:  || [1728]sp return-None:return eval(f'lambda now, wa [1731]sp drop-operand:True
+## ModelSchema._note_loaded
+2466: same = False || [1735]s bool:False
+2468: if not same: || [1737]sp if=True:not same
+2471: name for name in names if _differs(now.get(name, MISSING), values.get(name, MISSING)) || [1739]sp drop-compif:_differs(now.get(name, MISSI
+2473: if beside: || [1740]sp if=True:beside
+## ModelSchema.note_given
+2479: if state is None or state.last is None: || [1747]sp drop-operand:state.last is None
+2481: attributes = None if only is None else {self.fields[name].attribute for name in only} || [1751]sp ifexp=True:only is None
+2482: self.give(instance, self.unsaved(instance, state.last, only=attributes)) || [1754]sp drop-kw:self.unsaved(only=attributes
+## ModelSchema.give
+2487: if state is not None and state.last is not None: || [1755]sp if=True:state is not None and state. [1757]sp and/or:state is not None and state. [1758]sp drop-operand:state is not None [1759]sp drop-operand:state.last is not None
+2489: state.given = (state.last, {**self.gave(state), **values}) if values else state.given || [1763]sp ifexp=True:values
+## ModelSchema._decoded
+2501: if spec is not None: || [1768]s if=True:spec is not None
+2502: read = self._read(spec.name, attribute, {} if value is None else encoded) || [1771]s ifexp=False:value is None
+2503: if read is not MISSING: || [1772]s if=True:read is not MISSING
+## ModelSchema.decode_partial
+2528: if decoder is None: || [1776]sp if=True:decoder is None
+2529: if len(decoders) >= _PARTIAL_DECODERS:  # projections built on the fly: keep a few || [1778]s if=True:len(decoders) >= _PARTIAL_DE [1779]s if=False:len(decoders) >= _PARTIAL_DE [1780]s boundary:len(decoders) >= _PARTIAL_DE
+2530: decoders.clear() || [1781]u drop-call:decoders.clear()
+2535: if values is None: || [1783]sp if=True:values is None
+2538: if load_partial is None: || [1786]sp if=False:load_partial is None
+2539: raise TypeError(f"{self.model.__name__} cannot be read partially") || [1787]u drop-raise:raise TypeError(f'{self.mode
+2545: if self._data_factories: || [1794]sp if=True:self._data_factories
+2550: if spec.name in values and (spec.attribute in read or spec.attribute in item) || [1802]s drop-operand:spec.attribute in read
+2553: if spec.name in values: || [1807]s if=False:spec.name in values
+2554: continue || [1808]s drop-jump:continue
+2556: if spec.attribute in read and factory is not None: || [1814]s drop-operand:factory is not None
+2559: continue  # in field order: the next factories may read it || [1819]s drop-jump:continue
+2564: read_item = item if isinstance(item, dict) else dict(item) || [1822]sp ifexp=True:isinstance(item, dict) [1823]sp ifexp=False:isinstance(item, dict)
+2567: self._note_loaded(instance, values) || [1826]sp drop-call:self._note_loaded(instance, 
+2569: except ItemDecodeError: || [1788]u drop-except:except ItemDecodeError
+2570: raise || [1789]u drop-raise:raise
+2571: except Exception as cause: || [1790]u drop-except:except Exception
+2572: raise ItemDecodeError( || [1791]u drop-raise:raise ItemDecodeError(f'cann
+2575: key=self.key_values(item) if self.is_table else None, || [1792]u ifexp=True:self.is_table [1793]u ifexp=False:self.is_table
+## ModelSchema._partial_values
+2590: if spec.from_key and (attribute not in item or not spec.stored): || [1833]s drop-operand:attribute not in item or not [1836]s drop-operand:not spec.stored [1838]s un-not:not spec.stored
+2593: continue || [1842]s drop-jump:continue
+2612: key = self.key_values(item) if self.is_table else None || [1867]s ifexp=True:self.is_table
+2615: f"{' (see .key)' if key else ''}: " + "; ".join(str(problem) for problem in errors), || [1871]s ifexp=True:key
+2616: model=self.model, || [1869]s drop-kw:ItemDecodeError(model=self.m
+2617: key=key, || [1870]s drop-kw:ItemDecodeError(key=key)
+2619: error.errors = tuple(errors) || [1873]s drop-set:error.errors = tuple(errors)
+## ModelSchema._lacks
+2626: if self.is_table and any(key.template and spec.name in key.template.fields for key in self.key_fields()): || [1879]sp drop-operand:self.is_table [1883]sp drop-operand:spec.name in key.template.fi
+## ModelSchema._key_part
+2640: if not parser.needed(item): || [1888]s if=False:not parser.needed(item)
+2641: continue || [1889]u drop-jump:continue [1890]u swap-jump:continue
+2645: if values[name] != found[name]: || [1902]s if=True:values[name] != found[name]
+2650: continue || [1900]s swap-jump:continue
+## ModelSchema.not_stored
+2661: keys = [key for key in self._key_specs if key.template is not None and spec.name in key.template.fields] || [1908]s drop-compif:key.template is not None and [1909]s and/or:key.template is not None and [1910]s drop-operand:key.template is not None [1911]s drop-operand:spec.name in key.template.fi [1913]s cmp:spec.name in key.template.fi
+2662: some = "not every item has" if spec.stored else "items do not have" || [1914]s ifexp=True:spec.stored [1915]s ifexp=False:spec.stored
+2664: if keys[-1].role == "sort": || [1916]s if=True:keys[-1].role == 'sort'
+## ModelSchema._decoded_values
+2702: if decode is None or raw.__class__ is unchanged: || [1928]s if=False:decode is None or raw.__clas [1929]s and/or:decode is None or raw.__clas [1930]s drop-operand:decode is None [1931]s drop-operand:raw.__class__ is unchanged
+2704: continue || [1935]s drop-jump:continue
+2709: if len(values) < len(self.fields): || [1940]s if=True:len(values) < len(self.field [1942]s boundary:len(values) < len(self.field
+2711: missing_from_key = any(spec.from_key and name not in values for name, spec in self.fields.items()) || [1943]s and/or:spec.from_key and name not i [1944]s drop-operand:spec.from_key [1945]s drop-operand:name not in values
+2712: from_key = self._key_part(item, errors) if missing_from_key else {} || [1947]s ifexp=True:missing_from_key
+2717: if name in from_key:  # otherwise the key's error says it || [1961]s if=False:name in from_key
+2718: values[name] = from_key[name] || [1962]s drop-set:values[name] = from_key[name
+2729: continue || [1974]s drop-jump:continue [1975]s swap-jump:continue
+## ModelSchema.validate
+2742: get = instance.__dict__.get if self._dict_backed else functools.partial(self.adapter.get, instance) || [1981]sp ifexp=True:self._dict_backed [1982]sp ifexp=False:self._dict_backed
+2745: if value is None: || [1984]sp if=False:value is None
+2746: if not optional: || [1986]sp if=False:not optional
+2747: errors.append(FieldError(name, "is required")) || [1987]u drop-call:errors.append(FieldError(nam
+2748: continue || [1988]sp drop-jump:continue [1989]sp swap-jump:continue
+2753: if not errors: || [1993]sp if=True:not errors
+## ModelSchema.key_values
+2772: return {attribute: item[attribute] for attribute in self._key_attributes if attribute in item} || [2004]sp drop-compif:attribute in item
+## ModelSchema.loaded_key
+2792: if state is not None and state.partial: || [2009]s drop-operand:state is not None
+2794: if state is None or not state.loaded or state.stored is None: || [2017]s drop-operand:state is None [2018]s drop-operand:not state.loaded [2019]s drop-operand:state.stored is None
+## ModelSchema.addresses
+2809: if stored_key == expected and all(value.__class__ in _PLAIN_KEY_TYPES for value in stored_key.values()): || [2026]sp if=False:stored_key == expected and a [2029]sp drop-operand:all((value.__class__ in _PLA [2031]sp cmp:value.__class__ in _PLAIN_KE
+2810: return stored_key || [2033]sp drop-return:return stored_key
+2811: if stored_identity(stored_key) == stored_identity(expected): || [2035]s if=False:stored_identity(stored_key) 
+2812: return stored_key || [2037]s drop-return:return stored_key
+2815: except (*_DECODE_ERRORS, ItemDecodeError): || [2038]u drop-except:except *_DECODE_ERRORS [2039]u drop-except:except ItemDecodeError
+2816: return None || [2040]u drop-return:return None
+## ModelSchema._key_from_values
+2823: if value is None: || [2047]sp if=False:value is None
+2826: if encoded is not None: || [2049]sp if=True:encoded is not None
+2828: self.check_prefix(key) || [2052]sp drop-call:self.check_prefix(key)
+## ModelSchema.check_templates
+2865: if spec.attribute in key: || [2061]sp if=True:spec.attribute in key
+## ModelSchema._key_value
+2890: elif spec.attribute in kwargs and spec.attribute != spec.name: || [2081]sp if=False:spec.attribute in kwargs and [2082]sp and/or:spec.attribute in kwargs and [2083]sp drop-operand:spec.attribute in kwargs [2084]sp drop-operand:spec.attribute != spec.name [2085]sp cmp:spec.attribute in kwargs [2086]sp cmp:spec.attribute != spec.name
+2891: used.add(spec.attribute) || [2087]u drop-call:used.add(spec.attribute)
+2893: self._check_template(spec, value) || [2088]u drop-call:self._check_template(spec, v
+2902: if spec.role is not None || [2099]s ifexp=True:spec.role is not None
+2909: elif positional: || [2103]s if=False:positional
+2910: value = positional.pop(0) || [2104]u num+1:0
+2911: self._check_template(spec, value) || [2105]u drop-call:self._check_template(spec, v
+2914: if spec.template is not None and spec.template.fields: || [2110]s drop-operand:spec.template.fields
+## ModelSchema.key_from
+2940: if not kwargs and len(args) == len(self._key_specs): || [2132]sp if=False:not kwargs and len(args) ==  [2134]sp drop-operand:not kwargs [2136]sp un-not:not kwargs
+2945: for spec, value in zip(self._key_specs, args, strict=True) || [2138]sp drop-kw:zip(strict=True) [2139]sp bool:True
+2947: if self._templated_keys: || [2140]sp if=True:self._templated_keys [2141]sp if=False:self._templated_keys
+2948: self.check_templates(key) || [2142]u drop-call:self.check_templates(key)
+2949: self.check_prefix(key) || [2143]sp drop-call:self.check_prefix(key)
+2950: return key || [2145]sp drop-return:return key
+2956: if positional or unexpected: || [2150]sp drop-operand:positional
+2957: extra = [f"{len(positional)} more positional value(s)"] if positional else [] || [2153]s ifexp=False:positional
+2960: self.check_prefix(key) || [2156]sp drop-call:self.check_prefix(key)
+## ModelSchema._key_from_fields
+2970: if paths is None: || [2161]sp if=True:paths is None
+2972: if len(args) == len(paths) and not self._templated_keys: || [2165]sp if=False:len(args) == len(paths) and  [2168]sp drop-operand:not self._templated_keys [2170]sp un-not:not self._templated_keys
+2975: for spec, path, value in zip(self._key_specs, paths, args, strict=True): || [2171]sp drop-kw:zip(strict=True) [2172]sp bool:True
+2976: if type(value) is not KeyValue or value.path is not path: || [2173]sp if=True:type(value) is not KeyValue  [2178]sp cmp:type(value) is not KeyValue
+2980: self.check_prefix(key) || [2183]sp drop-call:self.check_prefix(key)
+2981: return key || [2185]sp drop-return:return key
+## ModelSchema.named_values
+3001: if path.model is not model and not issubclass(model, path.model): || [2196]sp drop-operand:path.model is not model
+## ModelSchema._name_of_path
+3016: if len(path.elements) != 1 or not isinstance(name, str): || [2211]s drop-operand:not isinstance(name, str)
+## ModelSchema.refuse_untyped_key
+3048: if spec is not None || [2240]s drop-compif:spec is not None
+3050: if spec.template is None or not spec.template.is_constant || [2241]s drop-compif:spec.template is None or not
+## key_model
+3104: continue || [2273]s swap-jump:continue
+## _inner_codec
+3124: return codec.inner if isinstance(codec, OptionalCodec) else codec || [2286]sp ifexp=False:isinstance(codec, OptionalCo
+## _number_key
+3131: def _number_key(value: Any, *, plain: bool = True) -> Any: || [2287]sp default:default True -> False in _nu
+3140: if kind is str: || [2289]sp if=False:kind is str
+3141: return value  # the other part of a key that holds a number || [2291]sp drop-return:return value
+3142: if plain and kind is int and -_HASH_MODULUS < value < _HASH_MODULUS: || [2293]sp if=False:plain and kind is int and (- [2299]sp boundary:-_HASH_MODULUS < value < _HA
+3143: return value  # the common case || [2302]sp drop-return:return value
+3144: if kind is bool or not isinstance(value, (int, float, Decimal)): || [2306]s drop-operand:kind is bool
+3152: if plain and "." not in text and -_HASH_MODULUS < (number := int(text)) < _HASH_MODULUS: || [2324]s boundary:-_HASH_MODULUS < (number :=  [2325]s boundary:-_HASH_MODULUS < (number := 
+## _with_separators
+3162: if template is None or not template.separators: || [2333]sp drop-operand:not template.separators
+3167: if not separators: || [2342]sp if=False:not separators
+3168: return fields || [2344]sp drop-return:return fields
+## _value_check
+3190: if spec.validators or spec.separators or any(bound is not None for bound in bounded): || [2349]sp if=True:spec.validators or spec.sepa [2355]sp cmp:bound is not None
+## _is_untyped
+3212: if kind in (OptionalCodec, ListCodec, DictCodec): || [2360]sp if=False:kind in (OptionalCodec, List
+3213: return _is_untyped(codec.inner)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute] || [2362]sp drop-return:return _is_untyped(codec.inn
+3214: return kind is not SetCodec and codec.dynamo_type not in ("S", "N", "B", "BOOL") || [2364]sp and/or:kind is not SetCodec and cod [2365]sp drop-operand:kind is not SetCodec [2366]sp drop-operand:codec.dynamo_type not in ('S
+## _is_whole
+3219: return type(codec.inner if type(codec) is OptionalCodec else codec) in _WHOLE_CODECS || [2369]sp return-None:return type(codec.inner if t [2372]sp ifexp=False:type(codec) is OptionalCodec
+## _plain_container
+3224: codec = codec.inner if type(codec) is OptionalCodec else codec || [2374]sp ifexp=False:type(codec) is OptionalCodec
+3225: if type(codec) is ListCodec and not codec.as_tuple and type(codec.inner) in _WHOLE_CODECS: || [2376]sp if=False:type(codec) is ListCodec and [2379]sp drop-operand:not codec.as_tuple [2382]sp un-not:not codec.as_tuple
+3226: return list || [2384]sp return-None:return list [2385]sp drop-return:return list
+3227: return dict if type(codec) is DictCodec and type(codec.inner) in _WHOLE_CODECS else None || [2386]sp return-None:return dict if type(codec) i [2388]sp ifexp=False:type(codec) is DictCodec and
+## _is_stored
+3236: if encoded == stored and type(encoded) is type(stored) and (not untyped or repr(encoded) == repr(stored)): || [2395]sp if=False:encoded == stored and type(e [2398]sp drop-operand:type(encoded) is type(stored [2401]sp cmp:type(encoded) is type(stored [2402]sp and/or:not untyped or repr(encoded) [2403]sp drop-operand:not untyped [2404]sp drop-operand:repr(encoded) == repr(stored
+3237: return True || [2407]sp drop-return:return True
+3238: return bool(stored_identity(encoded) == stored_identity(stored)) || [2409]sp return-None:return bool(stored_identity(
+## _is_same
+3244: return type(value) is type(other) and bool(value == other) and is_alike(value, other) || [2417]sp drop-operand:type(value) is type(other)
+3245: except Exception:  # noqa: BLE001 - an application's type whose comparison fails || [2411]u drop-except:except Exception
+3246: return False || [2412]u drop-return:return False [2413]u bool:False
+## _differs
+3251: if value is other: || [2423]sp if=False:value is other
+3252: return False || [2424]sp drop-return:return False
+3254: return bool(value != other) or not is_alike(value, other) || [2433]sp drop-operand:not is_alike(value, other)
+3255: except Exception:  # noqa: BLE001 - an application's type whose comparison fails || [2426]u drop-except:except Exception
+3256: return True || [2427]u drop-return:return True [2428]u bool:True
+## is_alike
+3262: if kind is dict and type(other) is dict: || [2438]sp and/or:kind is dict and type(other) [2439]sp drop-operand:kind is dict [2440]sp drop-operand:type(other) is dict
+3264: if kind in (list, tuple) and type(other) in (list, tuple): || [2447]sp and/or:kind in (list, tuple) and ty [2448]sp drop-operand:kind in (list, tuple) [2449]sp drop-operand:type(other) in (list, tuple)
+## _copied
+3271: if type(value) in _ATOMS: || [2459]sp if=False:type(value) in _ATOMS
+3272: return value || [2461]sp drop-return:return value
+3275: except Exception:  # noqa: BLE001 - an application's type that refuses to be copied || [2462]u drop-except:except Exception
+3276: return value || [2463]u return-None:return value [2464]u drop-return:return value
+## _makes_value
+3282: return factory is not None and not any(factory is empty for empty in _EMPTY_FACTORIES) || [2470]sp drop-operand:not any((factory is empty fo
+## _makes_values
+3287: if isinstance(codec, DocumentCodec): || [2475]sp if=False:isinstance(codec, DocumentCo
+3288: if codec.model in seen: || [2476]s if=True:codec.model in seen
+3289: return False || [2479]s bool:False
+3291: return any( || [2481]s return-None:return any((_makes_value(spe [2482]s drop-return:return any((_makes_value(spe
+3292: _makes_value(spec) or _makes_values(spec.codec, seen) for spec in schema_of(codec.model).fields.values() || [2483]s and/or:_makes_value(spec) or _makes [2484]s drop-operand:_makes_value(spec) [2485]s drop-operand:_makes_values(spec.codec, se
+3295: return isinstance(inner, Codec) and _makes_values(inner, seen) || [2486]sp return-None:return isinstance(inner, Cod [2489]sp drop-operand:_makes_values(inner, seen)
+## _shares
+3298: def _shares(codec: Codec[Any], *, decoding: bool = False) -> bool: || [2490]sp default:default False -> True in _sh
+3307: if kind in (OptionalCodec, ListCodec, DictCodec): || [2492]sp if=False:kind in (OptionalCodec, List
+3308: return _shares(codec.inner, decoding=decoding)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute] || [2494]sp drop-return:return _shares(codec.inner,  [2495]sp drop-kw:_shares(decoding=decoding)
+3309: if kind in (AnyCodec, JsonValueCodec): || [2497]sp if=False:kind in (AnyCodec, JsonValue
+3310: if decoding and codec.numbers == "float":  # type: ignore[attr-defined]  # ty: ignore[missing-attribute] || [2499]sp if=False:decoding and codec.numbers =
+3311: return False  # converting the numbers makes new lists, maps and sets || [2504]s drop-return:return False [2505]s bool:False
+3312: return not codec.allowed  # type: ignore[attr-defined]  # ty: ignore[missing-attribute] || [2507]sp drop-return:return not codec.allowed
+3313: return kind not in _UNSHARING and codec.dynamo_type not in ("S", "N", "B", "BOOL") || [2509]sp return-None:return kind not in _UNSHARIN [2510]sp and/or:kind not in _UNSHARING and c [2511]sp drop-operand:kind not in _UNSHARING [2512]sp drop-operand:codec.dynamo_type not in ('S [2513]sp cmp:kind not in _UNSHARING [2514]sp cmp:codec.dynamo_type not in ('S
+## _unshared
+3326: if kind in _SHARED_DEFAULTS: || [2516]sp if=False:kind in _SHARED_DEFAULTS
+3327: return value || [2518]sp drop-return:return value
+3328: if kind is dict:  # what reads give || [2520]sp if=False:kind is dict
+3329: return {key: _unshared(element) for key, element in list(value.items())} || [2522]sp drop-return:return {key: _unshared(eleme
+3330: if kind is list: || [2524]sp if=False:kind is list
+3331: return [_unshared(element) for element in list(value)] || [2526]sp drop-return:return [_unshared(element) f
+3334: if isinstance(value, (list, tuple)): || [2532]s if=False:isinstance(value, (list, tup
+3335: return [_unshared(element) for element in list(value)] || [2533]u return-None:return [_unshared(element) f [2534]u drop-return:return [_unshared(element) f
+3336: if isinstance(value, (set, frozenset)): || [2535]s if=True:isinstance(value, (set, froz
+3338: if isinstance(value, bytearray): || [2539]s if=True:isinstance(value, bytearray) [2540]s if=False:isinstance(value, bytearray)
+3339: return bytes(value) || [2541]u return-None:return bytes(value) [2542]u drop-return:return bytes(value)
+## _encoding
+3346: if not _shares(codec): || [2545]sp if=False:not _shares(codec)
+3347: return encode || [2547]sp drop-return:return encode
+## _encoding.encode_unshared
+3353: except RecursionError: || [2548]t drop-except:except RecursionError
+## _decoding
+3368: inner = codec.inner if type(codec) is OptionalCodec else codec || [2555]sp ifexp=False:type(codec) is OptionalCodec
+3369: if _decodes_unchanged(inner):  # also when optional: None decodes to None || [2557]sp if=False:_decodes_unchanged(inner)
+3370: return (_unshared, None) if _shares(inner) else (None, None) || [2559]sp drop-return:return (_unshared, None) if  [2560]sp ifexp=True:_shares(inner) [2561]sp ifexp=False:_shares(inner)
+3371: if _shares(inner, decoding=True): || [2562]sp if=True:_shares(inner, decoding=True [2564]sp drop-kw:_shares(decoding=True) [2565]sp bool:True
+## _compile_decoder
+3426: if parse_key is not None: || [2571]sp if=True:parse_key is not None
+3428: always = any(not spec.stored for spec in fields) || [2574]s un-not:not spec.stored
+3429: lines.append(f"        parsed = {'parse_key(item)' if always else 'None'}") || [2576]s ifexp=True:always [2577]s ifexp=False:always
+3434: if parse_key is not None and not spec.stored: || [2579]sp if=False:parse_key is not None and (n [2581]sp drop-operand:parse_key is not None [2583]sp cmp:parse_key is not None
+3435: template[spec.name] = MISSING || [2585]s drop-set:template[spec.name] = MISSIN
+3437: continue || [2587]s drop-jump:continue
+3439: if decode is None: || [2591]sp if=False:decode is None
+3440: lines.append(f"            values[{name}] = item[{attribute}]") || [2592]u drop-call:lines.append(f'            v
+3441: elif unchanged is None: || [2593]sp if=True:unchanged is None [2594]sp if=False:unchanged is None
+3451: if parse_key is not None and spec.from_key: || [2603]sp drop-operand:parse_key is not None
+3452: template[spec.name] = MISSING || [2606]s drop-set:template[spec.name] = MISSIN
+3464: if missing is not MISSING: || [2612]sp if=False:missing is not MISSING
+3465: continue  # the template's value || [2613]sp drop-jump:continue
+3476: elif read is not None and spec.attribute not in read: || [2627]sp if=False:read is not None and spec.at [2632]sp cmp:spec.attribute not in read
+3484: function.__qualname__ = f"{model}.values_of" || [2638]sp drop-set:function.__qualname__ = f'{m
+## _missing_value
+3497: if empty is None: || [2641]sp if=False:empty is None
+3498: return None || [2642]sp drop-return:return None
+3499: if empty is not MISSING: || [2643]sp if=True:empty is not MISSING [2644]sp if=False:empty is not MISSING
+3500: return empty if type(empty) is frozenset else MISSING || [2646]sp drop-return:return empty if type(empty)  [2647]sp ifexp=True:type(empty) is frozenset [2648]sp ifexp=False:type(empty) is frozenset
+3501: if spec.default_factory is not None or spec.default is MISSING: || [2649]sp if=True:spec.default_factory is not  [2650]sp if=False:spec.default_factory is not  [2651]sp and/or:spec.default_factory is not  [2652]sp drop-operand:spec.default_factory is not  [2653]sp drop-operand:spec.default is MISSING [2654]sp cmp:spec.default_factory is not  [2655]sp cmp:spec.default is MISSING
+3502: return MISSING || [2657]sp drop-return:return MISSING
+3504: if default.__class__ in _SHARED_DEFAULTS or isinstance(default, enum.Enum): || [2659]sp if=False:default.__class__ in _SHARED [2660]sp and/or:default.__class__ in _SHARED [2661]sp drop-operand:default.__class__ in _SHARED [2662]sp drop-operand:isinstance(default, enum.Enu
+3505: return default || [2665]sp drop-return:return default
+## _KnownValues.get
+3522: if key in self._unknown: || [2670]s if=True:key in self._unknown
+3524: return super().get(key, default) || [2673]s return-None:return super().get(key, defa
+## _KnownValues.__contains__
+3528: if key in self._unknown: || [2674]u if=True:key in self._unknown [2675]u if=False:key in self._unknown
+3529: raise KeyError(key) || [2676]u drop-raise:raise KeyError(key)
+3530: return super().__contains__(key) || [2677]u return-None:return super().__contains__(
+## _build_schema
+3540: for _ in range(4): || [2678]sp num+1:4
+3544: if type(error) is not RuntimeError:  # a RecursionError || [2681]s if=False:type(error) is not RuntimeEr
+3545: raise || [2682]u drop-raise:raise
+## schema_of
+3556: if cached is not None: || [2687]sp if=False:cached is not None
+3557: return cached || [2689]sp drop-return:return cached
+3560: if any(base.__name__ == "BaseModel" and base.__module__.startswith("pydantic") for base in model.__mro__): || [2694]s and/or:base.__name__ == 'BaseModel' [2695]s drop-operand:base.__name__ == 'BaseModel' [2696]s drop-operand:base.__module__.startswith('
+3569: if existing is not None: || [2700]sp if=False:existing is not None
+## bound_repository
+3584: repository = state.repository if state is not None else None || [2708]sp ifexp=True:state is not None
+## checked_condition
+3601: if condition is not None and any(schema.key_parsers for schema in schemas): || [2725]sp drop-operand:any((schema.key_parsers for 
+## refuse_unstored
+3607: def refuse_unstored(names: Collection[str], schemas: Sequence[ModelSchema], *, missing: bool = False) -> None: || [2730]sp default:default False -> True in ref
+3616: if not schema.key_parsers: || [2732]sp if=False:not schema.key_parsers
+3617: continue || [2733]sp drop-jump:continue [2734]sp swap-jump:continue
+3619: if not spec.from_key or spec.attribute not in names or (spec.stored and not missing): || [2740]s drop-operand:spec.stored and (not missing
+3621: held = (other.attributes.get(spec.attribute) for other in schemas if other is not schema) || [2749]s drop-compif:other is not schema
+3622: if not any(other is not None and not other.from_key for other in held): || [2754]s drop-operand:not other.from_key
+## check_keys
+3635: if options.abstract or not any(path._options.get("from_key") for path in paths): || [2761]sp drop-operand:options.abstract
+3637: if hasattr(model, "__dynamoxy_fields__"):  # (pydantic resolved the annotations of its models) || [2765]s if=True:hasattr(model, '__dynamoxy_f
+3639: typing.get_type_hints(model, include_extras=True) || [2770]s drop-kw:typing.get_type_hints(includ [2771]s bool:True
+## resolve_annotations
+3653: except NameError as error: || [2773]s drop-except:except NameError
+## make_field
+3685: if timestamp is not None and not chosen and (given is None or isinstance(given, DateTimeCodec)): || [2794]sp drop-operand:given is None or isinstance(
+3693: if timestamp is not None and datetime_format in ("epoch", "epoch_ms"): || [2816]sp drop-operand:timestamp is not None
+3699: if auto in _SET_ON_WRITES or template is not None: || [2834]sp drop-operand:template is not None
+3701: if _is_any(annotation) and options.get("default", MISSING) is None: || [2839]sp and/or:_is_any(annotation) and opti [2840]sp drop-operand:_is_any(annotation) [2841]sp drop-operand:options.get('default', MISSI
+3711: annotation=annotation, || [2852]sp drop-kw:FieldSpec(annotation=annotat
+3724: gt=options.get("gt"), || [2876]sp drop-kw:Constraints(gt=options.get('
+3731: repr=bool(options.get("repr", True)), || [2864]sp drop-kw:FieldSpec(repr=bool(options. [2883]sp bool:True
+3732: description=options.get("description"), || [2865]sp drop-kw:FieldSpec(description=option
+3733: path=path, || [2866]sp drop-kw:FieldSpec(path=path)
+## _check_timestamp
+3761: codec = resolve_codec(annotation, where=where) || [2907]s drop-kw:resolve_codec(where=where)
+## _reading_numbers
+3778: inner = codec.inner if isinstance(codec, OptionalCodec) else codec || [2914]s ifexp=False:isinstance(codec, OptionalCo
+3779: if not isinstance(inner, DateTimeCodec) or inner.format == stored: || [2916]s if=False:not isinstance(inner, DateTi [2917]s and/or:not isinstance(inner, DateTi [2918]s drop-operand:not isinstance(inner, DateTi [2919]s drop-operand:inner.format == stored
+3780: return codec || [2922]u return-None:return codec [2923]u drop-return:return codec
+3788: return OptionalCodec(reading) if isinstance(codec, OptionalCodec) else reading || [2928]s ifexp=True:isinstance(codec, OptionalCo [2929]s ifexp=False:isinstance(codec, OptionalCo
+## _ttl_codec
+3810: if isinstance(inner, IntCodec): || [2953]s if=True:isinstance(inner, IntCodec)
+3812: raise TypeError(f"{where}: a TTL field must be a datetime or an int (epoch seconds), not {codec.describe()}") || [2957]u drop-raise:raise TypeError(f'{where}: a
+## collect_hooks
+3832: name for klass in reversed(model.__mro__) if klass not in LIBRARY_BASES for name in vars(klass).copy() || [2958]sp drop-compif:klass not in LIBRARY_BASES
+3836: function = value.__func__ if isinstance(value, (classmethod, staticmethod)) else value || [2960]sp ifexp=False:isinstance(value, (classmeth
+## _holds_documents
+3847: return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(in || [2975]sp drop-operand:_holds_documents(inner)
+## unreadable_document
+3850: def unreadable_document(codec: Any, encoded: Any, *, part: bool = False) -> str | None: || [2976]sp default:default False -> True in unr
+3865: except (ValueError, TypeError, ArithmeticError, ValidationError, ItemDecodeError) as error: || [2981]s drop-except:except TypeError [2982]s drop-except:except ArithmeticError [2983]s drop-except:except ValidationError
+3870: problem = str(told) if told is not None else f"it does not read back as {codec.describe()}" || [2991]s ifexp=True:told is not None
+3872: return None || [3004]sp drop-return:return None

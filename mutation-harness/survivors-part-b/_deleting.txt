@@ -1,0 +1,79 @@
+## _Job
+64: others: list[Any] = field(default_factory=list)  # more instances of the same item || [1]u drop-kw:field(default_factory=list)
+66: deleted: bool = False || [2]u bool:False
+## DeleteMany.__init__
+96: elif instance is not None and instance is not known.instance: || [27]s drop-operand:instance is not known.instan
+## DeleteMany.run
+122: worker.cancel() || [44]sp drop-call:worker.cancel()
+123: await asyncio.gather(*workers, return_exceptions=True) || [45]sp drop-call:await asyncio.gather(*worker [46]sp drop-kw:asyncio.gather(return_except [47]sp bool:True
+## DeleteMany._sharers
+137: while self._last and self._stopped is None: || [52]sp and/or:self._last and self._stopped [53]sp drop-operand:self._last [54]sp drop-operand:self._stopped is None
+141: if not any(job.deleted for job in jobs): || [58]t if=False:not any((job.deleted for job
+142: return || [59]t drop-return:return
+## DeleteMany._keep_deleted
+169: if job.deleted and job.state is not None and job.write is not None: || [84]sp drop-operand:job.write is not None
+## DeleteMany._pack
+196: if pack and size > _MAX_OPERATIONS: || [109]sp drop-operand:pack
+## DeleteMany._plan
+207: if job.instance is not None and hooks.has("before_delete", type(job.instance)): || [120]sp drop-operand:hooks.has('before_delete', t
+216: if repository.schema.unique_fields:  # after the hooks, which may write || [128]sp if=True:repository.schema.unique_fie
+222: self._stopped = error || [138]s drop-set:self._stopped = error
+232: continue || [160]s swap-jump:continue
+## DeleteMany._send
+265: while len(pack) > 1 and self._stopped is None: || [191]sp drop-operand:self._stopped is None [192]sp boundary:len(pack) > 1 [193]sp num+1:1
+271: table=repository.table_name, || [212]sp drop-kw:repository.client.call(table
+272: model=repository.model_class, || [213]sp drop-kw:repository.client.call(model
+279: return || [198]s drop-return:return
+280: except DynamoxyError as error:  # an answer, or nothing was sent: nothing was deleted || [199]sp drop-except:except DynamoxyError
+282: return || [201]sp drop-return:return
+286: if not isinstance(error, Exception): || [206]sp if=True:not isinstance(error, Except
+288: self._stop(pack, error) || [209]u drop-call:self._stop(pack, error)
+289: return || [210]u drop-return:return
+294: if self._stopped is not None: || [217]sp if=False:self._stopped is not None
+295: return || [218]u drop-return:return
+## DeleteMany._refused
+314: if id(job) in left: || [224]sp if=False:id(job) in left
+315: continue  # its first reason, its item's, says most || [225]s drop-jump:continue [226]s swap-jump:continue
+318: if earlier is not None and explain[0] == "item" and reason.item is None: || [232]sp drop-operand:explain[0] == 'item' [233]sp drop-operand:reason.item is None
+320: continue || [239]sp drop-jump:continue
+322: job.error = specific if specific is not None else error || [242]sp ifexp=True:specific is not None
+323: if isinstance(specific, UniqueConstraintError): || [245]sp if=False:isinstance(specific, UniqueC
+324: self._last.append(job)  # the guard's owner may be deleted by then || [246]u drop-call:self._last.append(job)
+325: elif not (isinstance(specific, VersionConflictError) and not job.pending): || [251]sp drop-operand:not job.pending
+326: if not job.pending: || [253]sp if=True:not job.pending
+329: if not left: || [257]sp if=True:not left
+331: if not reasons or any(reason.code not in _ITEM_REASONS for reason, *_ in reasons): || [262]s drop-operand:not reasons
+333: return [] || [268]s drop-return:return []
+335: if id(job) not in left: || [269]s if=True:id(job) not in left
+337: job.error = error || [272]s drop-set:job.error = error
+338: if reason.code == "TransactionConflict": || [273]s if=True:reason.code == 'TransactionC
+## DeleteMany._unknown
+360: gone = [job for job, write in _writes(pack) if write.unconditional and job.identity not in found] || [287]s drop-operand:job.identity not in found
+361: unknown = [job for job in pack if job not in gone] || [289]s drop-compif:job not in gone
+364: if unknown: || [293]s if=True:unknown
+366: if gone: || [296]s if=True:gone
+367: repository._emit_settled("delete") || [298]s drop-call:repository._emit_settled('de
+## DeleteMany._alone
+375: if self._stopped is not None: || [301]sp if=False:self._stopped is not None
+376: return || [302]u drop-return:return
+379: if job.write is None: || [321]sp if=True:job.write is None
+387: if isinstance(error, UniqueConstraintError): || [313]sp if=True:isinstance(error, UniqueCons
+391: if not _of_the_item(error): || [318]s if=True:not _of_the_item(error)
+## DeleteMany._stop
+399: if self._stopped is None: || [332]sp if=True:self._stopped is None
+## DeleteMany._written
+410: _end_pending(job.state, job.known, deleted=True) || [338]sp drop-kw:_end_pending(deleted=True) [339]sp bool:True
+## DeleteMany._settled
+420: _end_pending(job.state, job.known, deleted=True) || [344]sp drop-kw:_end_pending(deleted=True) [345]sp bool:True
+421: self._repository._emit_settled("delete") || [346]sp drop-call:self._repository._emit_settl
+422: earlier.puts = job.state.puts || [347]sp drop-set:earlier.puts = job.state.put
+## DeleteMany._applied
+432: if state is not None: || [351]s if=True:state is not None [352]s if=False:state is not None
+433: state.note_write(job.key, state.puts) || [353]s drop-call:state.note_write(job.key, st
+438: continue || [358]sp swap-jump:continue
+## _writes
+449: return [(job, job.write) for job in jobs if job.write is not None] || [366]sp drop-compif:job.write is not None
+## _of_the_item
+454: if isinstance(error, TransactionCanceledError): || [368]s if=False:isinstance(error, Transactio
+455: return all(reason.code in _ITEM_REASONS for reason in cancellation_reasons(error)) || [369]s return-None:return all((reason.code in _ [370]s drop-return:return all((reason.code in _ [371]s cmp:reason.code in _ITEM_REASONS
+456: return isinstance( || [372]s return-None:return isinstance(error, Con

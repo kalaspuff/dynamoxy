@@ -1,0 +1,75 @@
+## 
+44: MAX_COMPARED = 100 || [0]sp num+1:100
+47: _MAX_EXPRESSION = 4096 || [1]sp num+1:4096
+51: ATTEMPTS = 8 || [2]sp num+1:8
+52: _BASE_DELAY = 0.005 || [3]sp num+1:0.005
+53: _MAX_DELAY = 0.2 || [4]sp num+1:0.2
+## Unchanged.__init__
+72: unread: bool = False, || [5]sp default:default False -> True in Unc
+## Unchanged.of
+99: if condition is None:  # most writes || [20]sp if=False:condition is None
+100: return None, () || [22]sp drop-return:return (None, ())
+103: if same is None or mode == "create" or same.written or state is None or state is not same.state: || [30]sp drop-operand:mode == 'create' [31]sp drop-operand:same.written [32]sp drop-operand:state is None [33]sp drop-operand:state is not same.state
+105: if not repository.shares_table(same.edit.repository): || [41]sp if=False:not repository.shares_table(
+106: return None, () || [42]u return-None:return (None, ()) [43]u drop-return:return (None, ())
+## Unchanged.follow
+112: self.unread = True || [47]s drop-set:self.unread = True [48]s bool:True
+## Unchanged.compile
+116: return (same if self.edit.condition is None else and_(same, self.edit.condition)).compile(builder) || [50]sp ifexp=True:self.edit.condition is None
+## Edit.__init__
+136: self.state: ModelState | None = None || [57]sp drop-set:self.state: ModelState | Non
+137: self.item: dict[str, Any] = {} || [58]sp drop-set:self.item: dict[str, Any] = 
+## Edit.run
+163: for attempt in itertools.count(1): || [64]sp num+1:1
+172: if updated_at is not None and repository._elsewhere(self.state): || [77]sp drop-operand:updated_at is not None
+173: with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time || [80]s drop-suppress:with contextlib.suppress(Exc
+183: if not isinstance(error, Exception): || [86]sp if=False:not isinstance(error, Except
+184: raise || [87]sp drop-raise:raise
+185: if self.written or not isinstance(error, DynamoxyError) or not conflicts(error): || [92]sp drop-operand:not isinstance(error, Dynamo
+192: if self.left is None and not (same.planned and repository._stored(instance) is same.before): || [109]sp drop-operand:not (same.planned and reposi
+195: if attempt > 1: || [118]sp if=True:attempt > 1 [119]sp if=False:attempt > 1 [120]sp boundary:attempt > 1 [121]sp num+1:1
+196: await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311 || [122]sp drop-call:await asyncio.sleep(random.u [123]t num+1:0 [124]sp arith:_BASE_DELAY * 2 ** attempt [125]sp num+1:2
+198: if now is None or repository._not_own(now): || [130]sp drop-operand:repository._not_own(now)
+201: transient = isinstance(failure, TransactionConflictError) or "TransactionConflict" in _codes(failure) || [135]sp and/or:isinstance(failure, Transact [136]sp drop-operand:isinstance(failure, Transact [137]sp drop-operand:'TransactionConflict' in _co [138]sp cmp:'TransactionConflict' in _co
+202: if not transient and stored_identity(now) == stored_identity(self.item): || [140]sp if=False:not transient and stored_ide [142]sp drop-operand:not transient [144]sp un-not:not transient
+203: return failure  # the item is the one that was read: a condition of the caller's does not hold || [147]s drop-return:return failure
+205: failure.add_note( || [150]sp drop-call:failure.add_note(f'the item 
+213: raise AssertionError("unreachable") || [153]u drop-raise:raise AssertionError('unreac
+## Edit._note
+219: if same.refused and not same.written: || [158]sp drop-operand:not same.written
+223: self.left = state.stored if mine and state.stored is not same.before and not state.behind else None || [168]sp drop-operand:not state.behind
+224: self.written = same.written or self.left is not None or (mine and bool(state.behind)) || [173]sp drop-operand:same.written [175]sp drop-operand:mine and bool(state.behind) [178]sp drop-operand:mine
+## Edit._read_what_save_wrote
+237: if now is None or self.repository._not_own(now): || [185]s if=False:now is None or self.reposito [188]s drop-operand:self.repository._not_own(now
+238: self.gone = True || [190]s drop-set:self.gone = True [191]s bool:True
+## conflicts
+247: return _codes(error) <= {"TransactionConflict", "ConditionalCheckFailed", "None"} || [199]s boundary:_codes(error) <= {'Transacti
+248: return isinstance(error, (ConditionalCheckFailedError, TransactionConflictError)) and not isinstance( || [203]sp drop-operand:not isinstance(error, (Uniqu
+## _codes
+255: if not isinstance(error, TransactionCanceledError): || [205]sp if=True:not isinstance(error, Transa [206]sp if=False:not isinstance(error, Transa
+256: return set() || [208]sp drop-return:return set()
+## same_value
+268: if type(one) is type(other) and isinstance(one, (str, bytes, bool, int)):  # most values, without a copy || [213]sp if=True:type(one) is type(other) and [214]sp if=False:type(one) is type(other) and [215]sp and/or:type(one) is type(other) and [216]sp drop-operand:type(one) is type(other) [217]sp drop-operand:isinstance(one, (str, bytes, [218]sp cmp:type(one) is type(other)
+269: return one == other || [220]sp drop-return:return one == other
+## differences
+274: schema: ModelSchema, base: Mapping[str, Any], item: Mapping[str, Any], *, keep_updated_at: bool = False || [224]sp default:default False -> True in dif
+285: automatic = {spec.name: spec.attribute for spec in specs if spec and base.get(spec.attribute) is not None} || [238]sp drop-operand:base.get(spec.attribute) is 
+287: left = [name for name in changed if name not in ignored] || [240]sp drop-compif:name not in ignored
+288: if left and automatic: || [241]sp if=True:left and automatic [243]sp and/or:left and automatic [244]sp drop-operand:left [245]sp drop-operand:automatic
+292: if spec.attribute in left || [246]sp drop-compif:spec.attribute in left and s [247]sp and/or:spec.attribute in left and s [248]sp drop-operand:spec.attribute in left
+293: and spec.template is not None || [249]sp drop-operand:spec.template is not None
+294: and not automatic.keys().isdisjoint(spec.template.fields) || [250]sp drop-operand:not automatic.keys().isdisjo
+296: if derived:  # as they would be rendered had the write not changed the version and the time || [254]sp if=True:derived
+302: if spec.attribute in base and same_value(base[spec.attribute], schema.render_template(spec, before)) || [260]s drop-operand:spec.attribute in base
+## encoded
+315: with contextlib.suppress(Exception):  # a value that a template cannot take || [265]sp drop-suppress:with contextlib.suppress(Exc
+319: with contextlib.suppress(Exception):  # codecs raise anything for an invalid value || [267]sp drop-suppress:with contextlib.suppress(Exc
+320: forms[attribute] = None if values.get(name) is None else encode(values[name]) || [270]sp ifexp=False:values.get(name) is None
+## unchanged
+342: for name in [name for name in names if name not in keys][:MAX_COMPARED]: || [273]sp drop-compif:name not in keys
+345: elif stored[name] is None: || [278]sp if=False:stored[name] is None
+346: parts.append(F(name).is_type("NULL")) || [279]s drop-call:parts.append(F(name).is_type
+## render
+359: standalone: bool = True, || [283]sp default:default True -> False in ren
+373: if expression is None and not standalone: || [291]sp if=False:expression is None and (not 
+375: elif expression is not None and len(expression) > _MAX_EXPRESSION: || [303]sp boundary:len(expression) > _MAX_EXPRE

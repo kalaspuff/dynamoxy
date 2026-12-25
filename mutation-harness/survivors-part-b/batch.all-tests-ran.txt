@@ -1,0 +1,36 @@
+## _Write._makes_its_key
+117: if self.kind != "put" or state is None or state.stored is not None or state.puts != self.number: || [28]s drop-operand:self.kind != 'put' [29]s drop-operand:state is None [30]s drop-operand:state.stored is not None
+120: given = {name: self.values[name] for name, held in self.held.items() if held is None and not values.get(name)} || [38]s drop-compif:held is None and (not values [39]s and/or:held is None and (not values [40]s drop-operand:held is None [41]s drop-operand:not values.get(name)
+122: return bool(given) and self.identity == stored_identity(schema._key_from_values({**values, **given})) || [49]s and/or:bool(given) and self.identit [50]s drop-operand:bool(given) [51]s drop-operand:self.identity == stored_iden
+123: except Exception:  # noqa: BLE001 - no key all the same || [44]u drop-except:except Exception
+124: return False || [45]u drop-return:return False [46]u bool:False
+## _Write.doubt
+147: if self.kind == "put" and self.instance is not None and self.is_of_its_instance(): || [88]s if=True:self.kind == 'put' and self. [90]s and/or:self.kind == 'put' and self. [91]s drop-operand:self.kind == 'put' [92]s drop-operand:self.instance is not None [93]s drop-operand:self.is_of_its_instance()
+## _Write.finish
+168: if value is not held and value != held and value is not earlier.get(name, MISSING): || [119]s drop-operand:value is not held [120]s drop-operand:value != held
+## _Write.written
+185: if self.was is not None: || [145]s if=True:self.was is not None
+187: return self.was or self.instance || [152]s drop-operand:self.instance
+## _is_reused
+206: return flushed.item is None or schema.addresses(flushed.item, schema.key_of(instance)) is None || [163]s drop-operand:flushed.item is None
+207: except Exception:  # noqa: BLE001 - without a key yet, which a before_save hook may make || [157]u drop-except:except Exception
+208: return True || [158]u drop-return:return True [159]u bool:True
+## _start_over
+223: if state.stored is not flushed.item or state.behind or not _is_reused(repository, instance, flushed): || [185]s drop-operand:state.behind
+229: if value is not None and value is flushed.values.get(name): || [194]s drop-operand:value is not None
+## _go_on
+239: if state is None or state.stored is not None or _is_reused(repository, instance, state.flushed): || [204]s drop-operand:state is None [205]s drop-operand:state.stored is not None
+241: state.stored = state.flushed.item || [210]s drop-set:state.stored = state.flushed
+243: if schema.adapter.get(instance, name) is None: || [211]s if=True:schema.adapter.get(instance,
+## BatchWriter.delete
+365: if hooks.has("before_delete", resolved): || [276]s if=True:hooks.has('before_delete', r
+367: if hooks.has("after_delete", resolved): || [279]s if=True:hooks.has('after_delete', re
+## BatchWriter.flush
+401: return || [293]s drop-return:return
+## BatchWriter._flush
+431: self._requeue(pending, taken, without=failed if isinstance(error, Exception) else None) || [300]s ifexp=True:isinstance(error, Exception)
+434: return || [316]s drop-return:return
+## BatchWriter._wait_for_earlier
+497: await busy.wait() || [361]t drop-call:await busy.wait()
+## BatchWriter._requeue
+513: if slot != without and self._queued.get(slot) == taken[slot] and slot not in self._pending || [366]s drop-operand:slot not in self._pending

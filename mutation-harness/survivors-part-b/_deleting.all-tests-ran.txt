@@ -1,0 +1,40 @@
+## _Job
+64: others: list[Any] = field(default_factory=list)  # more instances of the same item || [1]u drop-kw:field(default_factory=list)
+66: deleted: bool = False || [2]u bool:False
+## DeleteMany.__init__
+96: elif instance is not None and instance is not known.instance: || [27]s drop-operand:instance is not known.instan
+## DeleteMany._sharers
+141: if not any(job.deleted for job in jobs): || [58]t if=False:not any((job.deleted for job
+142: return || [59]t drop-return:return
+## DeleteMany._plan
+222: self._stopped = error || [138]s drop-set:self._stopped = error
+232: continue || [160]s swap-jump:continue
+## DeleteMany._send
+279: return || [198]s drop-return:return
+288: self._stop(pack, error) || [209]u drop-call:self._stop(pack, error)
+289: return || [210]u drop-return:return
+295: return || [218]u drop-return:return
+## DeleteMany._refused
+315: continue  # its first reason, its item's, says most || [225]s drop-jump:continue [226]s swap-jump:continue
+324: self._last.append(job)  # the guard's owner may be deleted by then || [246]u drop-call:self._last.append(job)
+331: if not reasons or any(reason.code not in _ITEM_REASONS for reason, *_ in reasons): || [262]s drop-operand:not reasons
+333: return [] || [268]s drop-return:return []
+335: if id(job) not in left: || [269]s if=True:id(job) not in left
+337: job.error = error || [272]s drop-set:job.error = error
+338: if reason.code == "TransactionConflict": || [273]s if=True:reason.code == 'TransactionC
+## DeleteMany._unknown
+360: gone = [job for job, write in _writes(pack) if write.unconditional and job.identity not in found] || [287]s drop-operand:job.identity not in found
+361: unknown = [job for job in pack if job not in gone] || [289]s drop-compif:job not in gone
+364: if unknown: || [293]s if=True:unknown
+366: if gone: || [296]s if=True:gone
+367: repository._emit_settled("delete") || [298]s drop-call:repository._emit_settled('de
+## DeleteMany._alone
+376: return || [302]u drop-return:return
+391: if not _of_the_item(error): || [318]s if=True:not _of_the_item(error)
+## DeleteMany._applied
+432: if state is not None: || [351]s if=True:state is not None [352]s if=False:state is not None
+433: state.note_write(job.key, state.puts) || [353]s drop-call:state.note_write(job.key, st
+## _of_the_item
+454: if isinstance(error, TransactionCanceledError): || [368]s if=False:isinstance(error, Transactio
+455: return all(reason.code in _ITEM_REASONS for reason in cancellation_reasons(error)) || [369]s return-None:return all((reason.code in _ [370]s drop-return:return all((reason.code in _ [371]s cmp:reason.code in _ITEM_REASONS
+456: return isinstance( || [372]s return-None:return isinstance(error, Con
