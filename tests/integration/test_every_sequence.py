@@ -4,7 +4,8 @@ Each call is answered, cut after it was applied, or cut before it was sent, and 
 ends each sequence.
 A write may be refused, which loses nothing; what is stored must be what the calls and assignments make.
 The sequences of two are all tried, and with ``HYPOTHESIS_PROFILE=long`` those of three (60,000 for each case, about a
-minute); of a few steps that follow cut calls, those of four and five. Longer ones are drawn at random.
+minute); of a few steps that follow cut calls, those of four and five. Longer ones are drawn, by a fixed seed
+(``tests/draws.py``), and by others in the Fuzz workflow every week.
 Seeded rounds with tasks at once are in ``test_hostile_network.py``.
 """
 
@@ -15,7 +16,6 @@ import collections
 import copy
 import itertools
 import os
-import random
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -23,11 +23,14 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
+from tests.draws import drawn, replay
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 LENGTH = 3 if os.environ.get("HYPOTHESIS_PROFILE") == "long" else 2
+#: How many longer sequences are drawn for each case.
+DRAWN = int(os.environ.get("DYNAMOXY_SEQUENCES", "500" if LENGTH == 2 else "20000"))
 WRITES = {"PutItem", "UpdateItem", "TransactWriteItems"}
 FIELDS = ("clicks", "views", "note", "tags")
 
@@ -94,13 +97,15 @@ STEPS += ["with token~", "in transaction~"]
 CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
 #: Puts of which some arrive and some do not, around a value that is assigned and set back.
 PUTS = ("assign", "set back", "put!", "put-", "set!")
-#: Longer ones that lost a value once.
+#: Longer ones that lost a value once, or that the model of the item had wrong.
 LOST = """\
 set!, put!, assign, put-, set back
 set!, change in place, put!, assign, put-, put-, set back
 set!, save!, assign, put-, change in place, set back, set back in place, put!
 change in place, set!, with token~, save!, assign, put-, set back
-save!, set!, save!, assign, in transaction~, put-, set back, put-"""
+save!, set!, save!, assign, in transaction~, put-, set back, put-
+append-, change in place, put-, in transaction~, set+
+set-, assign, put-, in transaction~, patch note+"""
 
 
 class Cut:
@@ -300,11 +305,12 @@ class Sequence:
         if kind != "refresh":
             self.doubted |= {UPDATES[kind][0]} if kind in UPDATES else set(FIELDS)
         if not answered:
-            if step == "in transaction~":  # it ends those that were cut before it: only the puts still count
+            if step == "in transaction~" and self.model is VersionedSheet:
+                # It ends the updates that were cut before it: only the puts still count. Without a version they may
+                # still arrive, and what was assigned since one of them stays a change (ADR 0066).
                 since = self.since.items()
                 self.since = {name: value for name, value in since if any(put[name] != value for put in self.at_puts)}
-                if self.model is VersionedSheet:  # without a version they may still arrive
-                    self.doubted = set(FIELDS) if self.put else {"views"}
+                self.doubted = set(FIELDS) if self.put else {"views"}
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
         self.note_call(self.shown(), *FIELDS)
@@ -417,17 +423,16 @@ async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model
     await check(model, start, [tuple(steps.split(", ")) for steps in LOST.splitlines()])
 
 
-@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@pytest.mark.timeout(0 if "DYNAMOXY_SEQUENCES" in os.environ else 600 if LENGTH > 2 else 120)
 @STARTS
 @EACH_MODEL
 async def test_no_long_sequence_of_calls_loses_or_repeats_a_change(model: Any, start: str) -> None:
     """Drawn from all of them: the message names the steps, for ``check()``."""
-    draw = random.Random(f"{model.__name__} {start}") if LENGTH == 2 else random.Random()
+    draw = drawn(model.__name__, start)
     cuts = [*CUTS, *(step for step in STEPS if step in ASSIGNMENTS or step in ("put!", "append!", "patch note!"))]
-    sequences = (
-        tuple(draw.choices(draw.choice([STEPS, cuts]), k=draw.randint(4, 8)))
-        for _ in range(500 if LENGTH == 2 else 20_000)
-    )
+    sequences = (tuple(draw.choices(draw.choice([STEPS, cuts]), k=draw.randint(4, 8))) for _ in range(DRAWN))
+    name = "test_no_long_sequence_of_calls_loses_or_repeats_a_change"
+    print("To replay it:", replay(f"'tests/integration/test_every_sequence.py::{name}[{model.__name__}-{start}]'"))
     await check(model, start, sequences)
 
 

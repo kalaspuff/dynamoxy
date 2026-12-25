@@ -25,7 +25,6 @@ import contextlib
 import ctypes
 import gc
 import os
-import random
 import socket
 import statistics
 import sys
@@ -42,6 +41,7 @@ from dynamoxy import testing
 from dynamoxy.expressions import F
 from tests import loops
 from tests.conftest import emulator_client, unique_name
+from tests.draws import drawn
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
 from tests.hostile_workload import (
     BOARDS,
@@ -319,8 +319,9 @@ def test_histories_of_instances_lose_and_repeat_nothing(
             ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
             return result.violations
 
+    chance = drawn(kind.__name__)
     for number in range(5000 if LONG else 60):
-        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        seed, rate = str(chance.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         violations = loops.run_alone(run(seed, rate))
         assert not violations, f"{kind.__name__}(seed={seed!r}, steps=40, rate={rate}): {violations[:3]}"
         capsys.readouterr()  # what dynamoxy logged
@@ -387,8 +388,9 @@ def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.Captu
     """
     ended: collections.Counter[str] = collections.Counter()
 
+    chance = drawn("shared", str(breaks))
     for number in range(10_000 if LONG else 400):
-        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        seed, rate = str(chance.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         steps = (3, 6, 12)[number // 3 % 3]
         violations = loops.run_alone(shared(seed, steps, rate, ended, breaks=breaks))
         assert not violations, f"run_shared(seed={seed!r}, steps={steps}, {rate=}, {breaks=}): {violations[:3]}"
@@ -553,7 +555,7 @@ def test_hours_of_it_leave_nothing_behind(
     """Rounds with outages on the same clients, which must hold and use no more at the end than at the start."""
     end = time.monotonic() + float(os.environ.get("DYNAMOXY_HOSTILE_SECONDS", "1200"))
     started = time.monotonic()
-    chance = random.Random()
+    chance = drawn("hours")
 
     def direct() -> dynamoxy.Client:
         return emulator_client(emulator_endpoint, table_prefix=prefix)

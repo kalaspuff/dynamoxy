@@ -81,6 +81,7 @@ def machine_settings(examples: int) -> settings:
     """``examples`` examples in the normal suite; the profile's (thousands) with ``HYPOTHESIS_PROFILE=long``."""
     return settings(
         max_examples=settings().max_examples if LONG else examples,
+        derandomize=not LONG,  # the same ones each time; the Fuzz workflow draws others
         stateful_step_count=50 if LONG else 25,
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
