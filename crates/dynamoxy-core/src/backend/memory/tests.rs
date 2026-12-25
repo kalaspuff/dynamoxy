@@ -2083,6 +2083,9 @@ async fn fault_handles_count_calls_and_faults_are_checked() {
         pending.iter().map(|handle| handle.fault().clone()).collect::<Vec<_>>(),
         [first.fault().clone(), second.fault().clone()]
     );
+    // A handle is known by its fault, whoever holds it.
+    assert!(pending[0].same_fault(&first) && !pending[0].same_fault(&second));
+    assert!(pending[0].id() == first.id() && first.id() != second.id());
     backend.clear_faults();
     assert!(!first.pending() && !second.pending());
     assert!(backend.get_item(get()).await.is_ok());
@@ -5235,4 +5238,548 @@ async fn loading_writes_every_item_or_none() {
         assert_eq!(code(&error), "ResourceNotFoundException");
         assert_eq!(message(&error), "Requested resource not found: Table: other not found");
     }
+}
+
+#[tokio::test]
+async fn a_table_has_20_global_and_5_local_indexes_at_most() {
+    let backend = MemoryBackend::default();
+    let with = |name: &str, global: usize, local: usize| {
+        let mut input = table_input(name);
+        let (gsi, lsi) = (input.global_secondary_indexes[0].clone(), input.local_secondary_indexes[0].clone());
+        input.global_secondary_indexes =
+            (0..global).map(|at| GlobalSecondaryIndex { index_name: format!("global-{at}"), ..gsi.clone() }).collect();
+        input.local_secondary_indexes =
+            (0..local).map(|at| LocalSecondaryIndex { index_name: format!("local-{at}"), ..lsi.clone() }).collect();
+        input
+    };
+    backend.create_table(with("full", 20, 5)).await.unwrap();
+    for global in [21, 25] {
+        let error = backend.create_table(with("more", global, 1)).await.unwrap_err();
+        assert!(message(&error).contains("GlobalSecondaryIndex count exceeds the per-table limit of 20"), "{error}");
+    }
+    for local in [6, 9] {
+        let error = backend.create_table(with("more", 1, local)).await.unwrap_err();
+        assert!(message(&error).contains("Table has more than 5 LocalSecondaryIndexes"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn names_projections_and_capacity_of_a_new_table_are_checked() {
+    let backend = MemoryBackend::default();
+    let longest = "n".repeat(255);
+    backend.create_table(table_input(&longest)).await.unwrap();
+    backend.create_table(table_input("abc")).await.unwrap();
+    for length in [256, 300] {
+        let error = backend.create_table(table_input(&"n".repeat(length))).await.unwrap_err();
+        assert!(message(&error).contains("Member must have length less than or equal to 255"), "{error}");
+    }
+    let error = backend.create_table(table_input("ab")).await.unwrap_err();
+    assert!(message(&error).contains("Member must have length greater than or equal to 3"), "{error}");
+
+    for (projection_type, attributes, refusal) in [
+        (ProjectionType::Include, vec![], "NonKeyAttributes must be specified when ProjectionType is INCLUDE"),
+        (ProjectionType::All, vec!["a"], "ProjectionType is ALL, but NonKeyAttributes is specified"),
+        (ProjectionType::KeysOnly, vec!["a"], "ProjectionType is KEYS_ONLY, but NonKeyAttributes is specified"),
+    ] {
+        let mut input = table_input("projected");
+        input.global_secondary_indexes[0].projection =
+            Projection { projection_type, non_key_attributes: attributes.into_iter().map(str::to_owned).collect() };
+        let error = backend.create_table(input).await.unwrap_err();
+        assert!(message(&error).contains(refusal), "{error}");
+    }
+
+    let throughput = ProvisionedThroughput { read_capacity_units: 1, write_capacity_units: 1 };
+    let mut input = table_input("on-demand");
+    input.provisioned_throughput = Some(throughput);
+    let error = backend.create_table(input).await.unwrap_err();
+    assert!(message(&error).contains("can be specified when BillingMode is PAY_PER_REQUEST"), "{error}");
+}
+
+#[tokio::test]
+async fn tables_are_listed_in_pages_that_continue_after_a_name() {
+    let backend = MemoryBackend::default();
+    let names = ["aaa", "bbb", "ccc", "ddd"];
+    for name in names {
+        backend.create_table(table_input(name)).await.unwrap();
+    }
+    let page = async |start: Option<&str>, limit: u32| {
+        let input = ListTablesInput { exclusive_start_table_name: start.map(str::to_owned), limit: Some(limit) };
+        let page = backend.list_tables(input).await.unwrap();
+        (page.table_names, page.last_evaluated_table_name)
+    };
+    let all: Vec<String> = names.map(str::to_owned).to_vec();
+    assert_eq!(page(None, 3).await, (all[..3].to_vec(), Some("ccc".into())));
+    assert_eq!(page(Some("bbb"), 1).await, (vec!["ccc".into()], Some("ccc".into())));
+    assert_eq!(page(Some("bbb"), 2).await, (all[2..].to_vec(), None), "no page follows a last one that is full");
+    assert_eq!(page(Some("bbc"), 100).await, (all[2..].to_vec(), None), "the name need not be a table's");
+    assert_eq!(page(Some("ddd"), 100).await, (vec![], None));
+}
+
+#[tokio::test]
+async fn backups_are_listed_by_table_type_time_and_page() {
+    let backend = MemoryBackend::default();
+    create_active(&backend, table_input("items"));
+    create_active(&backend, table_input("other"));
+    let mut made = Vec::new();
+    for name in ["one", "two", "three"] {
+        made.push(backend.create_backup("items", name).await.unwrap());
+        backend.advance_time(60.0);
+    }
+    backend.create_backup("other", "four").await.unwrap();
+    let list = async |input: ListBackupsInput| {
+        let output = backend.list_backups(input).await.unwrap();
+        let names: Vec<String> = output.backups.into_iter().map(|backup| backup.details.backup_name).collect();
+        (names, output.last_evaluated_backup_arn)
+    };
+    let of_items = || ListBackupsInput { table_name: Some("items".into()), ..Default::default() };
+    assert_eq!(list(ListBackupsInput::default()).await.0, ["one", "two", "three", "four"]);
+    assert_eq!(list(of_items()).await, (vec!["one".into(), "two".into(), "three".into()], None));
+    for (backup_type, count) in [
+        (BackupTypeFilter::All, 3),
+        (BackupTypeFilter::User, 3),
+        (BackupTypeFilter::System, 0),
+        (BackupTypeFilter::AwsBackup, 0),
+    ] {
+        assert_eq!(list(ListBackupsInput { backup_type: Some(backup_type), ..of_items() }).await.0.len(), count);
+    }
+    // From a time on, and before one.
+    let at = made[1].backup_creation_date_time;
+    let since = ListBackupsInput { time_range_lower_bound: Some(at), ..of_items() };
+    assert_eq!(list(since).await.0, ["two", "three"]);
+    let until = ListBackupsInput { time_range_upper_bound: Some(at), ..of_items() };
+    assert_eq!(list(until).await.0, ["one"]);
+    // Pages.
+    let (names, next) = list(ListBackupsInput { limit: Some(2), ..of_items() }).await;
+    assert_eq!((names, next.as_deref()), (vec!["one".into(), "two".into()], Some(made[1].backup_arn.as_str())));
+    let rest = ListBackupsInput { exclusive_start_backup_arn: next, limit: Some(1), ..of_items() };
+    assert_eq!(list(rest).await, (vec!["three".into()], None), "no page follows a last one that is full");
+}
+
+#[tokio::test]
+async fn an_index_that_is_added_keeps_the_types_of_the_attributes() {
+    let backend = backend_with_table().await;
+    let add = |rank: ScalarType| UpdateTableInput {
+        table_name: "items".into(),
+        attribute_definitions: vec![definition("rank", rank), definition("sk", ScalarType::N)],
+        global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Create(GlobalSecondaryIndex {
+            index_name: "ranked".into(),
+            key_schema: keys("rank", Some("sk")),
+            ..table_input("items").global_secondary_indexes[0].clone()
+        })],
+        ..Default::default()
+    };
+    let error = backend.update_table(add(ScalarType::S)).await.unwrap_err();
+    assert!(message(&error).contains("Cannot change the type of attribute rank from N to S"), "{error}");
+    backend.update_table(add(ScalarType::N)).await.unwrap();
+    // An index of the table itself is no global one to change.
+    let delete = UpdateTableInput {
+        table_name: "items".into(),
+        global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Delete { index_name: "by_rank".into() }],
+        ..Default::default()
+    };
+    wait_until_active(&backend, "items").await;
+    let error = backend.update_table(delete).await.unwrap_err();
+    assert!(message(&error).contains("Index: by_rank not found"), "{error}");
+}
+
+#[tokio::test]
+async fn a_restore_needs_a_time_and_names_the_ones_there_are() {
+    let backend = backend_with_table().await;
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    let restore = |at: Option<f64>| RestoreTableToPointInTimeInput {
+        source_table_name: "items".into(),
+        target_table_name: "restored".into(),
+        use_latest_restorable_time: false,
+        restore_date_time: at,
+        overrides: RestoreOverrides::default(),
+    };
+    let error = backend.restore_table_to_point_in_time(restore(None)).await.unwrap_err();
+    assert!(message(&error).contains("Either RestoreDateTime or UseLatestRestorableTime must be specified"));
+    let error = backend.restore_table_to_point_in_time(restore(Some(86_400.0))).await.unwrap_err();
+    assert_eq!(code(&error), "InvalidRestoreTimeException");
+    assert!(message(&error).starts_with("RestoreDateTime '1970-01-02T00:00:00Z' must be within"), "{error}");
+}
+
+#[tokio::test]
+async fn transactions_take_100_actions_and_tokens_36_characters_at_most() {
+    let backend = backend_with_table().await;
+    let write = |actions: i64, token: Option<&str>| TransactWriteItemsInput {
+        transact_items: (0..actions)
+            .map(|at| TransactWriteItem::Put {
+                target: TransactTarget { table_name: "items".into(), ..Default::default() },
+                item: item([("pk", s("t")), ("sk", n(at))]),
+            })
+            .collect(),
+        client_request_token: token.map(str::to_owned),
+        ..Default::default()
+    };
+    let read = |actions: i64| TransactGetItemsInput {
+        transact_items: (0..actions)
+            .map(|at| TransactGet {
+                table_name: "items".into(),
+                key: item([("pk", s("t")), ("sk", n(at))]),
+                ..Default::default()
+            })
+            .collect(),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+    };
+    for actions in [0, 101, 150] {
+        let error = backend.transact_write_items(write(actions, None)).await.unwrap_err();
+        assert!(message(&error).contains("less than or equal to 100"), "{actions}: {error}");
+        let error = backend.transact_get_items(read(actions)).await.unwrap_err();
+        assert!(message(&error).contains("less than or equal to 100"), "{actions}: {error}");
+    }
+    backend.transact_write_items(write(100, Some(&"t".repeat(36)))).await.unwrap();
+    let output = backend.transact_get_items(read(100)).await.unwrap();
+    assert_eq!(output.consumed_capacity[0].capacity_units, 200.0, "two units for each item");
+    for token in ["", &"t".repeat(37)] {
+        let error = backend.transact_write_items(write(1, Some(token))).await.unwrap_err();
+        assert_eq!(code(&error), "ValidationException", "{error}");
+        assert!(message(&error).contains("clientRequestToken"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn cleared_tables_forget_the_tokens_of_their_transactions() {
+    let backend = backend_with_table().await;
+    let write = |sort: i64| TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::Put {
+            target: TransactTarget { table_name: "items".into(), ..Default::default() },
+            item: item([("pk", s("t")), ("sk", n(sort))]),
+        }],
+        client_request_token: Some("token".into()),
+        ..Default::default()
+    };
+    backend.transact_write_items(write(1)).await.unwrap();
+    backend.clear();
+    backend.transact_write_items(write(1)).await.unwrap();
+    assert_eq!(backend.items("items").unwrap().len(), 1, "written again, not taken for a repeat");
+    backend.clear();
+    backend.transact_write_items(write(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_injected_error_has_the_status_dynamodb_gives_it() {
+    let backend = backend_with_table().await;
+    for (code, status) in [("InternalServerError", 500), ("ProvisionedThroughputExceededException", 400)] {
+        backend.inject_fault(Fault::new(FaultKind::Error { code: code.into(), message: "injected".into() })).unwrap();
+        let error = backend.describe_table("items").await.unwrap_err();
+        assert_eq!(error.as_service().unwrap().status, Some(status), "{code}");
+    }
+    // The conflict of a table is its action's reason, among those of other tables.
+    create_active(&backend, table_input("other"));
+    let conflict = FaultKind::Error { code: "TransactionConflictException".into(), message: "injected".into() };
+    backend.inject_fault(Fault { table: Some("other".into()), ..Fault::new(conflict) }).unwrap();
+    let put = |table: &str| TransactWriteItem::Put {
+        target: TransactTarget { table_name: table.into(), ..Default::default() },
+        item: item([("pk", s("t")), ("sk", n(1))]),
+    };
+    let input = TransactWriteItemsInput { transact_items: vec![put("items"), put("other")], ..Default::default() };
+    let error = backend.transact_write_items(input).await.unwrap_err();
+    let codes: Vec<&str> =
+        error.as_service().unwrap().cancellation_reasons.iter().map(|reason| reason.code.as_str()).collect();
+    assert_eq!(codes, ["None", "TransactionConflict"]);
+}
+
+#[tokio::test]
+async fn reads_refuse_a_limit_of_0_and_scans_more_than_a_million_segments() {
+    let backend = backend_with_table().await;
+    let limit = "Value '0' at 'limit' failed to satisfy constraint";
+    let input = QueryInput { limit: Some(0), ..query("pk = :p", values(&[(":p", s("a"))])) };
+    assert!(message(&backend.query(input).await.unwrap_err()).contains(limit));
+    let scan = |segment: u32, total: u32| ScanInput {
+        table_name: "items".into(),
+        segment: Some(segment),
+        total_segments: Some(total),
+        ..Default::default()
+    };
+    let error = backend.scan(ScanInput { limit: Some(0), ..scan(0, 1) }).await.unwrap_err();
+    assert!(message(&error).contains(limit), "{error}");
+    for total in [0, 1_000_001, 2_000_000] {
+        let error = backend.scan(scan(0, total)).await.unwrap_err();
+        assert!(message(&error).contains("Member must have value between 1 and 1000000"), "{error}");
+    }
+    backend.scan(scan(999_999, 1_000_000)).await.unwrap();
+}
+
+#[tokio::test]
+async fn keys_have_2048_and_1024_bytes_at_most() {
+    let backend = MemoryBackend::default();
+    let mut input = table_input("keyed");
+    input.attribute_definitions = vec![definition("pk", ScalarType::S), definition("sk", ScalarType::B)];
+    input.key_schema = keys("pk", Some("sk"));
+    input.global_secondary_indexes.clear();
+    input.local_secondary_indexes.clear();
+    create_active(&backend, input);
+    let put = async |partition: usize, sort: usize| {
+        let item = item([("pk", s(&"p".repeat(partition))), ("sk", AttributeValue::B(vec![0; sort]))]);
+        backend.put_item(PutItemInput { table_name: "keyed".into(), item, ..Default::default() }).await
+    };
+    put(2048, 1024).await.unwrap();
+    for (partition, sort, refusal) in [
+        (2049, 1, "Size of hashkey has exceeded the maximum size limit of2048 bytes"),
+        (3000, 1, "Size of hashkey has exceeded the maximum size limit of2048 bytes"),
+        (1, 1025, "Aggregated size of all range keys has exceeded the size limit of 1024 bytes"),
+        (1, 2000, "Aggregated size of all range keys has exceeded the size limit of 1024 bytes"),
+        (1, 0, "empty binary value"),
+    ] {
+        let error = put(partition, sort).await.unwrap_err();
+        assert!(message(&error).contains(refusal), "{partition}, {sort}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_costs_what_its_entry_changes() {
+    let backend = backend_with_table().await;
+    let blob = "x".repeat(1500);
+    let entry = |status: Option<&str>, name: &str, other: i64| {
+        let mut entry = item([("pk", s("a")), ("sk", n(1)), ("name", s(name)), ("other", n(other))]);
+        if let Some(status) = status {
+            entry.insert("status".into(), s(status));
+        }
+        entry
+    };
+    // The index holds its keys and `name`.
+    for (item, units, why) in [
+        (entry(Some("open"), "a", 1), Some(1.0), "an entry is added"),
+        (entry(Some("open"), "a", 2), None, "nothing that the entry holds changes"),
+        (entry(Some("open"), "b", 2), Some(1.0), "the entry changes"),
+        (entry(Some("done"), "b", 2), Some(2.0), "the entry is deleted under a key, and put under another"),
+        (entry(Some("done"), &blob, 2), Some(2.0), "an entry of two units"),
+        (entry(Some("open"), "b", 2), Some(3.0), "two units to delete it and one to put it"),
+        (entry(None, "b", 2), Some(1.0), "the entry is deleted"),
+        (entry(None, "c", 2), None, "there is none"),
+    ] {
+        let input = PutItemInput {
+            table_name: "items".into(),
+            item,
+            return_consumed_capacity: ReturnConsumedCapacity::Indexes,
+            ..Default::default()
+        };
+        let capacity = backend.put_item(input).await.unwrap().consumed_capacity.unwrap();
+        let found = capacity.global_secondary_indexes.get("by_status").map(|index| index.write_capacity_units);
+        assert_eq!(found, units, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn item_collections_are_those_of_tables_with_local_indexes_each_once() {
+    let backend = backend_with_table().await;
+    let mut plain = table_input("plain");
+    plain.local_secondary_indexes.clear();
+    plain.attribute_definitions.retain(|definition| definition.name != "rank");
+    create_active(&backend, plain);
+    let put = |table: &str| PutItemInput {
+        table_name: table.into(),
+        item: item([("pk", s("a")), ("sk", n(1))]),
+        return_item_collection_metrics: true,
+        ..Default::default()
+    };
+    let metrics = backend.put_item(put("items")).await.unwrap().item_collection_metrics.unwrap();
+    assert_eq!(metrics.item_collection_key, item([("pk", s("a"))]));
+    assert_eq!(metrics.size_estimate_range_gb, [0.0, 1.0]);
+    assert_eq!(backend.put_item(put("plain")).await.unwrap().item_collection_metrics, None);
+    let puts = ["a", "a", "b"].iter().enumerate();
+    let input = BatchWriteItemInput {
+        request_items: BTreeMap::from([(
+            "items".into(),
+            puts.map(|(at, pk)| WriteRequest::Put(item([("pk", s(pk)), ("sk", n(at as i64))]))).collect(),
+        )]),
+        return_item_collection_metrics: true,
+        ..Default::default()
+    };
+    let reported = &backend.batch_write_item(input).await.unwrap().item_collection_metrics["items"];
+    let keys: Vec<&AttributeValue> = reported.iter().map(|metrics| &metrics.item_collection_key["pk"]).collect();
+    assert_eq!(keys, [&s("a"), &s("b")]);
+}
+
+#[tokio::test]
+async fn a_token_is_free_again_after_ten_minutes() {
+    let backend = backend_with_table().await;
+    let write = async |sort: i64| {
+        let input = TransactWriteItemsInput {
+            transact_items: vec![TransactWriteItem::Put {
+                target: TransactTarget { table_name: "items".into(), ..Default::default() },
+                item: item([("pk", s("t")), ("sk", n(sort))]),
+            }],
+            client_request_token: Some("token".into()),
+            ..Default::default()
+        };
+        backend.transact_write_items(input).await
+    };
+    write(1).await.unwrap();
+    backend.advance_time(590.0);
+    assert_eq!(code(&write(2).await.unwrap_err()), "IdempotentParameterMismatchException");
+    backend.advance_time(20.0);
+    write(2).await.unwrap();
+    assert_eq!(backend.items("items").unwrap().len(), 2);
+}
+
+/// A table `bytes` whose keys are binary, with an index `by_tag` on a binary attribute.
+async fn backend_with_binary_keys() -> MemoryBackend {
+    let backend = MemoryBackend::default();
+    let mut input = table_input("bytes");
+    input.attribute_definitions = ["pk", "sk", "tag"].map(|name| definition(name, ScalarType::B)).into_iter().collect();
+    input.local_secondary_indexes = vec![];
+    input.global_secondary_indexes[0] = GlobalSecondaryIndex {
+        index_name: "by_tag".into(),
+        key_schema: keys("tag", None),
+        projection: Projection::all(),
+        provisioned_throughput: None,
+        on_demand_throughput: None,
+    };
+    create_active(&backend, input);
+    for sort in [vec![0], vec![1], vec![1, 0], vec![0xff]] {
+        let item = item([("pk", AttributeValue::B(vec![7])), ("sk", AttributeValue::B(sort))]);
+        backend.put_item(PutItemInput { table_name: "bytes".into(), item, ..Default::default() }).await.unwrap();
+    }
+    backend
+}
+
+#[tokio::test]
+async fn binary_sort_keys_are_ordered_by_their_bytes() {
+    let backend = backend_with_binary_keys().await;
+    let read = async |sort: &str, bytes: Vec<u8>| -> Vec<Vec<u8>> {
+        let input = QueryInput {
+            table_name: "bytes".into(),
+            key_condition_expression: Some(format!("pk = :pk AND {sort}")),
+            expression_attribute_values: values(&[
+                (":pk", AttributeValue::B(vec![7])),
+                (":sk", AttributeValue::B(bytes)),
+            ]),
+            scan_index_forward: true,
+            ..Default::default()
+        };
+        let items = backend.query(input).await.unwrap().items;
+        items.iter().filter_map(|item| item["sk"].as_b()).map(<[u8]>::to_vec).collect()
+    };
+    assert_eq!(read("sk > :sk", vec![0]).await, [vec![1], vec![1, 0], vec![0xff]]);
+    assert_eq!(read("sk <= :sk", vec![1]).await, [vec![0], vec![1]]);
+    assert_eq!(read("begins_with(sk, :sk)", vec![1]).await, [vec![1], vec![1, 0]]);
+}
+
+#[tokio::test]
+async fn a_binary_key_has_a_byte_or_more() {
+    let backend = backend_with_binary_keys().await;
+    let bytes = |bytes: &[u8]| AttributeValue::B(bytes.to_vec());
+    let empty = item([("pk", bytes(&[7])), ("sk", bytes(&[]))]);
+    let start = ScanInput { table_name: "bytes".into(), exclusive_start_key: Some(empty), ..Default::default() };
+    let error = message(&backend.scan(start).await.unwrap_err());
+    assert!(error.contains("cannot contain an empty binary value. Key: sk"), "{error}");
+    let put = |tag: AttributeValue| PutItemInput {
+        table_name: "bytes".into(),
+        item: item([("pk", bytes(&[7])), ("sk", bytes(&[2])), ("tag", tag)]),
+        ..Default::default()
+    };
+    let error = message(&backend.put_item(put(bytes(&[]))).await.unwrap_err());
+    assert!(error.contains("empty binary value") && error.contains("tag"), "{error}");
+    backend.put_item(put(bytes(&[0]))).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_time_to_live_is_not_disabled_again() {
+    let backend = backend_with_table().await;
+    let disable = UpdateTimeToLiveInput { table_name: "items".into(), enabled: false, attribute_name: "at".into() };
+    let error = backend.update_time_to_live(disable).await.unwrap_err();
+    assert_eq!((code(&error), message(&error).as_str()), ("ValidationException", "TimeToLive is already disabled"));
+}
+
+#[tokio::test]
+async fn a_table_describes_its_encryption_and_its_stream() {
+    let backend = MemoryBackend::default();
+    let mut input = table_input("items");
+    let encryption = |enabled| SseSpecification { enabled, sse_type: None, kms_master_key_id: Some("arn:key".into()) };
+    input.sse_specification = Some(encryption(true));
+    input.stream_specification = Some(StreamSpecification { enabled: true, view_type: Some(StreamViewType::NewImage) });
+    create_active(&backend, input.clone());
+    let table = backend.describe_table("items").await.unwrap();
+    let described = table.sse_description.unwrap();
+    assert_eq!(
+        (described.status.as_deref(), described.sse_type.as_deref(), described.kms_master_key_arn.as_deref()),
+        (Some("ENABLED"), Some("KMS"), Some("arn:key"))
+    );
+    // The label is the time the stream was enabled, and the end of its ARN.
+    let label = table.latest_stream_label.unwrap();
+    let at: f64 = label.parse().unwrap();
+    assert!((at - table.creation_date_time.unwrap()).abs() < 1.0, "{label}");
+    assert!(table.latest_stream_arn.unwrap().ends_with(&format!("table/items/stream/{label}")));
+    // An AWS owned key, the default, is not described.
+    input.table_name = "plain".into();
+    input.sse_specification = Some(encryption(false));
+    create_active(&backend, input);
+    assert_eq!(backend.describe_table("plain").await.unwrap().sse_description, None);
+}
+
+#[tokio::test]
+async fn a_created_index_has_capacity_when_its_table_is_provisioned() {
+    let backend = MemoryBackend::default();
+    let throughput = Some(ProvisionedThroughput { read_capacity_units: 1, write_capacity_units: 1 });
+    let mut provisioned = table_input("items");
+    provisioned.billing_mode = BillingMode::Provisioned;
+    provisioned.provisioned_throughput = throughput;
+    let error = message(&backend.create_table(provisioned.clone()).await.unwrap_err());
+    assert!(error.contains("ProvisionedThroughput is not specified for index: by_status"), "{error}");
+    provisioned.global_secondary_indexes[0].provisioned_throughput = throughput;
+    backend.create_table(provisioned).await.unwrap();
+    let mut on_demand = table_input("others");
+    on_demand.global_secondary_indexes[0].provisioned_throughput = throughput;
+    let error = message(&backend.create_table(on_demand).await.unwrap_err());
+    assert!(error.contains("should not be specified for index when BillingMode is PAY_PER_REQUEST"), "{error}");
+}
+
+#[tokio::test]
+async fn transactional_reads_cost_two_units_for_each_4_kb() {
+    let backend = backend_with_table().await;
+    let key = item([("pk", s("a")), ("sk", n(1))]);
+    let blob = s(&"x".repeat(5000)); // two units of 4 KB
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("blob", blob)])).await;
+    let target = || TransactTarget { table_name: "items".into(), ..Default::default() };
+    let gets = TransactGetItemsInput {
+        transact_items: vec![TransactGet { table_name: "items".into(), key: key.clone(), ..Default::default() }],
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+    };
+    assert_eq!(backend.transact_get_items(gets).await.unwrap().consumed_capacity[0].capacity_units, 4.0);
+    let update = TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::Update {
+            target: target(),
+            key: key.clone(),
+            update_expression: "REMOVE v".into(),
+        }],
+        client_request_token: Some("again".into()),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    let units = async || {
+        let report = &backend.transact_write_items(update.clone()).await.unwrap().consumed_capacity[0];
+        (report.read_capacity_units, report.write_capacity_units)
+    };
+    assert_eq!(units().await, (0.0, 10.0), "two units for each KB");
+    assert_eq!(units().await, (4.0, 0.0), "a repeat reads the item");
+    let statement = ParameterizedStatement {
+        statement: "SELECT * FROM items WHERE pk = 'a' AND sk = 1".into(),
+        ..Default::default()
+    };
+    let select = ExecuteTransactionInput {
+        transact_statements: vec![statement],
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    assert_eq!(backend.execute_transaction(select).await.unwrap().consumed_capacity[0].capacity_units, 4.0);
+}
+
+#[tokio::test]
+async fn a_cleared_table_has_no_items_to_restore() {
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    put(&backend, item([("pk", s("b")), ("sk", n(1))])).await;
+    backend.clear();
+    let input = RestoreTableToPointInTimeInput {
+        source_table_name: "items".into(),
+        target_table_name: "restored".into(),
+        use_latest_restorable_time: true,
+        restore_date_time: None,
+        overrides: RestoreOverrides::default(),
+    };
+    assert_eq!(backend.restore_table_to_point_in_time(input).await.unwrap().item_count, 0);
 }

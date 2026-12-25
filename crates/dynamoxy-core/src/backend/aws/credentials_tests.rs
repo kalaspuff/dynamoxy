@@ -236,6 +236,21 @@ async fn short_lived_credentials_are_tried_several_times_before_they_expire() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_source_that_fails_for_long_is_asked_more_often_as_the_expiry_comes_near() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    let (keys, _) = use_for(&cache, 58 * MINUTE).await;
+    assert_eq!(keys, [ok(1)]);
+    // A minute apart by now, which would leave one or two tries.
+    source.loads();
+    let (keys, _) = use_for(&cache, 118 * SECOND).await;
+    assert_eq!(keys, [ok(1)]);
+    let loads = source.loads();
+    assert!(loads >= 5, "{loads} in the last two minutes");
+}
+
+#[tokio::test(start_paused = true)]
 async fn calls_that_wait_share_a_load_that_none_of_them_owns() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, 3 * SECOND));
     let calls: Vec<_> = (0..50)

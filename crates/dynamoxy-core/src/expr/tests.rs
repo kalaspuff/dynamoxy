@@ -1,6 +1,6 @@
 use super::parser::MAX_NESTING;
 use super::*;
-use crate::value::{Item, ValueType, item};
+use crate::value::{Item, Number, ValueType, item};
 
 fn names(pairs: &[(&str, &str)]) -> Names {
     pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
@@ -187,6 +187,8 @@ fn key_conditions_are_extracted_and_checked() {
     assert!(check("pk = :lo", &[":lo"]).contains("Condition parameter type does not match schema type"));
     assert!(check("pk = :pk AND begins_with(sk, :p)", &[":pk", ":p"]).contains("does not match schema type"));
     assert!(check("pk < :pk", &[":pk"]).contains("Query key condition not supported"));
+    let error = check("pk = :pk AND attribute_type(sk, :p)", &[":pk", ":p"]);
+    assert!(error.contains("Invalid operator used in KeyConditionExpression: attribute_type"), "{error}");
 }
 
 #[test]
@@ -317,4 +319,107 @@ fn expressions_hold_at_most_300_operators() {
         error,
         "ValidationException: Invalid ConditionExpression: The expression contains too many operators; operator count: 301"
     );
+}
+
+#[test]
+fn functions_and_updates_take_every_type_they_apply_to() {
+    let binaries = |values: &[&[u8]]| AttributeValue::Bs(values.iter().map(|value| value.to_vec()).collect());
+    let numbers = |values: &[i64]| AttributeValue::Ns(values.iter().map(|value| Number::from(*value)).collect());
+    let stored = item([
+        ("b", AttributeValue::B(vec![1, 2, 3])),
+        ("bs", binaries(&[&[1], &[2]])),
+        ("ns", numbers(&[1, 2])),
+        ("l", AttributeValue::L(vec![AttributeValue::n(1), AttributeValue::n(2)])),
+        ("m", AttributeValue::M(item([("a", AttributeValue::n(1)), ("b", AttributeValue::n(2))]))),
+    ]);
+    let holds = |text: &str, value: AttributeValue| holds(text, &values(&[(":v", value)]), &stored);
+    for name in ["bs", "ns", "l", "m"] {
+        assert!(holds(&format!("size({name}) = :v"), AttributeValue::n(2)), "{name}");
+    }
+    assert!(holds("size(b) = :v", AttributeValue::n(3)));
+    assert!(holds("begins_with(b, :v)", AttributeValue::B(vec![1, 2])));
+    assert!(!holds("begins_with(b, :v)", AttributeValue::B(vec![2])));
+    assert!(holds("contains(b, :v)", AttributeValue::B(vec![2, 3])));
+    assert!(!holds("contains(b, :v)", AttributeValue::B(vec![3, 2])));
+    assert!(holds("contains(bs, :v)", AttributeValue::B(vec![2])));
+    assert!(!holds("contains(bs, :v)", AttributeValue::B(vec![3])));
+    assert!(holds("contains(ns, :v)", AttributeValue::n(2)));
+    assert!(!holds("contains(ns, :v)", AttributeValue::n(3)));
+
+    let updated = |text: &str, value: AttributeValue| {
+        let values = values(&[(":v", value)]);
+        let update = parse_update(text, &mut Placeholders::new(&Names::new(), &values)).unwrap();
+        apply_update(&update, &stored).unwrap().get("bs").cloned()
+    };
+    assert_eq!(updated("ADD bs :v", binaries(&[&[2], &[3]])), Some(binaries(&[&[1], &[2], &[3]])));
+    assert_eq!(updated("DELETE bs :v", binaries(&[&[2], &[3]])), Some(binaries(&[&[1]])));
+    assert_eq!(updated("DELETE bs :v", binaries(&[&[1], &[2]])), None, "no set is empty");
+}
+
+#[test]
+fn a_path_has_32_elements_and_an_in_100_operands_at_most() {
+    let path = |elements: usize| format!("attribute_exists(a{})", "[0]".repeat(elements - 1));
+    let checked = |text: &str| condition(text, &Names::new(), &Values::new());
+    assert!(checked(&path(32)).is_ok());
+    for elements in [33, 40] {
+        let error = checked(&path(elements)).unwrap_err().to_string();
+        assert!(error.contains("The document path has too many nesting levels"), "{error}");
+    }
+    let one = values(&[(":v", AttributeValue::n(1))]);
+    let within = |count: usize| condition(&format!("a IN ({})", vec![":v"; count].join(", ")), &Names::new(), &one);
+    assert!(within(100).is_ok());
+    for count in [101, 150] {
+        let error = within(count).unwrap_err().to_string();
+        assert!(error.contains(&format!("too many operands; number of operands: {count}")), "{error}");
+    }
+}
+
+#[test]
+fn key_conditions_name_what_they_do_not_support() {
+    let values = values(&[(":v", AttributeValue::s("x"))]);
+    let refused = |text: &str| {
+        let parsed = condition(text, &Names::new(), &values).unwrap();
+        key_condition(&parsed, ("pk", ValueType::S), Some(("sk", ValueType::S))).unwrap_err().to_string()
+    };
+    for (text, operator) in [
+        ("pk = :v OR sk = :v", "OR"),
+        ("pk = :v AND NOT sk = :v", "NOT"),
+        ("pk = :v AND sk IN (:v)", "IN"),
+        ("pk = :v AND attribute_exists(sk)", "attribute_exists"),
+        ("pk = :v AND attribute_not_exists(sk)", "attribute_not_exists"),
+        ("pk = :v AND contains(sk, :v)", "contains"),
+    ] {
+        let message = format!("ValidationException: Invalid operator used in KeyConditionExpression: {operator}");
+        assert_eq!(refused(text), message, "{text}");
+    }
+    for text in ["(pk = :v AND sk = :v) AND sk = :v", "pk = :v AND (sk = :v AND sk = :v)"] {
+        assert!(refused(text).contains("Conditions can be of length 1 or 2 only"), "{text}");
+    }
+    assert_eq!(refused("pk = :v AND sk.a = :v"), "ValidationException: Query key condition not supported");
+}
+
+#[test]
+fn binary_sort_keys_match_by_prefix() {
+    let begins = |value: &[u8], prefix: &[u8]| {
+        sort_key_matches(
+            &AttributeValue::B(value.to_vec()),
+            &SortKeyCondition::BeginsWith(AttributeValue::B(prefix.to_vec())),
+        )
+    };
+    assert!(begins(&[1, 2, 3], &[1, 2]));
+    assert!(!begins(&[1, 2, 3], &[2]));
+}
+
+#[test]
+fn messages_name_the_operand_and_the_function_they_refuse() {
+    let refused = |text: &str, pairs: &[(&str, AttributeValue)]| {
+        let (names, values) = (Names::new(), values(pairs));
+        let mut placeholders = Placeholders::new(&names, &values);
+        parse_condition(ExpressionKind::Condition, text, &mut placeholders).unwrap_err().to_string()
+    };
+    let one = AttributeValue::n(1);
+    let error = refused("attribute_exists(:one)", &[(":one", one)]);
+    assert!(error.contains("function: attribute_exists, operand type: N"), "{error}");
+    let error = refused("begins_with(:flag, :flag)", &[(":flag", AttributeValue::Bool(true))]);
+    assert!(error.contains("function: begins_with, operand type: BOOL"), "{error}");
 }

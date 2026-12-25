@@ -573,10 +573,79 @@ mod tests {
         assert_eq!(shown, "Environment Keeper");
     }
 
+    #[tokio::test]
+    async fn new_credentials_are_refused_when_they_may_be_somebody_elses() {
+        use AwsCredentialFeature::{CredentialsImds, CredentialsProfile};
+        let of = |marks: &[AwsCredentialFeature], account: Option<&str>| {
+            let mut credentials = Credentials::builder().access_key_id("k").secret_access_key("s").provider_name("t");
+            credentials.set_account_id(account.map(Into::into));
+            let mut credentials = credentials.build();
+            credentials.set_property(marks.to_vec());
+            credentials
+        };
+        let basis = async |config: &str, commands: bool| {
+            let files = Files { config: config.into(), credentials: String::new() };
+            let described = Described::by(&files, &environment(&[]), Some("app")).await;
+            Basis { files, described, now: Environment::now(), commands }
+        };
+        let refusal = |checked: Result<(), LoadFailure>| checked.expect_err("refused").to_string();
+        let role = |name: &str| format!("[profile app]\nrole_arn={name}\nsource_profile=app\n");
+        let service = |port: u16| format!("[profile app]\nec2_metadata_service_endpoint=http://127.0.0.1:{port}\n");
+        let profile = of(&[CredentialsProfile], None);
+
+        // The first credentials say who the client is. The metadata service means nothing to a profile.
+        let keeper = Keeper::default();
+        keeper.check(&profile, basis(&role("one"), true).await).unwrap();
+        keeper.check(&profile, basis(&format!("{}{}", role("one"), &service(1)[14..]), true).await).unwrap();
+        let error = refusal(keeper.check(&profile, basis(&role("two"), true).await));
+        assert!(error.contains("the AWS profile says another identity"), "{error}");
+        let error = refusal(keeper.check(&of(&[CredentialsImds], None), basis(&role("one"), true).await));
+        assert!(error.contains("new ones came from the EC2 instance metadata service"), "{error}");
+        let error = refusal(keeper.check(&of(&[], None), basis(&role("one"), true).await));
+        assert!(error.contains("came from an unknown source"), "{error}");
+
+        // An instance has no profile to say who it is, but may be told of another service.
+        let instance = of(&[CredentialsImds], Some("1"));
+        let keeper = Keeper::default();
+        keeper.check(&instance, basis(&service(1), true).await).unwrap();
+        keeper.check(&instance, basis(&format!("{}role_arn=other\n", service(1)), true).await).unwrap();
+        let error = refusal(keeper.check(&instance, basis(&service(2), true).await));
+        assert!(error.contains("names another instance metadata service"), "{error}");
+        let error = refusal(keeper.check(&of(&[CredentialsImds], Some("2")), basis(&service(1), true).await));
+        assert!(error.contains("of another AWS account"), "{error}");
+
+        // A command must have run in the environment that the client connected in.
+        let command = "[profile app]\ncredential_process=run\n";
+        let error = refusal(Keeper::default().check(&profile, basis(command, false).await));
+        assert!(error.contains("ran in another environment"), "{error}");
+        Keeper::default().check(&profile, basis(command, true).await).unwrap();
+        Keeper::default().check(&profile, basis(&role("one"), false).await).unwrap();
+        let mut changed = basis(command, true).await;
+        changed.now = environment(&[("AWS_PROFILE", "another")]);
+        let error = refusal(Keeper::default().check(&profile, changed));
+        assert!(error.contains("ran in another environment"), "{error}");
+    }
+
+    #[test]
+    fn events_name_the_source_of_credentials() {
+        let source = |mark: AwsCredentialFeature| {
+            let mut credentials = Credentials::new("k", "s", None, None, "test");
+            credentials.set_property(vec![mark]);
+            source_of(&credentials)
+        };
+        assert_eq!(source(AwsCredentialFeature::CredentialsEnvVars), "environment");
+        assert_eq!(source(AwsCredentialFeature::CredentialsProfile), "profile");
+        assert_eq!(source(AwsCredentialFeature::CredentialsProfileStsWebIdToken), "web_identity");
+        assert_eq!(source(AwsCredentialFeature::CredentialsHttp), "container");
+        assert_eq!(source(AwsCredentialFeature::CredentialsImds), "instance");
+        assert_eq!(source_of(&Credentials::new("k", "s", None, None, "test")), "unknown");
+    }
+
     #[test]
     fn a_tilde_is_the_home_directory() {
         let env = Env::from_slice(&[("HOME", "/home/ada")]);
         assert_eq!(in_home("~/.aws/config", &env), Path::new("/home/ada/.aws/config"));
         assert_eq!(in_home("/x/~/config", &env), Path::new("/x/~/config"));
+        assert_eq!(in_home("aws/config", &env), Path::new("aws/config"));
     }
 }

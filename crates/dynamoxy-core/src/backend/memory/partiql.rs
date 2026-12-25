@@ -1014,19 +1014,17 @@ impl Parser<'_> {
 fn set_value(values: Vec<AttributeValue>) -> Result<AttributeValue> {
     let mut strings = Vec::new();
     let mut numbers = Vec::new();
-    let mut binaries = Vec::new();
     for value in values {
         match value {
             AttributeValue::S(text) => strings.push(text),
             AttributeValue::N(number) => numbers.push(number),
-            AttributeValue::B(bytes) => binaries.push(bytes),
+            // No literal is binary, and a parameter is refused before (`PARAMETER_IN_BAG`).
             _ => return Err(invalid("Unsupported type: sets may only contain strings, numbers or binaries")),
         }
     }
-    match (strings.is_empty(), numbers.is_empty(), binaries.is_empty()) {
-        (false, true, true) => Ok(AttributeValue::Ss(strings)),
-        (true, false, true) => Ok(AttributeValue::Ns(numbers)),
-        (true, true, false) => Ok(AttributeValue::Bs(binaries)),
+    match (strings.is_empty(), numbers.is_empty()) {
+        (false, true) => Ok(AttributeValue::Ss(strings)),
+        (true, false) => Ok(AttributeValue::Ns(numbers)),
         _ => Err(invalid("A set must be non-empty and contain values of a single type")),
     }
 }
@@ -1751,11 +1749,8 @@ fn statement_error(error: &Error) -> BatchStatementError {
     let (code, message) = match error {
         Error::Service(service) => {
             let code = match service.code.as_str() {
-                "ConditionalCheckFailedException" => "ConditionalCheckFailed",
                 "DuplicateItemException" => "DuplicateItem",
                 "ResourceNotFoundException" => "ResourceNotFound",
-                "ProvisionedThroughputExceededException" => "ProvisionedThroughputExceeded",
-                "TransactionConflictException" => "TransactionConflict",
                 _ => "ValidationError",
             };
             (code.to_owned(), service.message.clone())

@@ -173,34 +173,10 @@ impl AttributeValue {
         }
     }
 
-    /// The number, if this is an `N` value.
-    pub fn as_n(&self) -> Option<&Number> {
-        match self {
-            Self::N(value) => Some(value),
-            _ => None,
-        }
-    }
-
     /// The bytes, if this is a `B` value.
     pub fn as_b(&self) -> Option<&[u8]> {
         match self {
             Self::B(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// The map, if this is an `M` value.
-    pub fn as_m(&self) -> Option<&Item> {
-        match self {
-            Self::M(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// The list, if this is an `L` value.
-    pub fn as_l(&self) -> Option<&[AttributeValue]> {
-        match self {
-            Self::L(value) => Some(value),
             _ => None,
         }
     }
@@ -412,5 +388,28 @@ mod tests {
         for kind in ValueType::ALL {
             assert_eq!(ValueType::parse(kind.as_str()), Some(kind));
         }
+    }
+
+    #[test]
+    fn documents_nest_32_levels_and_their_names_have_65535_bytes_at_most() {
+        let nested =
+            |levels: usize| (1..levels).fold(AttributeValue::L(vec![]), |inner, _| AttributeValue::L(vec![inner]));
+        assert_eq!(nested(32).validate(), Ok(()));
+        assert!(nested(33).validate().unwrap_err().starts_with("Nesting Levels have exceeded"));
+        let maps = |levels: usize| {
+            (1..levels).fold(AttributeValue::M(Item::new()), |inner, _| AttributeValue::M(item([("m", inner)])))
+        };
+        assert_eq!(maps(32).validate(), Ok(()));
+        assert!(maps(33).validate().is_err());
+        let named = |length: usize| AttributeValue::M(item([("n".repeat(length).as_str(), AttributeValue::Null)]));
+        assert_eq!(named(65_535).validate(), Ok(()));
+        assert!(named(65_536).validate().is_err());
+    }
+
+    #[test]
+    fn sets_of_binaries_are_checked_as_other_sets() {
+        assert_eq!(AttributeValue::Bs(vec![vec![1], vec![2]]).validate(), Ok(()));
+        assert!(AttributeValue::Bs(vec![]).validate().unwrap_err().ends_with("Binary sets should not be empty"));
+        assert!(AttributeValue::Bs(vec![vec![1], vec![1]]).validate().unwrap_err().contains("duplicates"));
     }
 }

@@ -97,4 +97,15 @@ mod tests {
             assert_eq!(size(text), expected, "{text}");
         }
     }
+
+    #[test]
+    fn a_document_counts_3_bytes_and_1_for_each_member() {
+        let member = AttributeValue::s("ab");
+        assert_eq!(value_size(&AttributeValue::L(vec![])), 3);
+        assert_eq!(value_size(&AttributeValue::L(vec![member.clone(), member.clone()])), 3 + 2 * (2 + 1));
+        assert_eq!(value_size(&AttributeValue::M(Item::new())), 3);
+        let map = item([("a", member.clone()), ("name", member)]);
+        assert_eq!(value_size(&AttributeValue::M(map)), 3 + (1 + 2 + 1) + (4 + 2 + 1));
+        assert_eq!(value_size(&AttributeValue::Bs(vec![vec![1, 2], vec![3]])), 3);
+    }
 }

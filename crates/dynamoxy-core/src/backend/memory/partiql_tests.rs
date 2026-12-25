@@ -888,3 +888,219 @@ async fn a_failed_insert_costs_its_item_when_its_batch_wrote() {
     assert_eq!(output.responses[1].error.as_ref().unwrap().code, "DuplicateItem");
     assert_eq!(output.consumed_capacity[0].capacity_units, 4.0, "one unit, and the three of the item");
 }
+
+/// A table `texts` (`pk` S, `sk` S) beside `items`, with four items of the partition `a`.
+async fn backend_with_texts() -> MemoryBackend {
+    let backend = backend().await;
+    let definition = |name: &str| AttributeDefinition { name: name.into(), attribute_type: ScalarType::S };
+    let input = CreateTableInput {
+        table_name: "texts".into(),
+        attribute_definitions: vec![definition("pk"), definition("sk")],
+        key_schema: KeySchema { partition_key: "pk".into(), sort_key: Some("sk".into()) },
+        local_secondary_indexes: vec![],
+        global_secondary_indexes: vec![],
+        billing_mode: BillingMode::PayPerRequest,
+        provisioned_throughput: None,
+        on_demand_throughput: None,
+        stream_specification: None,
+        sse_specification: None,
+        tags: BTreeMap::new(),
+        table_class: None,
+        deletion_protection_enabled: false,
+    };
+    backend.create_table_active(input, None).unwrap();
+    for (sk, v) in [("w", 1), ("x1", 3), ("x2", 5), ("y", 1)] {
+        run(&backend, &format!("INSERT INTO texts VALUE {{'pk': 'a', 'sk': '{sk}', 'v': {v}}}"), vec![]).await.unwrap();
+    }
+    backend
+}
+
+/// The sort keys that a WHERE clause selects from `texts`, or why it is refused.
+async fn texts(backend: &MemoryBackend, condition: &str) -> String {
+    match run(backend, &format!("SELECT sk FROM texts WHERE {condition}"), vec![]).await {
+        Ok(items) => items.iter().filter_map(|item| item["sk"].as_s()).collect::<Vec<_>>().join(" "),
+        Err(message) => message,
+    }
+}
+
+// The clauses of the next four tests were compared with dynoxide-rs 5.0.1, whose answers follow
+// captures of DynamoDB: it answers each the same way.
+
+#[tokio::test]
+async fn prefixes_and_ranges_of_a_sort_key_overlap_where_they_share_a_key() {
+    let backend = backend_with_texts().await;
+    for (other, overlaps) in [
+        ("begins_with(sk, 'x1')", true),
+        ("begins_with(sk, 'y')", false),
+        ("sk = 'x1'", true),
+        ("sk = 'y'", false),
+        ("sk >= 'x1'", true),
+        ("sk > 'x1'", true),
+        ("sk > 'a'", true),
+        ("sk > 'y'", false),
+        ("sk < 'x'", false),
+        ("sk <= 'x'", true),
+        ("sk < 'x1'", true),
+        ("sk BETWEEN 'a' AND 'w'", false),
+        ("sk BETWEEN 'a' AND 'x1'", true),
+        ("sk BETWEEN 'x1' AND 'x2'", true),
+    ] {
+        for either in [format!("begins_with(sk, 'x') OR {other}"), format!("{other} OR begins_with(sk, 'x')")] {
+            let answer = texts(&backend, &format!("pk = 'a' AND ({either})")).await;
+            assert_eq!(answer == OVERLAPPING, overlaps, "{either}: {answer}");
+        }
+    }
+    assert_eq!(texts(&backend, "pk = 'a' AND (begins_with(sk, 'x') OR sk = 'y')").await, "x1 x2 y");
+}
+
+#[tokio::test]
+async fn a_condition_that_reads_no_range_of_keys_overlaps_with_none() {
+    let backend = backend_with_texts().await;
+    for (condition, expected) in [
+        // Whether a key is there, its type and a list it stands in are no ranges of it.
+        ("pk = 'a' AND (sk IS NOT MISSING OR v = 5)", "w x1 x2 y"),
+        ("pk = 'a' AND (sk IS STRING OR v = 5)", "w x1 x2 y"),
+        ("pk = 'a' AND (v IN [sk] OR v = 5)", "x2"),
+        // Nor is a path under it, which a key never has.
+        ("pk = 'a' AND sk.x IN ['w', 'w']", ""),
+        ("pk = 'a' AND begins_with(sk.x, 'x')", ""),
+        // Another partition key than the one named: a scan that filters.
+        ("pk = 'a' AND pk > 'a'", ""),
+        ("sk IN ['x2', 'x2'] OR v = 5", "x2"),
+        ("(sk IN ['x2', 'x2'] OR v = 5) AND NOT pk = v", "x2"),
+        ("pk = name", ""),
+        ("pk = 'a' AND NOT (sk = 'w' OR pk = 'b')", "x1 x2 y"),
+        ("pk = 'a' AND NOT (pk = 'a' AND sk < 'x')", "x1 x2 y"),
+        ("pk = 'a' AND sk <> v", "w x1 x2 y"),
+    ] {
+        assert_eq!(texts(&backend, condition).await, expected, "{condition}");
+    }
+    for condition in [
+        "pk = 'a' AND (sk.x BETWEEN 'x2' AND 'x2' OR sk = 'x1')",
+        "pk = 'a' AND (v > 1 OR (v > 3 OR sk = 'x1'))",
+        "pk = 'a' AND (('a' = pk AND v = 1) OR NOT (pk = 'a'))",
+    ] {
+        assert_eq!(texts(&backend, condition).await, OVERLAPPING, "{condition}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_is_checked_wherever_the_clause_names_it() {
+    let backend = backend_with_texts().await;
+    let filter = |name: &str| {
+        format!("Filter Expression can only contain non-primary key attributes: Primary key attribute: {name}")
+    };
+    let schema = "Key attribute's data type should match its data type in table's schema: Key pk";
+    for (condition, expected) in [
+        ("v = 1 AND pk = 1", schema.to_owned()),
+        ("pk = 1 AND v > 3", schema.to_owned()),
+        ("sk < v AND pk = 1", schema.to_owned()),
+        ("pk = 'a' AND begins_with(sk, name)", filter("sk")),
+        ("pk = 'a' AND NOT (pk = 'a' AND v = 5)", filter("pk")),
+        ("pk = 'a' AND NOT (v > 5 AND pk = 1)", filter("pk")),
+        ("pk = 'a' AND ((sk IS STRING AND NOT contains(sk, 'x')) OR v = 5)", filter("sk")),
+    ] {
+        assert_eq!(texts(&backend, condition).await, expected, "{condition}");
+    }
+    let ordered = "SELECT * FROM items WHERE (pk = 'a' OR pk = 'b') AND sk > 0 ORDER BY pk";
+    assert_eq!(run(&backend, ordered, vec![]).await.unwrap().len(), 3, "each alternative names a partition");
+    let unkeyed = "SELECT * FROM texts WHERE pk = 'a' OR sk.x IN ['w'] ORDER BY sk";
+    assert!(refused(&backend, unkeyed).await.contains("at least one non-optional hash key condition"));
+}
+
+#[tokio::test]
+async fn a_batch_and_a_transaction_check_the_ranges_before_the_key() {
+    let backend = backend_with_texts().await;
+    for (condition, expected) in [
+        ("pk = 'a' AND (sk = 'w' OR v = 3)", OVERLAPPING.to_owned()),
+        // Neither a condition on another attribute nor a list of a scan is a range.
+        ("sk IN ['w', 'w']", UNKEYED.to_owned()),
+        ("pk = 'a' AND v = 1", UNKEYED.to_owned()),
+        ("pk = 'a' AND (sk IS STRING OR v = 3)", UNKEYED.to_owned()),
+        ("pk = 'a' AND (NOT sk = 'w' OR v > 1)", UNKEYED.to_owned()),
+        ("pk = 'a' AND sk.x = 'w'", UNKEYED.to_owned()),
+    ] {
+        let text = format!("SELECT * FROM texts WHERE {condition}");
+        let (code, error, _) = batch_error(&backend, &text).await;
+        assert!(code == "ValidationError" && error.ends_with(&expected), "{condition}: {error}");
+        let error = message(&transaction(&backend, &[&text]).await);
+        assert!(error.ends_with(&expected), "{condition}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn limit_counts_what_a_key_condition_reads() {
+    let backend = backend_with_texts().await;
+    let first = async |condition: &str| {
+        let input = ExecuteStatementInput {
+            statement: format!("SELECT sk FROM texts WHERE {condition}"),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let output = backend.execute_statement(input).await.unwrap();
+        (output.items.first().and_then(|item| item["sk"].as_s().map(str::to_owned)), output.next_token.is_some())
+    };
+    // The first key with the prefix, not the first of the partition, in either order of the operands.
+    assert_eq!(first("pk = 'a' AND begins_with(sk, 'x')").await, (Some("x1".into()), true));
+    assert_eq!(first("'a' = pk AND 'x2' = sk").await, (Some("x2".into()), false));
+    assert_eq!(first("'a' = pk AND 'x1' <= sk").await, (Some("x1".into()), true));
+    // A path under a key gives no range: the partition's first item is read, and filtered.
+    assert_eq!(first("pk = 'a' AND sk.x = 'w'").await, (None, true));
+    assert_eq!(first("pk = 'a' AND 'w' = sk.x").await, (None, true));
+}
+
+#[tokio::test]
+async fn a_statement_may_have_8192_characters_on_several_lines() {
+    let backend = backend().await;
+    let statement = |length: usize| {
+        let mut text = "SELECT * FROM items\nWHERE pk = 'a' AND sk = 1".to_owned();
+        text.push_str(&" ".repeat(length - text.len()));
+        text
+    };
+    assert_eq!(run(&backend, &statement(8192), vec![]).await.unwrap().len(), 1);
+    assert!(refused(&backend, &statement(8193)).await.contains("less than or equal to 8192"));
+    // The place of an error counts the lines, and the characters of its own line.
+    let error = refused(&backend, "INSERT INTO items VALUE\n{'sk': 1,\n  \"pk\": 'q'}").await;
+    assert!(error.contains("3:3:4"), "{error}");
+}
+
+#[tokio::test]
+async fn an_insert_with_a_key_of_another_type_is_refused() {
+    let backend = backend().await;
+    let insert = "INSERT INTO items VALUE {'pk': 1, 'sk': 1}";
+    let schema = "Key attribute's data type should match its data type in table's schema: Key pk";
+    assert_eq!(refused(&backend, insert).await, schema);
+    assert_eq!(batch_error(&backend, insert).await.1, schema);
+    let error = transaction(&backend, &[insert]).await;
+    let reasons = reasons(&error);
+    assert_eq!(reasons[0].0, "ValidationError");
+    assert!(reasons[0].1.contains("Type mismatch for key pk expected: S actual: N"), "{reasons:?}");
+}
+
+#[test]
+fn the_effect_of_a_statement_says_whether_it_may_be_sent_again() {
+    use super::partiql::{Effect, effect};
+    let resendable = |returns_old, delete, removes| Effect::Resendable { returns_old, delete, removes };
+    let update = |change: &str| format!("UPDATE items {change} WHERE pk = 'a' AND sk = 1 RETURNING MODIFIED OLD *");
+    for (statement, expected) in [
+        ("SELECT * FROM items".to_owned(), Effect::Read),
+        ("select a surprise from items".to_owned(), Effect::Read),
+        ("MERGE INTO items".to_owned(), Effect::Once),
+        ("INSERT INTO items VALUE {'pk': 'a'}".to_owned(), resendable(false, false, false)),
+        ("DELETE FROM items WHERE pk = 'a' AND sk = 1".to_owned(), resendable(false, true, false)),
+        // A second attempt finds nothing left of what the first removed, unless it also sets.
+        (update("REMOVE v"), resendable(true, false, true)),
+        (update("SET v = 1 REMOVE w"), resendable(true, false, false)),
+        (update("SET tags = set_add(tags, <<'x'>>) REMOVE w"), resendable(true, false, false)),
+        (update("REMOVE v").replace("MODIFIED", "ALL"), resendable(true, false, false)),
+        (update("REMOVE v").replace("RETURNING MODIFIED OLD *", ""), resendable(false, false, false)),
+        // Twice adds twice.
+        (update("SET v = v + 1"), Effect::Once),
+        (update("REMOVE l[0]"), Effect::Once),
+        (update("SET v = if_not_exists(v, 0) + 1"), Effect::Once),
+        (update("SET l = list_append(if_not_exists(l, []), [1])"), Effect::Once),
+        (update("SET v = if_not_exists(w, 0) + 1"), resendable(true, false, false)),
+    ] {
+        assert_eq!(effect(&statement, &[]), expected, "{statement}");
+    }
+}

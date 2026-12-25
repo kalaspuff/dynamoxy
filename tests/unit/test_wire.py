@@ -163,6 +163,20 @@ def test_values_nest_at_most_32_levels_deep() -> None:
         dynamoxy.from_wire({"v": wire_nested(32)})
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda value: [value], lambda value: (value,), lambda value: {"k": value}, lambda value: UserDict(k=value)],
+    ids=["list", "tuple", "dict", "mapping"],
+)
+def test_every_container_counts_as_one_level(wrap: Callable[[Any], Any]) -> None:
+    fits, deeper = nested(31, wrap=wrap), nested(32, wrap=wrap)
+    assert _core.value_from_wire(_core.value_to_wire(fits)) is not None
+    _core.item_size({"v": fits})
+    for refuse in (_core.value_to_wire, lambda value: _core.item_size({"v": value})):
+        with pytest.raises(dynamoxy.ValidationError, match="Nesting Levels have exceeded supported limits"):
+            refuse(deeper)
+
+
 def test_deep_and_cyclic_values_raise_instead_of_crashing() -> None:
     # The conversions stop at DynamoDB's limit: deeper values used to exhaust the stack.
     cyclic: dict[str, Any] = {"pk": "a"}
@@ -204,6 +218,7 @@ def test_base64_binary_for_json() -> None:
         ({"B": "===="}, "base64"),
         ({"B": "A==="}, "base64"),
         ({"B": "AA==AAAA"}, "base64"),
+        ({"B": "AA=A"}, "base64"),
         ({"NULL": False}, "Null attribute value types must have the value of true"),
         ({"NULL": 1}, "Null attribute value types must have the value of true"),
         ({"SS": []}, "An string set  may not be empty"),

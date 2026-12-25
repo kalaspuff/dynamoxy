@@ -804,6 +804,8 @@ async def partiql_rules(probe: Probe) -> None:
         await ask(f"reserved_{word}_selected", f"SELECT {word} FROM {here} WHERE pk = 'a'")
         await ask(f"reserved_{word}_compared", f"SELECT * FROM {here} WHERE pk = 'a' AND {word} = 1")
         await ask(f"reserved_{word}_set", f"UPDATE {here} SET {word} = 1 WHERE pk = 'a' AND sk = '1'")
+    # A key as a bound of BETWEEN: whether it gives the read a range, which overlaps with every other.
+    await ask("key_as_bound", f"SELECT * FROM {here} WHERE pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)")
     await ask("in_none", f"SELECT * FROM {here} WHERE pk = 'a' AND n IN []")
     many = ", ".join(f"'k{number}'" for number in range(51))
     await ask("in_51_partitions", f"SELECT * FROM {here} WHERE pk IN [{many}]")
@@ -846,6 +848,24 @@ async def partiql_rules(probe: Probe) -> None:
             "transact_write_items", "TransactWriteItems", transact_items=[put], return_consumed_capacity="TOTAL"
         )
         await probe.fact(fact, written, units)
+    # What a condition check costs, of an item of 20 KB.
+    await probe.call("put_item", "PutItem", table_name=name, item={"pk": "s", "sk": "2", "z": "z" * 20_000})
+    check = {
+        "kind": "condition_check",
+        "table_name": name,
+        "key": {"pk": "s", "sk": "2"},
+        "condition_expression": "attribute_exists(pk)",
+    }
+    await probe.fact(
+        "units_condition_check",
+        probe.call(
+            "transact_write_items", "TransactWriteItems", transact_items=[check], return_consumed_capacity="TOTAL"
+        ),
+        lambda output: [
+            [entry["capacity_units"], entry["read_capacity_units"], entry["write_capacity_units"]]
+            for entry in output["consumed_capacity"]
+        ],
+    )
     # Two mistakes in one PutItem: an item over 400 KB, and redundant parentheses (#506).
     await probe.fact(
         "put_two_mistakes",

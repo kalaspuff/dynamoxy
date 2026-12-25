@@ -584,6 +584,7 @@ either answer until then:
   parentheses, MiniStack the size (`put_two_mistakes`);
 - what a transaction costs that makes an item with a local index entry smaller: 41 units in the in-memory backend and 60 in MiniStack and
   dynoxide-rs for one of 20 KB (`units_grown`, `units_shrunk`);
+- what a transaction's `ConditionCheck` costs: two read units for each 4 KB in the in-memory backend (`units_condition_check`);
 - which item collections a transaction reports: the in-memory backend each one that it writes to, once, also of a delete that finds no
   item, and none of a `ConditionCheck` (`collections_*`);
 - an empty string as a key in the `WHERE` clause of a PartiQL `UPDATE` or `DELETE`, alone, in a batch and in a transaction: refused in the in-memory backend, no
@@ -597,6 +598,8 @@ either answer until then:
   (`token_*`);
 - whether `pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')` runs, as in the in-memory backend and dynoxide-rs, or is refused, as beside `pk = 'a'` and
   in MiniStack (`negated_key_*`);
+- whether `pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)` runs, as in MiniStack and dynoxide-rs, or its `BETWEEN` counts as a range of keys that overlaps, as in the
+  in-memory backend (`key_as_bound`);
 - which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`);
 - which reserved words need quotes outside a path (`SELECT size`, `WHERE size = 1`, `SET size = 1`, `ORDER BY`). The in-memory backend refuses only the words of
   a statement, in the `WHERE` clause (`reserved_*`);

@@ -481,7 +481,61 @@ fn shortened(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use aws_sdk_dynamodb::error::ErrorMetadata;
+
     use super::*;
+
+    #[test]
+    fn a_refusal_is_quoted_only_when_its_text_holds_no_secret() {
+        let explained = |service, status, code: &str, text: &str| {
+            let metadata = ErrorMetadata::builder().code(code).message(text).build();
+            let error = CredentialsError::provider_error(AssumeRoleError::generic(metadata));
+            let asked = Asked { service, host: "sts".into(), answer: Answer::Status(status), renews: false };
+            let failure = explain(&error, Some(&asked), false);
+            (failure.message, failure.transient)
+        };
+        let (message, transient) = explained(Service::Sts, 403, "AccessDenied", "User: ada may not assume it");
+        assert!(message.ends_with("answered 403 AccessDenied: User: ada may not assume it"), "{message}");
+        assert!(!transient, "it will refuse the next load too");
+        // The text of a signature error is the request, with its session token.
+        let quoted = "The canonical string should have been x-amz-security-token:hidden";
+        let (message, transient) = explained(Service::Sts, 403, "SignatureDoesNotMatch", quoted);
+        assert!(message.ends_with("answered 403 SignatureDoesNotMatch"), "{message}");
+        assert!(!transient);
+        assert!(explained(Service::Sts, 403, "ExpiredToken", "").0.ends_with("answered 403 ExpiredToken"));
+        // A service that is busy may answer the next load, whatever its status.
+        for (service, status, code) in [
+            (Service::Sts, 400, "Throttling"),
+            (Service::Sts, 400, "IDPCommunicationError"),
+            (Service::Sso, 400, "TooManyRequestsException"),
+            (Service::Sso, 500, "InternalFailure"),
+        ] {
+            let (message, transient) = explained(service, status, code, "");
+            assert!(transient && !message.contains("aws sso login"), "{message}");
+        }
+        let (message, transient) = explained(Service::Sso, 401, "UnauthorizedException", "Session token not found");
+        assert!(message.ends_with("(the SSO session may have ended: run `aws sso login`)") && !transient, "{message}");
+        assert!(!explained(Service::Sts, 401, "Unauthorized", "").0.contains("aws sso login"));
+    }
+
+    #[test]
+    fn addresses_of_this_host_and_of_metadata_services_need_no_proxy() {
+        for uri in [
+            "http://127.0.0.1:8080/token",
+            "http://localhost/x",
+            "http://169.254.169.254/latest/",
+            "http://169.254.170.2/v2",
+            "http://[::1]:80/x",
+            "http://[fd00:ec2::254]/latest/",
+            "http://[fd00:ec2::23]/v1/credentials",
+        ] {
+            assert!(is_local(uri), "{uri}");
+        }
+        for uri in ["https://sts.amazonaws.com/", "http://10.0.0.1/", "http://[fd00:ec2::1]/", "http://[2001:db8::1]/"]
+        {
+            assert!(!is_local(uri), "{uri}");
+        }
+    }
 
     #[test]
     fn only_a_refused_token_is_blamed_on_the_service_that_did_not_renew_it() {

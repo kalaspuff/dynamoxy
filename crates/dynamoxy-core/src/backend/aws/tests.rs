@@ -693,6 +693,15 @@ async fn tables() {
     let (backend, canned) = answering(json!({"Table": table_json()})).await;
     assert_eq!(backend.describe_table("t").await.unwrap(), table());
     assert_sent(&canned, "DescribeTable", json!({"TableName": "t"}));
+    // DynamoDB reports 0 and 0 units for a table and an index that are billed on demand.
+    let mut answer = table_json();
+    let none = json!({"ReadCapacityUnits": 0, "WriteCapacityUnits": 0});
+    answer["ProvisionedThroughput"] = none.clone();
+    answer["GlobalSecondaryIndexes"][0]["ProvisionedThroughput"] = none;
+    let (backend, _canned) = answering(json!({"Table": answer})).await;
+    let described = backend.describe_table("t").await.unwrap();
+    assert_eq!(described.provisioned_throughput, None);
+    assert_eq!(described.global_secondary_indexes[0].provisioned_throughput, None);
     let (backend, canned) = answering(json!({"TableDescription": table_json()})).await;
     assert_eq!(backend.delete_table("t").await.unwrap(), table());
     assert_sent(&canned, "DeleteTable", json!({"TableName": "t"}));
