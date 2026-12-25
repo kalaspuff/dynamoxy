@@ -875,6 +875,8 @@ class ModelState:
         puts: How many times a batch writer queued a put of the instance.
         newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
             (the key of one it deleted). A flush would undo it with one of those puts.
+        put_at: The call (``calls``) of the last answered put that checked no version. With a version, an earlier one
+            that is answered after it does not take the instance back to its item.
         flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
@@ -894,6 +896,7 @@ class ModelState:
     read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
     loose: list[Any] | None = None  # as reads
+    put_at: int = 0  # as reads
 
     @property
     def loaded(self) -> bool:

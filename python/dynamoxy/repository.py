@@ -574,6 +574,8 @@ class _WritePlan:
         self.patch: tuple[dict[str, Any], Condition | None] | None = None
         # A cut update that a later answer of its instance did not find: its request may still arrive.
         self.late: bool = False
+        # Whether a call that asks for the same was told that it was applied: the next such call is another write.
+        self.told: bool = False
         # The earlier writes of its instance that its call found stored, and on whose item it is made.
         self.found: tuple[_WritePlan, ...] = ()
         # The write id of the item that the commit of an update left, as its instance may hold another task's.
@@ -1171,7 +1173,8 @@ class Repository[M]:
         whether this call wrote it, as in :meth:`_assign_written`.
 
         Tasks that share an instance get their answers in any order. With a version, the instance takes the item with
-        its version whole, and the changes go on top when it follows from the item that they were made on. Without one,
+        its version whole, unless it holds a newer one (:meth:`_holds_newer`), and the changes go on top when it follows
+        from the item that they were made on. Without one,
         an answer that comes after that of another write is taken as it is when it holds what changed in the
         instance since this write was called: then it is the newer item. Otherwise the instance takes over what this
         update set, and keeps the rest. When both changed one attribute, nothing tells which value is the later one:
@@ -1188,6 +1191,9 @@ class Repository[M]:
         #: Changes that are not of this item: another writer changed the same fields, for one.
         behind = state.is_astray and bool(kept)
         if schema.version_field is not None:
+            if self._holds_newer(instance, basis, item):
+                self._end_changes(instance, basis)
+                return
             # A write with a token that was made before checks nothing, and another writer may have written the item
             # until a transaction's was read: then it holds another version than the one that this write stored.
             version = item.get(schema.version_field.attribute)
@@ -1243,6 +1249,29 @@ class Repository[M]:
             schema.adapter.set(instance, name, value)
         if behind and not kept.keys().isdisjoint(schema.unsaved(instance, item, state.gave())):
             self._fall_behind(instance, astray=True)
+
+    def _holds_newer(self, instance: M, basis: _Basis, item: Mapping[str, Any]) -> bool:
+        """Whether ``instance`` was given an item since that is newer than the ``item`` that a write of it left.
+
+        The write checked its version: its item came right after the one that the instance held then, or right after
+        that of a cut write which had checked that one. So any other item, which a ``put()`` stored or a read showed,
+        came after them all. If the instance took this one back, its next ``put()``, which checks nothing, would undo
+        the newer one.
+        """
+        state, field = self.schema.state(instance), self.schema.version_field
+        if field is None or state is None or not basis.checked:
+            return False
+        version = item.get(field.attribute)
+        chain = [basis, *basis.settled]
+        for one in basis.settled:  # which name none that a put was made on
+            chain += one.settled
+        if version is None or basis.left != version or not all(one.checked and one.base is basis.base for one in chain):
+            return False
+        if state.behind and state.fell is not basis.fell:
+            return True  # a later write was applied and not read
+        now = (state.last or {}).get(field.attribute)
+        known = ((basis.base or {}).get(field.attribute), *(one.left for one in chain))
+        return now is not None and now not in known
 
     def _contradicted(
         self, instance: M, names: Iterable[str], item: dict[str, Any], bases: Iterable[_Basis] = ()
@@ -2025,6 +2054,13 @@ class Repository[M]:
         """
         schema = self.schema
         state = schema.state(instance)
+        if basis is not None and state is not None and schema.version_field is not None and item is not None:
+            # When another put gave the instance its item meanwhile, one that was called earlier does not take it back.
+            older = self._holds_newer(instance, basis, item) if basis.checked else basis.at < state.put_at
+            if older and state.reads is basis.reads and state.last is not basis.base:
+                return
+            if not basis.checked:
+                state.put_at = basis.at
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
         if view is not None and basis is not None and state is not None:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
@@ -2258,7 +2294,7 @@ class Repository[M]:
             return write
         item, changes, expected = prepared
         if schema.version_field is not None:
-            basis.left = item.get(schema.version_field.attribute)
+            basis.checked, basis.left = mode == "save" and bool(expected), item.get(schema.version_field.attribute)
         key = schema.key_values(item)
         loaded = self._stored(source)
         assert schema.partition_key is not None
@@ -2897,12 +2933,14 @@ class Repository[M]:
         del instance
         state.note_write(earlier.key, puts)
         _drop_pending(state, [earlier])
+        earlier.told = True
         try:
             if earlier.after is not None:
                 await earlier.after()
         except Exception:
             raise  # the hook's: the caller knows that the write was made
         except BaseException:  # cut: it is made again
+            earlier.told = False
             state.pending = _and_pending(state.pending or (), earlier)
             raise
 
@@ -4345,6 +4383,7 @@ class Repository[M]:
         own = target if isinstance(target, self.model_class) else None
         state = self.schema.state(own) if own is not None else None
         pending = list(state.pending or ()) if state is not None else []
+        unsettled = [write for write in pending if not write.late] if pending else pending
         puts = state.puts if state is not None else 0
         view: _View | None = None
         basis: _Basis | None = None
@@ -4383,7 +4422,8 @@ class Repository[M]:
             assert state is not None
             (earlier, item), found = found, None
             basis = basis or self._update_basis(own, actions, upsert=upsert)
-            waits = not earlier.late and any(one is earlier for one in state.pending or ())  # no other call settled it
+            # Known at the call, though another task's read or answer ended it since, and no other call was told of it.
+            waits = not earlier.told and any(one is earlier for one in unsettled)
             call = earlier.call if earlier.mode == "update" and waits else None
             if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
                 self._emit_settled("update")

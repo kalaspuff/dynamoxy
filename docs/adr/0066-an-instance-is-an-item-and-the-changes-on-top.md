@@ -60,6 +60,9 @@ What tells that values belong together, when tasks share an instance:
   So it is with what was assigned after a `create()` that was cut, when an update finds an item which is not that one's.
   It stays behind through later updates until none of these changes is left, or it is read again.
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
+* With a `version()`, an answer that comes late does not take the instance back (`_holds_newer()`). A write that checked its version made the item that came right after the one it was made on,
+  so any other item that the instance holds by then is a newer one: that of a `put()`, or of a read. The older item in the instance would be refused by a `save()`, but the next `put()`, which checks nothing,
+  would store it over an answered write. Of two answered `put()` calls, the one that was called later counts (`ModelState.put_at`).
 * Without one, nothing checks that no other writer came between. A change goes on top of the item unless it would undo what another writer stored in the same field
   (`_contradicted()`): the item's value is then neither the one that the instance was given last, nor one that its own cut writes may have left, nor the change itself. The change stays in the
   instance, `dynamoxy.changes()` shows it, and the instance is behind its item: a `save()` or `put()` is refused until the change is replaced by an update, or the instance read again.
@@ -107,3 +110,5 @@ and tries those of three with another writer's change between them,
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
   and applied, only the later one is recognized.
+  An update without `token=` that was cut, and that another task's answer or read brought into the shared instance, counts again when it is made again: nothing tells it from a second one.
+  Two `put()` calls that overlap may be applied in the other order than they were called, which no answer tells. The instance may then hold the older one of them.
