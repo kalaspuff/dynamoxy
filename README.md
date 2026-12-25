@@ -62,7 +62,7 @@ asyncio.run(main())
   A refused write raises `ItemAlreadyExistsError`, `VersionConflictError` or
   `UniqueConstraintError`, not a bare `ConditionalCheckFailedException`.
 - **Writes that mean what they say.** `create()` never overwrites, `save()` checks the version,
-  `update()` is atomic without a read.
+  `update()` is atomic without a read (a unique value or key template it touches takes one).
 - **Unique values, timestamps and versions** are maintained for you.
 - **Retries built in**, with backoff and jitter. Nothing fails silently.
 - **An in-memory DynamoDB for tests.** No Docker, no AWS account. It refuses what DynamoDB
@@ -160,8 +160,8 @@ results, error codes and messages, size limits, transaction payload sizes and ta
 
 | | Answers like DynamoDB | Used for |
 | --- | --- | --- |
-| In-memory backend | Every probed fact | Your tests, and dynamoxy's |
-| [MiniStack](https://pypi.org/project/ministack/) | Most results; accepts much of what DynamoDB refuses (filters on attributes an index does not hold, size limits, changes to a table being created) | dynamoxy's end-to-end tests and CI |
+| In-memory backend | Every probed fact that is not arbitrary | Your tests, and dynamoxy's |
+| [MiniStack](https://pypi.org/project/ministack/) | Most results; accepts some of what DynamoDB refuses (the size limits of transactions and local indexes, changes to a table being created) | dynamoxy's end-to-end tests and CI |
 | [LocalStack](https://www.localstack.cloud/) | Closer than MiniStack (DynamoDB Local inside); its free edition lacks backups and point-in-time recovery | dynamoxy's end-to-end tests, locally |
 
 So a request DynamoDB would refuse fails in your tests on the in-memory backend too, while an

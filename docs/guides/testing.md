@@ -275,7 +275,7 @@ assert "_unique#User#email#ada@example.com" in stored  # the guard item of the u
 ```
 
 - `testing.load()` validates, runs hooks, writes guard items and raises what `create()` raises
-  (`UniqueConstraintError`, `ItemAlreadyExistsError`), with a note that says which instance it was. The instances can
+  (`UniqueConstraintError`, `ItemAlreadyExistsError`), with a note that says which of several instances it was. The instances can
   be saved afterwards. Its writes are requests: pending faults, middleware and events see them.
 - `testing.load_items()` makes no request. Items are checked as `PutItem` checks them and replace those with the same key;
   all are written, or none when one is refused. No model is involved, so items of a model with `unique`
@@ -303,7 +303,7 @@ it, and leaves the snapshot as it is.
 | The clock ([`set_time()`](#controlling-time)) | copied: a stopped clock stays stopped at its time | the snapshot's |
 | Region and account in ARNs | copied | the snapshot's |
 | Pending faults | not copied | dropped, as by `clear_faults()` |
-| Idempotency tokens of transactions | not copied | dropped: a token used before is new |
+| Idempotency tokens of transactions | not copied | dropped: a token used before is new, though a model write finds its write id in the restored item, while that still holds it, and [is not applied again](transactions.md#idempotency-tokens) |
 
 A restore happens at once: a request in flight is applied to the state before or to the restored
 one, never to some of each. A call that makes several requests (pages, large batches, retries) can
@@ -437,7 +437,7 @@ Docker or emulator. A table it creates reads `CREATING` in the first `DescribeTa
 `ACTIVE` from the next on, and a global index added to a table is `ACTIVE` from the third, as when
 polling DynamoDB until they are active (`wait_until_active()`, the default `wait=True`; on the
 in-memory backend without sleeping). Before that, changes DynamoDB refuses meanwhile fail as they
-do there, and so do reads and writes of a table being created (`ResourceNotFoundError`). The
+do there, and so do reads and writes of a table being created (`ResourceNotFoundError`; each counts as a poll). The
 tables of `memory_client(tables=...)` are active at once. Like DynamoDB, it allows one change of a
 table's Time to Live an hour, and a point-in-time restore without a time reads the table as it was five minutes ago (see [Tables](tables.md)).
 
@@ -524,13 +524,14 @@ testing.inject_fault(client, operation="DeleteItem", lose_response=True)  # appl
 testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3)  # the retries
 ```
 
-Model `create()`, `put()`, `save()` and `update()` (and `increment()`) store a write id, so the
+Model `create()`, `put()`, `save()` and `update()` store a write id (`increment()` too, but it is
+not sent again, so the throttling stays pending), so the
 same faults make them find their earlier attempt applied and succeed, which tests that path
 instead: on `PutItem` or `UpdateItem`, or on `TransactWriteItems` for a write that writes guard
 items (one that sets, changes or removes a `unique` field's value) and for a delete of a model
 with `unique` fields. A `client.transaction()` that puts or updates a model item settles too.
-Models declared with `write_ids=False`, deletes of other models, and deletes or transactions
-that check a version or a condition raise `WriteOutcomeUnknownError`. So does any model write whose
+Models declared with `write_ids=False`, deletes of other models, deletes with a condition or a `version()` and
+transactions of deletes raise `WriteOutcomeUnknownError`. So does any model write whose
 item cannot be read to settle it: throttle the `GetItem` too, on every attempt (`operation="GetItem",
 error="throttling", times=None` in an `inject_fault()` of its own). Without that, the write succeeds:
 

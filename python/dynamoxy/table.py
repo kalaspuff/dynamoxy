@@ -508,7 +508,7 @@ class Table:
     async def batch_get(
         self, keys: Iterable[Mapping[str, Any]], *, consistent: bool = False, projection: Sequence[str] | None = None
     ) -> list[dict[str, Any]]:
-        """Reads any number of items by key (managed ``BatchGetItem``); missing keys are skipped.
+        """Reads any number of items by key (managed ``BatchGetItem``); missing keys are skipped. Give each key once.
 
         Raises:
             UnprocessedItemsError: Some keys were not read: still unprocessed after every retry

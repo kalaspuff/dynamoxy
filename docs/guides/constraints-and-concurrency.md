@@ -171,7 +171,7 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 **Costs and requirements.**
 
 - A write that sets, changes or removes a unique value is a transaction: 2x write capacity on the table (index writes are
-  not doubled), plus a guard write per changed value. So are the `create()` and `delete()` of an item that has one. A `save()` or `update()` that leaves the unique values of a
+  not doubled), plus a guard write per value set or removed (two per changed one). So are the `create()` and `delete()` of an item that has one. A `save()` or `update()` that leaves the unique values of a
   loaded instance as they are is a plain `PutItem` or `UpdateItem` at the usual price. A delete or change of an instance that was not loaded first reads the stored item to
   find the old values (one consistent read); a write of a loaded instance whose unique values
   changed meanwhile costs that read and a second transaction.
@@ -223,16 +223,16 @@ assert await users.scan(consistent=True).all() == []
   guard (see above). An error of your `before_delete` hook: the hook kept the item. `.error` of the report itself is set
   when the call stopped early, for a reason that all items share; the items it did not try have the error `None`.
 - **Making the same call again is safe**, also after an unknown outcome, a cancellation or a crash: keys whose item is gone
-  count as deleted, and so do the instances that the first call deleted. An instance with a `version()` that **another** call deleted is reported
-  with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
+  count as deleted, and so do the instances that a first call which raised had deleted. An instance with a `version()` that another call deleted, or a
+  first call that returned, is reported with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
   whose `.error` is a `ConditionalCheckFailedError` with `.item` `None`. An item whose outcome is unknown is
   reported with `WriteOutcomeUnknownError`, never as deleted; the same call again tells. `.retryable` says whether
   that can delete more.
 - `before_delete` and `after_delete` hooks run for each instance, as for `delete()`. An `after_delete` hook that fails does not stop
   the others: its error is raised at the end. Items are not decoded, and keys have no instance and run no hooks.
 - Up to 4 transactions run at once (`concurrency=`). Sustained throttling ends the call after at most 60 of the 500 tokens of
-  the client's retry budget, so that other calls can still retry.
-- It costs what one `delete()` each costs in write units, in fewer requests: 1,000 items with one unique value take 20 requests rather
+  the client's retry budget (more with a higher `concurrency=`), so that other calls can still retry.
+- It costs what one `delete()` each costs in write units (twice that without unique values), in fewer requests: 1,000 items with one unique value take 20 requests rather
   than 1,000, and 4,000 write units either way. Keys and instances that were not loaded are read first (100 in a request). A refused
   transaction uses its write units too, and costs one more request.
 
@@ -352,7 +352,7 @@ transaction planned again sends the same request (see [Transactions](transaction
 
 ## Conditions as business rules
 
-Any write takes `condition=`. Typical rules:
+Every write of one item takes `condition=`. Typical rules:
 
 <!-- example: setup
 class Account(dynamoxy.Model, table="accounts"):
@@ -407,7 +407,7 @@ another read.
 A `put()` of a new instance replaces the stored item whole, its immutable values included: use
 `create()` for an item that must not exist yet.
 Keys are always immutable, and so are the fields a key template uses: `update()` actions on
-them raise `ValueError`, and so does every write through a loaded instance whose key changed.
+them raise `ValueError`, and so does every write but `create()` through a loaded instance whose key changed.
 
 ## Idempotency
 

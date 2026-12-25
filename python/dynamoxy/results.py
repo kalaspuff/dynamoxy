@@ -336,10 +336,10 @@ class Page[T]:
 
     Attributes:
         items: Items of the page (may be empty when a filter removed every item).
-        cursor: Opaque text to continue after this page (``None`` on the last page), to send to
+        cursor: Opaque text to continue after this page (``None`` when nothing is left to read), to send to
             API clients and take back with ``.after(cursor)``. It holds the last key read:
             readable by anyone unless the client has a ``cursor_secret``, which seals it.
-        count: Items that matched (after the filter).
+        count: Items that matched the filter; ``items`` can hold fewer, as dynamoxy leaves out those of other models.
         scanned_count: Items read (before the filter).
         consumed_capacity: Capacity the request consumed.
         last_evaluated_key: The raw ``LastEvaluatedKey`` (``cursor`` encodes it).
@@ -395,7 +395,7 @@ class OperationRecord:
 
     Attributes:
         operation: DynamoDB operation (``"PutItem"``).
-        table: Physical table name (``None`` for multi-table operations).
+        table: Physical table name (``None`` for transactions and batches that can name several).
         model: Model class name, when a repository made the call.
         duration: Seconds, retries included.
         attempts: Attempts sent.
@@ -405,7 +405,7 @@ class OperationRecord:
             requests``.
         read_capacity_units: Read units consumed (when reported).
         write_capacity_units: Write units consumed (when reported).
-        items: Items returned or written.
+        items: Items returned or written (0 for PartiQL writes).
         error: Error code (``"ConditionalCheckFailedException"``) or class name, if it failed.
         timestamp: When the operation finished (seconds since the epoch).
     """

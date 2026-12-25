@@ -47,7 +47,7 @@ class Telemetry:
     """OpenTelemetry settings.
 
     Attributes:
-        tracing: Create a span per DynamoDB call.
+        tracing: Create a span per DynamoDB call (not for the ``DescribeTable`` polls of a wait).
         metrics: Record OpenTelemetry metrics per call.
         tracer_provider: Tracer provider (default: the global one).
         meter_provider: Meter provider (default: the global one).
@@ -138,7 +138,7 @@ _COLLECTORS: ContextVar[tuple[Collector, ...]] = ContextVar("dynamoxy_collectors
 
 @contextlib.contextmanager
 def collect() -> Generator[Collector]:
-    """Collects every dynamoxy operation made in the block (and in tasks it starts).
+    """Collects every dynamoxy operation made in the block (and in tasks it starts), but not the polls of a wait.
 
     Collectors nest: an operation is recorded by every active collector.
 

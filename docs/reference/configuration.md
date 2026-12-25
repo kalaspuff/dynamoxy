@@ -39,7 +39,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `max_attempts` | `4` | Attempts per request, the first included; `1` disables retries (`RetryPolicy.none()`), but a managed batch still sends what is left in later rounds, unless `batch_max_rounds=1` |
 | `base_delay` | `0.05` | Seconds before the first retry; doubles with every attempt, with full jitter (a `timedelta` is stored as float seconds) |
 | `max_delay` | `5.0` | Longest delay between attempts, in seconds; at least `base_delay` |
-| `retry_timeouts` | `True` | Retry requests that timed out, lost their connection or got an answer that cannot be read. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after such an attempt, nor after one that failed to connect: writes that may have been applied raise `WriteOutcomeUnknownError`, other calls a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round. Attempts that got no credentials because their source was slow or down sent nothing: they are retried too, and with `False` the first one raises a retryable `CredentialsError` |
+| `retry_timeouts` | `True` | Retry requests that timed out, lost their connection or got an answer that cannot be read. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after such an attempt, nor after one that failed to connect: writes that may have been applied raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round. Attempts that got no credentials because their source was slow or down sent nothing: they are retried too, and with `False` the first one raises a retryable `CredentialsError` |
 | `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call; the read that settles a model write has the limit to itself again. Waiting for a table is not limited by it, only each request sent meanwhile: `wait_until_active()` and the calls that wait like it have their own timeout, and `enable_point_in_time_recovery()` and `create_backup()` wait up to five minutes for the backups of a new table (`dynamoxy.deadline()` ends that wait). `None`: only `max_attempts` and `timeout` bound a call, and `batch_max_rounds` a batch ([how long that is](../guides/errors-and-retries.md#timeouts)) |
 | `throttle_base_delay` | `1.0` | Seconds before the first retry after throttling, and before the second round of a managed batch's unprocessed items; doubles each time, with full jitter ([ADR 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)) |
 | `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds; at least `throttle_base_delay` |
@@ -64,7 +64,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `metrics` | `True` | Record OpenTelemetry metrics per call |
 | `tracer_provider` | `None` | Tracer provider; default: the global one |
 | `meter_provider` | `None` | Meter provider; default: the global one |
-| `record_expressions` | `False` | Add expressions (placeholders only, never values) to spans as `db.query.text` |
+| `record_expressions` | `False` | Add expressions (placeholders only, never values) to spans as `db.query.text`; PartiQL statements as written |
 
 `Telemetry.disabled()` turns both off.
 
@@ -98,7 +98,7 @@ subclasses take `datetime_format` too.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
-| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
+| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it (of a dynamoxy `Model`, also stored values of later ones when an item without the attribute is read), typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
 | `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument: an instance has it from its first write, and each write renders it again. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them. As an index key or with `unique=True`, a template that can give two items one text raises `TypeError` (see [`KeyTemplate`](#keytemplate)) |
 | `from_key` | `False` | Read the field from the table's stored key, whose template has it ([guide](../guides/single-table-design.md#values-that-only-the-keys-hold)). `True`: writes do not store it, and conditions, filters, projections and updates of it raise `ValidationError`. `"if_missing"`: read from the key where an item lacks the attribute, and stored by writes of the whole item. Keys that could be taken apart in two ways raise `TypeError` when the class is defined |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
@@ -257,7 +257,7 @@ An index of `Table.create()` (dict-level tables).
 | --- | --- | --- |
 | `models` | required | Model classes (positional); models sharing a table are merged |
 | `billing` | on demand | `Billing` |
-| `wait` | `True` | Wait until each table is active; one with a `ttl()` field is waited for in any case |
+| `wait` | `True` | Wait until each table is active; a new one with a `ttl()` field is waited for in any case |
 | `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError`, but enable the models' Time to Live on one that has none |
 | `stream` | `None` | Stream view type: `"NEW_AND_OLD_IMAGES"`, `"NEW_IMAGE"`, `"OLD_IMAGE"`, `"KEYS_ONLY"` |
 | `deletion_protection` | `False` | Turn on deletion protection |
@@ -330,5 +330,5 @@ stored.
 The AWS SDK reads its own variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, ...;
 [Deployment](../guides/deployment.md) has the credential chain). `AWS_SDK_UA_APP_ID` names the application in the
 user agent of its requests (`app/<name>`), next to `lib/dynamoxy/<version>`, which dynamoxy adds.
-`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` apply to every endpoint, a local `http://127.0.0.1` one too
-unless `NO_PROXY` lists it. `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored: `RetryPolicy` decides.
+`HTTPS_PROXY` applies to `https://` endpoints and `HTTP_PROXY` to `http://` ones, a local `http://127.0.0.1` one too,
+unless `NO_PROXY` lists them. `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored: `RetryPolicy` decides.

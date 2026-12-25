@@ -138,7 +138,8 @@ class Codec[T]:
         """Converts a stored value back.
 
         Raises:
-            ValueError: The stored value is of another type, or the type cannot hold it exactly.
+            ValueError: The stored value is of another type, or an ``int`` or ``date`` cannot hold it exactly
+                (``float``, ``datetime`` and ``timedelta`` round what is finer than they are).
         """
         return value
 
@@ -823,7 +824,7 @@ class AnyCodec(Codec[Any]):
 
     Args:
         allowed: The types a value may have (a union such as ``int | str``; any when empty). A
-            number reads back as the first of them that holds it exactly (``float`` last).
+            number reads back as the first of ``int``, ``Decimal`` and ``float`` that is among them and holds it.
         numbers: ``"decimal"`` or ``"float"``: how numbers that are not whole read back in values
             of any type (``allowed`` empty).
 
