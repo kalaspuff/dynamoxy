@@ -533,7 +533,9 @@ class _Hooked:
         Cut, it leaves what the hooks made: a value that they made once only, such as a token, may be stored.
         """
         if state is not None and state.hooked and self in state.hooked:
-            state.hooked = state.hooked[state.hooked.index(self) + 1 :] or None
+            at = state.hooked.index(self)
+            running = [one for one in state.hooked[:at] if one.runs]  # it stored nothing of theirs
+            state.hooked = [*running, *state.hooked[at + 1 :]] or None
 
     def _put_back(self, schema: ModelSchema, instance: Any) -> None:
         if not self._is_current(schema.state(instance)):

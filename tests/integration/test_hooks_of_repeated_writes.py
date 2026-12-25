@@ -544,6 +544,34 @@ async def test_a_put_called_first_keeps_what_the_hook_of_a_later_one_that_failed
     assert (item["number"], card.number) == ("#8765", "5678")
 
 
+@pytest.mark.parametrize("late", ["save", "put"])
+@pytest.mark.parametrize("counts", ["before it waits", "after it waited"])
+@PUTS
+async def test_a_put_whose_hooks_ran_longer_than_those_of_a_cut_one_counts_once(
+    client: dynamoxy.Client, late: str, put: str, counts: str
+) -> None:
+    """Made again on the item that the cut one left, it counted from what its hook had made the first time."""
+    cards = Cards(client, VersionedCard)
+    card = await cards.loaded(VersionedCard)
+    tasks: list[asyncio.Task[Any]] = []
+    waits, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def count(one: Any, _: HookContext) -> None:
+        one.uses += counts == "before it waits"
+        if tasks and asyncio.current_task() is tasks[0] and not goes_on.is_set():
+            waits.set()
+            await goes_on.wait()
+        one.uses += counts == "after it waited"
+
+    client.hooks.add("before_save", count, model=VersionedCard)
+    tasks.append(asyncio.create_task(getattr(cards.repository, late)(card)))
+    await waits.wait()
+    await cards.cut_call(getattr(cards.repository, put)(card))
+    goes_on.set()
+    await tasks[0]
+    assert (await cards.stored())["uses"] == card.uses == 2
+
+
 async def test_many_puts_at_once_that_fail_leave_nothing_of_their_hooks(client: dynamoxy.Client) -> None:
     cards = Cards(client, Card)
     card = await cards.loaded(Card)

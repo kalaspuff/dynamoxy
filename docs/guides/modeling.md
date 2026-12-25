@@ -397,6 +397,10 @@ class Customer(dynamoxy.Model, table="customers"):
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
 | `after_load` | every item a repository decodes | migrate old shapes in memory; one that raises on the item an `update()` left does not undo the update: `refresh()` the instance before saving it |
 
+Don't save one instance from two tasks at the same time when its `before_save` hooks change it: a hook of one call may
+run on what the other's hooks made or opened, and a value that a hook encrypts can be stored as it is. Give each task a copy
+(`copy.deepcopy(customer)`), or load the item anew ([two tasks and one instance](errors-and-retries.md#what-an-instance-cannot-see)).
+
 Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes by
 key (`customers.update(Customer.customer_id.eq("c1"), ...)`,
 `customers.delete(Customer.customer_id.eq("c1"))`) have no instance and run no hooks. Client-level
