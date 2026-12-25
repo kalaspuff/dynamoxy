@@ -1492,17 +1492,6 @@ def two_mistakes(quirk: Quirk) -> bool:
     return named[0] != named[1] and expressions[0] != expressions[1] and named != expressions
 
 
-def units_of_a_smaller_index_entry(quirk: Quirk) -> bool:
-    """A transaction makes an item with a local index entry smaller: only the units differ."""
-    memory, ministack = quirk.memory.output, quirk.ministack.output
-    if quirk.operation.operation != "TransactWriteItems" or memory is None or ministack is None:
-        return False
-    if any(memory[name] != ministack[name] for name in memory if name != "capacity"):
-        return False
-    replaced = [quirk.stored(table, key) for table, key in quirk.operation.touches if table == MAIN]
-    return any(item is not None and ("ls" in item or "ln" in item) for item in replaced)
-
-
 def binary_contains(quirk: Quirk) -> bool:
     """A condition or filter ``contains(path, :v)`` of a binary value in a stored binary that holds
     it: MiniStack finds it false (also b'\\x01' in b'\\x01\\x02'), DynamoDB true (round 7)."""
@@ -1661,7 +1650,7 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "reports the item collections of a transaction's condition checks, one for each action, none of missing items",
-        "dynoxide-rs reports what the actions wrote, each collection once; an open question of docs/parity",
+        "DynamoDB reports what the actions wrote, each collection once (docs/parity, run 6, collections_*)",
         collections_of_a_transaction,
     ),
     (
@@ -1671,13 +1660,8 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "names another mistake of a write that has two, its item's size and an expression's",
-        "which one DynamoDB names is an open question of docs/parity: either answer is accepted",
+        "DynamoDB names the expression's (docs/parity, run 6, put_two_mistakes)",
         two_mistakes,
-    ),
-    (
-        "bills a transaction the old size of a local index entry that it makes smaller",
-        "what DynamoDB bills is an open question of docs/parity: either answer is accepted",
-        units_of_a_smaller_index_entry,
     ),
 ]
 

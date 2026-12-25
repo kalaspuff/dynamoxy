@@ -56,8 +56,9 @@ A run on AWS takes 15 to 35 minutes and costs cents; its tables are named `dynam
 deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The runs are kept here:
 DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
 [run 2](probe-aws-eu-north-1-2026-10-31-run2.json) and [run 3](probe-aws-eu-north-1-2026-10-31-run3.json)),
-on 2026-11-01 ([run 4](probe-aws-eu-north-1-2026-11-01.json), dynamoxy 0.4.0) and on 2026-12-24
-([run 5](probe-aws-eu-north-1-2026-12-24.json), with [the workload](#a-workload-that-checks-its-results)),
+on 2026-11-01 ([run 4](probe-aws-eu-north-1-2026-11-01.json), dynamoxy 0.4.0), on 2026-12-24
+([run 5](probe-aws-eu-north-1-2026-12-24.json), with [the workload](#a-workload-that-checks-its-results)) and on
+2026-12-25 ([run 6](probe-aws-eu-north-1-2026-12-25.json), the probe as of commit 356431d),
 [the in-memory backend](probe-memory.json), MiniStack ([1.5.33](probe-ministack-1.5.33.json) and
 [1.6.4](probe-ministack-1.6.4.json)) and [LocalStack](probe-localstack-2026.3.0.json).
 
@@ -88,7 +89,11 @@ Run 5 asked the scenarios written since (settled writes, tokens, edits, `delete_
 Time to Live, single tables, and what round 8 left open), and found [what DynamoDB answers
 otherwise](#what-dynamodb-answered-run-5) than before or than the in-memory backend did, which follows it since. What
 still differs: how many of 60 items `BatchGetItem` returned, the order in which a batch's tables are looked at,
-and what only AWS can answer (`throttled_token`) or did not (`restore`, below).
+and what only AWS can answer (`throttled_token`).
+
+Run 6 asked every question that was open after run 5, and [answered them](#what-dynamodb-answered-run-6). It repeats every
+fact of run 5 but one: how many of 60 items of 300 KB `BatchGetItem` returns, and for how many units. That, and which of two tables with a mistake a batch
+names, is arbitrary. The in-memory backend follows run 6 in every other fact.
 
 ## A workload that checks its results
 
@@ -270,9 +275,13 @@ and each expression the bytes of its text as sent plus the size of every value, 
 | `note IN (:w, :w)` on each (16, and `"w"` twice) | 4,393,422 | 4,394,236 |
 | `attribute_exists(pk) AND attribute_exists(pk)` on each (45) | 4,393,719 | 4,395,050 |
 
-The others are facts `sizes.payload_updates_condition_*` of the runs. Not asked yet: what the name behind a
-`#placeholder` adds (the in-memory backend counts nothing for it), and whether spaces and the values of a `DELETE` count
-(it counts both). It matters within a few KB of 4 MB only.
+| `SET #f = :v`, `#f` for `filler` (run 6) | 4,393,246 | not asked |
+| `SET  filler  =  :v`, with three spaces more (run 6) | 4,393,257 | not asked |
+| `SET filler = :v DELETE tags :s` (15 more, and `{"abc"}`, run 6) | 4,393,422 | not asked |
+
+The others are facts `sizes.payload_updates_condition_*` of the runs. The name behind a `#placeholder` adds its length to the text as
+sent. Each update named it once: that a name counts as often as it is named, as a value does, is the in-memory backend's
+reading. It matters within a few KB of 4 MB only.
 
 Until November an update counted a charge that dynoxide-rs had measured for `UpdateItem` (3 bytes, 19 for each value it
 sets plus the target's name and the value's size, 1 for each attribute it removes) and 8 bytes more, and a condition a
@@ -475,13 +484,71 @@ own, so that it returns 56 of the 60 items, those of 16 MB; DynamoDB's 22 fit th
 partition if the 60 keys share a few of those, which depends on their hashes. Don't count on `BatchGetItem` to return more than
 1 MB. And of two tables with a mistake it always names that of the first by name.
 
+### What DynamoDB answered (run 6)
+
+`scripts/probe_backends.py` of commit 356431d on 2026-12-25, in eu-north-1. The names of the facts are those of
+[the run](probe-aws-eu-north-1-2026-12-25.json); those without a scenario are of `partiql_rules`. The in-memory backend answers each as
+DynamoDB does. The last column says where it answered otherwise until this run.
+
+PartiQL, of a table with `pk`, `sk` and a local index:
+
+| Statement | DynamoDB | MiniStack 1.6.4 | Changed |
+| --- | --- | --- | --- |
+| `SELECT size`, `WHERE size = 1`, the same with `group` and `count` (`reserved_*`) | `Statement wasn't well formed, can't be processed: Unexpected keyword`: in quotes they are names | runs | yes |
+| `SELECT value FROM ...`; `WHERE value = 1` | `... Expected data manipulation`; `... Unexpected keyword` | runs | the first |
+| `SELECT date`, `WHERE date = 1` | `... Expected date string followed by the keyword DATE, found SYMBOL` | runs | yes |
+| `SET size = 1`, and the other four words | `... Expected identifier for simple path` | runs | yes |
+| `SET l = [?]`, `SET m = {'x': ?}` | `Unsupported data type: Parameter under key root[0] at 1:45:1`, `... root.x at ...` | same | yes |
+| `INSERT INTO t VALUE ?` | `Unsupported format in item expression. Please use struct format {...} to express item values for insert statement. at 1:47:1` | runs | yes |
+| `INSERT` of `{..., 'n': 1, 'n': 2}` | `Duplicate keys in tuple. Key: n under root at 1:79:3` | stores the last | yes |
+| `n IN []` | `IN operator must have a left hand argument of type Variable Reference and right hand argument of type Seq with at least one member` | matches nothing | yes |
+| `pk IN [...]` of 51 values | `Too many decomposed read operations for a given query.` | runs | yes |
+| `sk = ''` in a `SELECT`, `UPDATE`, `DELETE`, alone or in a batch (`empty_key_*`) | `One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value.` | finds no item | yes |
+| the same `DELETE` in a transaction | cancelled, reason `ValidationError`: `One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk` | taken | no |
+| `pk IN ['a'] AND (n = 5 OR NOT sk = '1')`, also of two values; the same beside `size(pk) > 0` (`negated_key_*`) | refused as beside `pk = 'a'`: `Filter Expression can only contain non-primary key attributes: Primary key attribute: sk`; runs in a scan | refused; the scan too | yes |
+| `pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)` (`key_as_bound`) | the same refusal | runs | yes |
+| `DELETE ... AND begins_with(n, 1) RETURNING ALL NEW *` (`delete_two_mistakes`) | the wrong operand is named | the `RETURNING` clause | yes |
+| `set_add(tags, ?)` with a string, beside a condition that fails or not (`set_*`) | `The second argument to SET_ADD must be a value with type SET at 1:55:4` | the condition fails first | no |
+| `ORDER BY pk`, also `ASC` (`order_by_*`) | each partition in descending order of `sk` | ascending | no |
+| `pk IN ['a', 'b', 'none']` without `ORDER BY` | by partition key value, as dynoxide-rs captured it too; a scan reads `b` before `a` | the same | yes |
+| a `NextToken` with another statement; with another `Limit` (`token_*`) | `NextToken does not match request`; goes on, and a `Limit` that ends the page at the last key gives another token | goes on | yes |
+
+What requests cost:
+
+| Request | DynamoDB | MiniStack 1.6.4 | Changed |
+| --- | --- | --- | --- |
+| `SELECT` of a small on-demand table without a key in its `WHERE` clause (`units_scan`, `units_scan_filter`, `negated_key_scan`) | 2.0: four partitions of 0.5 each | 2.0 | yes |
+| `pk = 'a' AND sk IN [...]` of four keys, three of them there (`units_keys`) | 2.0: a read of each key | 2.0 | yes |
+| `pk IN ['a', 'b', 'none']` of small partitions (`units_partitions`); two with `ORDER BY` | 1.5; 1.0: a read of each | the same | yes |
+| a transaction's `ConditionCheck` of an item of 20 KB (`units_condition_check`) | 40 write units, no read units | the same | yes |
+| a transaction's `Put` that makes an item of 20 KB with a local index entry small (`units_shrunk`), or large again (`units_grown`) | 60: 40 of the table and 20 of the entry, by the larger image | the same | the first |
+
+Other requests:
+
+| Request | DynamoDB | MiniStack 1.6.4 | Changed |
+| --- | --- | --- | --- |
+| another request with the token of a transaction cancelled because an update gives an index key the wrong type (`tokens.reason_index_key_update*`) | taken, as after a put. The first request again gets its `ValidationError` reason | taken; then a mismatch | yes |
+| `PutItem` of an item over 400 KB with the condition `((n = :n))` (`put_two_mistakes`) | the redundant parentheses are named | the size | no |
+| `UpdateItem` of a value over 400 KB that the item would not store, or with a condition that fails (`sizes.update_value_over_400kb_*`) | `Item size to update has exceeded the maximum allowed size` | the same | no |
+| the item collections of a delete of a missing item, a batch and a transaction (`collections_*`) | each collection once, also of a missing item; none of a `ConditionCheck` | reported of the `ConditionCheck`, left out of the missing item | no |
+| `TagResource` with a key that is empty, over 128 characters or holds `#` (`table_settings.tag_*`) | `The Tag Key provided is invalid, Key: team#1` | taken | yes |
+| with a value over 256 characters; an empty value | `The Tag Value provided is invalid, Value: ...`; taken | taken | yes |
+| with a key `aws:team`; with no tags | `Tag Key cannot be prefixed with aws:, Key: aws:team`; `Atleast one Tag needs to be provided as Input.` | the same; taken | yes |
+| restore of an on-demand table as a provisioned one without a capacity, or without that of its global index (`restore_provisioned`) | `Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED`, `... to PROVISIONED for index gsi` | `ReadCapacityUnits and WriteCapacityUnits must be greater than zero` | yes |
+| `RestoreTableToPointInTime` at the current time (`restore`) | holds every write of the last two minutes | the same | no |
+
+The restore took 3.7 minutes of a table with a few items. Backups of a new table were there at once, where run 5 was refused for them: how long they
+take varies. `BatchGetItem` returned 21 of the 60 items of 300 KB for 786.5 units: 777 of the items, and 9.5 for 19 of the 39 keys
+it left. Round 8 was charged for each key left, run 5 for 24 of 38. No rule fits the three, and the in-memory backend charges
+each. Which keys cost something can only depend on how DynamoDB spreads them, so don't derive a bill from it.
+
 ### PartiQL, compared by generated statements
 
 `tests/integration/test_partiql_differential.py` runs generated `ExecuteStatement`, `BatchExecuteStatement` and `ExecuteTransaction`
 requests on the in-memory backend and MiniStack. On 2026-12-24 the same requests also went to dynoxide-rs 5.0.1, whose PartiQL follows what its
 author captured from DynamoDB in eu-west-2 and us-east-1 from August to November 2026 (its `src/partiql/executor.rs` and `tests/partiql_*.rs` give
 the date of each). Where MiniStack disagrees with those captures, the captures decide. The in-memory backend follows them since, and
-`crates/dynamoxy-core/src/backend/memory/partiql_tests.rs` has a test of each rule:
+`crates/dynamoxy-core/src/backend/memory/partiql_tests.rs` has a test of each rule. Run 6 (above) added more:
 
 | Statement | DynamoDB |
 | --- | --- |
@@ -528,7 +595,7 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 | `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (round 7) | false |
 | another request with the `ClientRequestToken` of a cancelled transaction | `IdempotentParameterMismatchException` (round 7) | evaluated |
 | `BETWEEN` with bounds of two types | refused (captured by dynoxide-rs, 2026-11-29) | false |
-| the item collections of a transaction's condition checks, of several actions in one, of a delete that finds no item | not measured (below) | reported, once for each action, left out |
+| the item collections of a transaction's condition checks, of several actions in one, of a delete that finds no item | each collection written to, once, also by a delete that finds no item; none of a condition check (run 6) | reported, once for each action, left out |
 | a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (round 7) | accepted |
 | items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | a map member with an empty name; a table key over its size limit in a transaction | refused (round 8) | accepted |
@@ -546,7 +613,8 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 | operands of the wrong type, `BETWEEN` bounds reversed or of two types, overlapping paths, an attribute selected twice | refused before anything is read | the condition fails first, or accepted |
 | `pk IN ['a', 'a']`, `sk = 1 OR sk < 5` of one partition, a key compared with a value of another type | refused in a read by key | accepted |
 | the same `IN` in a scan (`... AND size(pk) > 0`) | runs | refused |
-| `pk = ? AND (a = 1 OR sk <> ?)` of a `SELECT`, and a scan with that or `NOT sk = ?` in an `OR` (`size(pk) > 0 AND (...)`) | runs (only `NOT sk = ?` beside `pk = ?` is refused) | refused |
+| `pk = ? AND (a = 1 OR sk <> ?)` of a `SELECT`, and a scan with that or `NOT sk = ?` in an `OR` (`size(pk) > 0 AND (...)`) | runs (only `NOT sk = ?` beside `pk = ?` or `pk IN [...]` is refused) | refused |
+| an `INSERT` with a parameter for the whole item, an empty string as a key in a `WHERE` clause (run 6) | refused | runs |
 | `ORDER BY pk, sk` | sorts by both | refused: takes one key |
 | `ORDER BY` without a `WHERE` clause that names the partition key, or by another attribute | refused | sorts |
 | `ORDER BY pk` alone | each partition in descending order of the sort key | ascending |
@@ -559,61 +627,22 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 
 ### Open questions
 
-**The next run.** `AWS_PROFILE=<test-account-profile> uv run python scripts/probe_backends.py run --target aws --region eu-north-1` asks every question of
-this section, beside the facts of the earlier runs; creates about 27 small tables named `dynamoxy-probe-*`, up to three of them by a restore, and deletes them at
-the end; costs about 0.05 USD in requests, and at most 0.20, as the script holds itself to that; takes 15 to 35 minutes, by how long DynamoDB needs for
-the restores; and writes `probe-aws.json`, the file to keep here.
+Run 6 answered what was open. Its answers leave these, which nothing asks yet. The next round holds them all: add them to the scenarios `partiql_rules`,
+`sizes`, `table_settings` and `restore_provisioned` of `scripts/probe_backends.py`.
 
-Run 5 answered what was open after round 8, but for two questions. `scripts/probe_backends.py` asks these in its next run
-on AWS (`restore`, `restore_provisioned`, `tokens`, `sizes`, `batch_get` and `table_settings`), where it can:
-
-- which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
-  write up to that time. Run 5 did not come to it;
-- what the keys cost that `BatchGetItem` leaves. In round 8 each of them cost 0.5 units. In run 5 the 22 items of 300 KB cost 814 of
-  the 826 units, and the other 12 pay for 24 of the 38 keys left. The in-memory backend charges every one;
-- whether an update that gives an index key the wrong type uses up its transaction's token (a put does not). In the
-  in-memory backend it does;
-- what the name behind a `#placeholder`, spaces and the values of a `DELETE` add to a transaction's payload;
-- whether a value over 400 KB is refused when the item would not store it (`if_not_exists` of an attribute that is there),
-  and before the condition is evaluated. The in-memory backend does both;
-- how DynamoDB refuses the tags that its documentation rules out: a key with the reserved prefix `aws:`, an empty or too long one, other
-  characters (`tag_*`). The in-memory backend takes each of them;
-- how long the restore of a small table takes (`minutes_until_active`). `restore_backup()` and `restore_to()` wait for up to an hour;
-- how long DynamoDB takes to have backups of a new table (`minutes_until_backups`). `enable_point_in_time_recovery()` and `create_backup()` wait for
-  up to five minutes;
-- what the restore of an on-demand table as a provisioned one answers without a capacity, or without that of its global index
-  (`restore_provisioned`): refused, or a capacity that nobody named. The in-memory backend restores it, described without a capacity; MiniStack
-  refuses it (`ReadCapacityUnits and WriteCapacityUnits must be greater than zero`).
-
-The differential tests left these, which the scenario `partiql_rules` of `scripts/probe_backends.py` asks in the same run. The tests accept
-either answer until then:
-
-- which mistake DynamoDB names of a `PutItem` that has two, an item over 400 KB and `((a = :v))`: the in-memory backend names the
-  parentheses, MiniStack the size (`put_two_mistakes`);
-- what a transaction costs that makes an item with a local index entry smaller: 41 units in the in-memory backend and 60 in MiniStack and
-  dynoxide-rs for one of 20 KB (`units_grown`, `units_shrunk`);
-- what a transaction's `ConditionCheck` costs: two read units for each 4 KB in the in-memory backend (`units_condition_check`);
-- which item collections a transaction reports: the in-memory backend each one that it writes to, once, also of a delete that finds no
-  item, and none of a `ConditionCheck` (`collections_*`);
-- an empty string as a key in the `WHERE` clause of a PartiQL `UPDATE` or `DELETE`, alone, in a batch and in a transaction: refused in the in-memory backend, no
-  item in MiniStack and dynoxide-rs (`empty_key_*`);
-- `INSERT INTO t VALUE ?` with a whole item, and parameters in a list or map outside `INSERT` (`SET l = [?]`), which the in-memory backend takes
-  (`insert_value_parameter`, `set_list_of_parameters`, `set_map_of_parameters`);
-- `set_add(tags, ?)` with a string, beside a condition that fails: refused in the in-memory backend, whose condition fails elsewhere (`set_*_unmet`);
-- what a PartiQL scan of a small table, and a read of several keys or partitions, cost: 0.5 units in the in-memory backend, 1.5 to 2 elsewhere
-  (`units_scan`, `units_keys`, `units_partitions`);
-- the order of `ORDER BY pk`, which only dynoxide-rs's captures show (`order_by_*`), and whether a `NextToken` can be given to another statement
-  (`token_*`);
-- whether `pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')` runs, as in the in-memory backend and dynoxide-rs, or is refused, as beside `pk = 'a'` and
-  in MiniStack (`negated_key_*`);
-- whether `pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)` runs, as in MiniStack and dynoxide-rs, or its `BETWEEN` counts as a range of keys that overlaps, as in the
-  in-memory backend (`key_as_bound`);
-- which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`);
-- which reserved words need quotes outside a path (`SELECT size`, `WHERE size = 1`, `SET size = 1`, `ORDER BY`). The in-memory backend refuses only the words of
-  a statement, in the `WHERE` clause (`reserved_*`);
-- what an empty `IN ()` or `IN []` gives, which the in-memory backend takes, matching nothing, and how DynamoDB refuses more than 50 partition key values in an `IN`, which its
-  documentation rules out and the in-memory backend takes (`in_none`, `in_51_partitions`);
-- what an `INSERT` with a key given twice stores (`{'a': 1, 'a': 2}`): the last value in the in-memory backend (`insert_key_twice`).
+- Whether `list_append(l, [?])` takes the parameter in its list, which `SET l = [?]` does not. The in-memory backend and MiniStack take it, and so they do in a
+  condition (`l = [?]`). Pass the whole list as a parameter (`list_append(l, ?)`) to be sure.
+- Whether the values of the sort key count toward the 50 reads of a statement (`pk = 'a' AND sk IN [...]` of 51 keys, `pk IN [...] AND sk IN [...]` of 10 by 6). The in-memory
+  backend counts partition key values alone, as the documentation does, though DynamoDB reads, and charges, each key.
+- An empty bound or prefix of a key (`sk > ''`, `begins_with(sk, '')`), an empty binary key, and an empty key of a `SELECT` in a transaction. The in-memory backend takes the
+  first and refuses the others, with the messages of the empty string.
+- A map with a key given twice outside `INSERT` (`SET m = {'a': 1, 'a': 2}`), which keeps the last value in the in-memory backend.
+- What a `SELECT` without a key costs of an index, and what a native `Scan` does of a small on-demand table: 0.5 units in the in-memory backend. dynoxide-rs captured 2.0 for
+  both.
+- Whether a name behind a `#placeholder` counts toward the payload of a transaction as often as it is named, or once.
+- Whether a restore as `PROVISIONED` needs a capacity also when the source table is provisioned already, as the message says. The in-memory backend takes over the source's.
+- Whether the tags of `CreateTable` are refused like those of `TagResource`, and which characters a tag's value may hold. The in-memory backend holds the tags
+  of a new table to the same rules, and takes any character in a value.
 
 ### What no probe settles
 

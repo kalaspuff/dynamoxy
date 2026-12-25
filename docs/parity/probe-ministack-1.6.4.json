@@ -1,5 +1,5 @@
 {
-  "dynamoxy": "0.9.1",
+  "dynamoxy": "0.10.0",
   "facts": {
     "batch_get": {
       "1_mib_and_1_and_a_small_item": {
@@ -293,13 +293,440 @@
         ]
       }
     },
+    "partiql_rules": {
+      "collections_batch": {
+        "ok": [
+          "a",
+          "none"
+        ]
+      },
+      "collections_delete_missing": {
+        "ok": [
+          "none"
+        ]
+      },
+      "collections_transaction": {
+        "ok": [
+          "a",
+          "b"
+        ]
+      },
+      "delete_two_mistakes": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid returning clause: RETURNING ALL NEW *. Only RETURNING ALL OLD * is allowed in DELETE statements."
+      },
+      "empty_key_batch": {
+        "ok": [
+          null
+        ]
+      },
+      "empty_key_delete": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "empty_key_select": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "empty_key_transaction": {
+        "ok": true
+      },
+      "empty_key_update": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "in_51_partitions": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 25.5
+        }
+      },
+      "in_none": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "insert_key_twice": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "insert_key_twice_stored": {
+        "ok": {
+          "keys": [
+            "i21"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "insert_value_parameter": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "key_as_bound": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "negated_key_equal": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_in_one": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_in_two": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_scan": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "order_by_partition": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "order_by_partition_ascending": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "order_by_partitions": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3",
+            "b1",
+            "b2"
+          ],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "put_two_mistakes": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size has exceeded the maximum allowed size"
+      },
+      "reserved_count_compared": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_count_selected": {
+        "ok": {
+          "keys": [
+            "",
+            "",
+            ""
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_count_set": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "reserved_date_compared": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_date_selected": {
+        "ok": {
+          "keys": [
+            "",
+            "",
+            ""
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_date_set": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "reserved_group_compared": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_group_selected": {
+        "ok": {
+          "keys": [
+            "",
+            "",
+            ""
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_group_set": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "reserved_size_compared": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_size_selected": {
+        "ok": {
+          "keys": [
+            "",
+            "",
+            ""
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_size_set": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "reserved_value_compared": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_value_selected": {
+        "ok": {
+          "keys": [
+            "",
+            "",
+            ""
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "reserved_value_set": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "set_add_of_numbers": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_add_of_text": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_add_of_text_unmet": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "set_delete_of_numbers": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_delete_of_text": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_delete_of_text_unmet": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "set_list_of_parameters": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Unsupported data type: Parameter under key root[0] at 1:45:1"
+      },
+      "set_map_of_parameters": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Unsupported data type: Parameter under key root.x at 1:50:1"
+      },
+      "token_other_limit": {
+        "ok": {
+          "keys": [
+            "a2",
+            "a3"
+          ],
+          "next": true,
+          "units": 0.5
+        }
+      },
+      "token_other_statement": {
+        "ok": {
+          "keys": [
+            "b2"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "token_same_statement": {
+        "ok": {
+          "keys": [
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "units_condition_check": {
+        "ok": [
+          [
+            40.0,
+            0.0,
+            40.0
+          ]
+        ]
+      },
+      "units_grown": {
+        "ok": [
+          60.0
+        ]
+      },
+      "units_keys": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_partitions": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3",
+            "b1",
+            "b2"
+          ],
+          "next": false,
+          "units": 1.5
+        }
+      },
+      "units_scan": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3",
+            "b1",
+            "b2",
+            "i1"
+          ],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_scan_filter": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_shrunk": {
+        "ok": [
+          60.0
+        ]
+      }
+    },
     "restore": {
       "holds_the_item_from_before": true,
       "latest_restorable_is_behind": true,
+      "minutes_until_active": 0.0,
+      "minutes_until_backups": 0.0,
       "restore_to_now": {
         "ok": true
       },
       "writes_of_two_minutes_missing": []
+    },
+    "restore_provisioned": {
+      "without_capacity": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must be greater than zero"
+      },
+      "without_index_capacity": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must be greater than zero"
+      }
     },
     "settling": {
       "cut-create_again": {
@@ -604,6 +1031,29 @@
           1.0
         ]
       ],
+      "tag_character": {
+        "ok": true
+      },
+      "tag_empty_key": {
+        "ok": true
+      },
+      "tag_empty_value": {
+        "ok": true
+      },
+      "tag_long_key": {
+        "ok": true
+      },
+      "tag_long_value": {
+        "ok": true
+      },
+      "tag_none": {
+        "ok": true
+      },
+      "tag_reserved": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Tag Key cannot be prefixed with aws:, Key: aws:team"
+      },
       "ttl_after_created_again": "DISABLED"
     },
     "tables": {

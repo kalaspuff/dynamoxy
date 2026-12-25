@@ -7,8 +7,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use super::partiql::Statement;
-use super::table::{KeyAttribute, KeyInfo};
+use super::partiql::{Returning, Statement, partition_values};
+use super::table::{KeyAttribute, KeyInfo, StoredKey};
 use crate::error::{Error, Result};
 use crate::expr::{
     Comparator, Condition, ExpressionKind, Operand, Path, PathElement, SetValue, UpdateExpression, UpdateOperand,
@@ -39,9 +39,23 @@ fn unnamed(error: Error) -> Error {
 /// Refuses a condition that compares what cannot be compared, before its table is looked up.
 pub(super) fn check_statement(statement: &Statement) -> Result<()> {
     match statement {
-        Statement::Select { condition: Some(condition), .. }
-        | Statement::Update { condition, .. }
-        | Statement::Delete { condition, .. } => validate_condition(ExpressionKind::Filter, condition).map_err(unnamed),
+        Statement::Select { condition: Some(condition), .. } | Statement::Update { condition, .. } => {
+            validate_condition(ExpressionKind::Filter, condition).map_err(unnamed)
+        }
+        // The operands come first (measured in eu-north-1 on 2026-12-25, docs/parity, run 6,
+        // delete_two_mistakes).
+        Statement::Delete { condition, returning, .. } => {
+            validate_condition(ExpressionKind::Filter, condition).map_err(unnamed)?;
+            let refused = match returning {
+                Returning::None | Returning::AllOld => return Ok(()),
+                Returning::AllNew => "ALL NEW",
+                Returning::ModifiedOld => "MODIFIED OLD",
+                Returning::ModifiedNew => "MODIFIED NEW",
+            };
+            Err(invalid(format!(
+                "Invalid returning clause: RETURNING {refused} *. Only RETURNING ALL OLD * is allowed in DELETE statements."
+            )))
+        }
         Statement::Select { condition: None, .. } | Statement::Insert { .. } => Ok(()),
     }
 }
@@ -155,6 +169,19 @@ pub(super) fn check_key_type(attribute: &KeyAttribute, value: &AttributeValue) -
     Ok(())
 }
 
+/// Refuses an empty value that a `WHERE` clause gives a key attribute (measured in eu-north-1 on
+/// 2026-12-25, `docs/parity`, run 6, `empty_key_*`; an empty binary value was not asked).
+pub(super) fn check_key_not_empty(value: &AttributeValue) -> Result<()> {
+    let kind = match value {
+        AttributeValue::S(text) if text.is_empty() => "string",
+        AttributeValue::B(bytes) if bytes.is_empty() => "binary",
+        _ => return Ok(()),
+    };
+    Err(invalid(format!(
+        "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty {kind} value."
+    )))
+}
+
 /// The key a `SELECT` in a batch or a transaction names. Both read it like `GetItem`, so its
 /// `WHERE` clause gives each key attribute one value, with `=` or an `IN` of one, and asks nothing
 /// else. `None` for any other clause.
@@ -227,6 +254,12 @@ impl Branch {
     }
 }
 
+/// The order of key values: those of one type as DynamoDB orders keys, and of several types (a
+/// clause may give a key any) by type, since a sort needs an order of all of them.
+fn by_value(left: &AttributeValue, right: &AttributeValue) -> Ordering {
+    left.cmp_scalar(right).unwrap_or_else(|| left.value_type().as_str().cmp(right.value_type().as_str()))
+}
+
 /// The key attribute `condition` (without `AND`, `OR` or `NOT`) asks something of. A test of whether
 /// it is there, of its type or of its size asks nothing that narrows a read.
 fn tested_key<'a>(key: &'a KeyInfo, condition: &Condition) -> Option<&'a str> {
@@ -293,7 +326,7 @@ pub(super) fn reads_by_key(key: &KeyInfo, condition: &Condition) -> bool {
                 None => return false,
             },
         };
-        values.sort_by(|left, right| left.cmp_scalar(right).unwrap_or(Ordering::Equal));
+        values.sort_by(by_value);
         if !lists.contains(&values) {
             lists.push(values);
         }
@@ -451,18 +484,25 @@ fn check_types(key: &KeyInfo, branches: &[Branch]) -> Result<()> {
         let ([partition], [] | [_]) = (branch.partition.as_slice(), branch.sort.as_slice()) else { return Ok(()) };
         for value in partition {
             check_key_type(&key.partition, value)?;
+            check_key_not_empty(value)?;
         }
         if let (Some(sort), Some(test)) = (&key.sort, branch.sort.first()) {
             for value in test.values() {
                 check_key_type(sort, value)?;
+                // The bounds of a range and a prefix were not asked.
+                if matches!(test, SortTest::In(_)) {
+                    check_key_not_empty(value)?;
+                }
             }
         }
     }
     Ok(())
 }
 
-/// In a clause that gives the partition key's value, refuses an `OR` with a branch that names no key
-/// attribute and another with a `NOT` over a condition on one.
+/// In a clause that gives the partition key's value, or several with `IN`, refuses an `OR` with a
+/// branch that names no key attribute and another with a `NOT` over a condition on one, or with a key
+/// attribute as a bound of `BETWEEN` (`IN` and the bound measured in eu-north-1 on 2026-12-25,
+/// `docs/parity`, run 6, `negated_key_*` and `key_as_bound`).
 fn check_negated_keys(key: &KeyInfo, condition: &Condition) -> Result<()> {
     /// The alternatives of an `OR`, or of an `AND` under a `NOT`, and whether a `NOT` is above them.
     fn alternatives(condition: &Condition) -> (Vec<&Condition>, bool) {
@@ -504,6 +544,10 @@ fn check_negated_keys(key: &KeyInfo, condition: &Condition) -> Result<()> {
                 negated_key(key, left, under_not).or_else(|| negated_key(key, right, under_not))
             }
             Condition::Not(inner) => negated_key(key, inner, true),
+            Condition::Between(_, low, high) if !under_not => {
+                let is = |operand: &Operand, name: &str| matches!(operand, Operand::Path(path) if path.is_top_level() && path.root() == name);
+                key.names().into_iter().find(|name| is(low, name) || is(high, name))
+            }
             _ if under_not => named_key(key, condition),
             _ => None,
         }
@@ -512,6 +556,7 @@ fn check_negated_keys(key: &KeyInfo, condition: &Condition) -> Result<()> {
     let gives_partition = parts.iter().any(|part| {
         matches!(part, Condition::Compare(Operand::Path(path), Comparator::Eq, Operand::Value(_))
             | Condition::Compare(Operand::Value(_), Comparator::Eq, Operand::Path(path))
+            | Condition::In(Operand::Path(path), _)
             if path.is_top_level() && path.root() == key.partition.name)
     });
     if !gives_partition {
@@ -529,22 +574,35 @@ fn check_negated_keys(key: &KeyInfo, condition: &Condition) -> Result<()> {
     Ok(())
 }
 
+/// The reads that DynamoDB makes of one partition for a `SELECT` by key.
+#[derive(Debug)]
+struct PartitionReads {
+    partition: AttributeValue,
+    /// How many reads come before those of this partition.
+    first: usize,
+    /// What each read asks of the sort key (`None`: it reads the whole partition).
+    sort: Vec<Option<SortTest>>,
+}
+
 /// The keys a `SELECT` by key reads, which `Limit` and its capacity count: those its `WHERE`
-/// clause gives, before anything else in the clause filters them.
+/// clause gives, before anything else in the clause filters them. DynamoDB reads each key and each
+/// range of keys by itself, by partition key value, then by sort key.
 #[derive(Debug)]
 pub(super) struct KeyRanges<'a> {
     key: &'a KeyInfo,
-    /// Empty when the clause does not narrow the read to keys (it reads whole partitions, or all).
-    branches: Vec<Branch>,
+    /// The reads, in the order they are made. `None` when the clause names no partition: a scan.
+    reads: Option<Vec<PartitionReads>>,
     /// Whether the page that ends with the last key says so (see [`Self::ends_with_last_key`]).
     exact: bool,
 }
 
 impl<'a> KeyRanges<'a> {
-    pub(super) fn new(key: &'a KeyInfo, condition: Option<&Condition>) -> Self {
-        let Some(condition) = condition.filter(|condition| reads_by_key(key, condition)) else {
-            return Self { key, branches: Vec::new(), exact: false };
-        };
+    /// The reads of a clause, whose partition and sort keys are read `descending` or not.
+    pub(super) fn new(key: &'a KeyInfo, condition: Option<&Condition>, descending: (bool, bool)) -> Self {
+        let scan = Self { key, reads: None, exact: false };
+        let Some(condition) = condition.filter(|condition| reads_by_key(key, condition)) else { return scan };
+        let Some(mut values) = partition_values(condition, &key.partition.name) else { return scan };
+        // Empty when the clause does not narrow the read to keys: it reads whole partitions.
         let branches = branches(key, condition, false)
             .filter(|branches| {
                 branches.iter().all(|branch| !branch.filtered && branch.partition.len() == 1 && branch.sort.len() <= 1)
@@ -566,17 +624,74 @@ impl<'a> KeyRanges<'a> {
                 Some(SortTest::Range(_, high)) => high.is_some(),
                 Some(SortTest::Prefix(_)) => false,
             });
-        Self { key, branches, exact }
+        let directed = |ordering: Ordering, descending: bool| if descending { ordering.reverse() } else { ordering };
+        values.sort_by(|left, right| directed(by_value(left, right), descending.0));
+        values.dedup();
+        let mut first = 0;
+        let reads = values.into_iter().map(|partition| {
+            let mut sort = if branches.is_empty() { vec![None] } else { Vec::new() };
+            for branch in branches.iter().filter(|branch| branch.partition[0].contains(&partition)) {
+                match branch.sort.first() {
+                    Some(SortTest::In(values)) => {
+                        sort.extend(values.iter().map(|value| Some(SortTest::In(vec![value.clone()]))));
+                    }
+                    test => sort.push(test.cloned()),
+                }
+            }
+            sort.sort_by(|left, right| {
+                let ordering = match (starts_at(left.as_ref()), starts_at(right.as_ref())) {
+                    (Some(left), Some(right)) => by_value(left, right),
+                    (left, right) => left.is_some().cmp(&right.is_some()),
+                };
+                // From one value on, the key itself comes before a range without it.
+                let without = |test: &Option<SortTest>| matches!(test, Some(SortTest::Range(Some((_, false)), _)));
+                directed(ordering.then_with(|| without(left).cmp(&without(right))), descending.1)
+            });
+            let reads = PartitionReads { partition, first, sort };
+            first += reads.sort.len();
+            reads
+        });
+        Self { key, reads: Some(reads.collect()), exact }
+    }
+
+    /// The partitions read, in the order they are read (`None`: all of them, in a scan).
+    pub(super) fn partitions(&self) -> Option<Vec<StoredKey>> {
+        let reads = self.reads.as_ref()?;
+        Some(reads.iter().map(|reads| StoredKey::new(reads.partition.clone(), None)).collect())
+    }
+
+    /// How many reads there are (`None`: a scan).
+    pub(super) fn count(&self) -> Option<usize> {
+        self.reads.as_ref().map(|reads| reads.iter().map(|reads| reads.sort.len()).sum())
+    }
+
+    /// The number of the read that finds an item, and whether it reads that key alone.
+    fn found(&self, item: &Item) -> Option<(usize, bool)> {
+        let partition = item.get(&self.key.partition.name)?;
+        let sort = self.key.sort.as_ref().and_then(|sort| item.get(&sort.name));
+        let reads = self.reads.as_ref()?.iter().find(|reads| reads.partition == *partition)?;
+        let read = reads.sort.iter().position(|test| match test {
+            None => true,
+            Some(test) => sort.is_some_and(|value| passes(test, value)),
+        })?;
+        let one_key = self.key.sort.is_none() || matches!(reads.sort[read], Some(SortTest::In(_)));
+        Some((reads.first + read, one_key))
+    }
+
+    /// The number of the read that finds an item (`None` in a scan, or for an item it does not take).
+    pub(super) fn read_of(&self, item: &Item) -> Option<usize> {
+        self.found(item).map(|(read, _)| read)
+    }
+
+    /// The number of the read that goes on after an item. A key is of one item in a table, and of
+    /// any number in an index.
+    pub(super) fn read_after(&self, item: &Item, of_index: bool) -> Option<usize> {
+        self.found(item).map(|(read, one_key)| read + usize::from(one_key && !of_index))
     }
 
     /// Whether the read takes an item.
     pub(super) fn take(&self, item: &Item) -> bool {
-        let sort = self.key.sort.as_ref().and_then(|sort| item.get(&sort.name));
-        self.branches.is_empty()
-            || self.branches.iter().any(|branch| {
-                item.get(&self.key.partition.name).is_some_and(|value| branch.partition[0].contains(value))
-                    && branch.sort.first().is_none_or(|test| sort.is_some_and(|value| passes(test, value)))
-            })
+        self.reads.is_none() || self.found(item).is_some()
     }
 
     /// Whether a page that `Limit` ends at the last key has no `NextToken`, as a `Query` with a
@@ -627,6 +742,15 @@ fn check_overlaps(branches: &[Branch]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The smallest sort key a read may take (`None`: any).
+fn starts_at(test: Option<&SortTest>) -> Option<&AttributeValue> {
+    match test? {
+        SortTest::In(values) => values.first(),
+        SortTest::Range(low, _) => low.as_ref().map(|(value, _)| value),
+        SortTest::Prefix(prefix) => Some(prefix),
+    }
 }
 
 /// Whether a sort key can pass both tests (`None` passes every key).

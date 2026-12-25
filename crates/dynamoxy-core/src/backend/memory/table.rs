@@ -125,7 +125,6 @@ impl StoredKey {
     /// The parallel scan segment of this key: segments split the hash space into equal ranges,
     /// so each segment is one contiguous run of keys (DynamoDB does not document how items map to
     /// segments, only that each item lands in exactly one).
-    #[cfg(test)]
     pub fn segment(&self, total_segments: u32) -> u32 {
         ((u128::from(self.hash) * u128::from(total_segments.max(1))) >> 64) as u32
     }
@@ -626,6 +625,22 @@ impl Pitr {
 }
 
 impl Table {
+    /// How many partitions DynamoDB keeps a new table in, which a `SELECT` of the whole table reads
+    /// one by one: four of an on-demand table (measured in eu-north-1 on 2026-12-25, `docs/parity`,
+    /// run 6, `units_scan`), and one for each 3,000 read and 1,000 write units of a provisioned one
+    /// (as dynoxide-rs captured in eu-west-2 and us-east-1 on 2026-11-13).
+    pub fn partitions(&self) -> u32 {
+        match (&self.billing_mode, &self.provisioned_throughput) {
+            (BillingMode::PayPerRequest, _) => 4,
+            (_, None) => 1,
+            (_, Some(capacity)) => {
+                let units =
+                    capacity.read_capacity_units.saturating_add(capacity.write_capacity_units.saturating_mul(3));
+                u32::try_from(units.max(1).unsigned_abs().div_ceil(3000)).unwrap_or(u32::MAX)
+            }
+        }
+    }
+
     /// Keeps only the attribute definitions that the table's key or an index key uses.
     pub fn retain_used_definitions(&mut self) {
         let used: BTreeSet<&str> = std::iter::once(&self.key)
@@ -890,7 +905,9 @@ impl CapacityMeter {
                 _ => false,
             };
             // Index writes: adding or removing an entry costs one write, changing its key two
-            // (delete and put), changing projected attributes one, no change nothing.
+            // (delete and put), changing projected attributes one, of the larger of both entries
+            // (measured in eu-north-1 on 2026-12-25, docs/parity, run 6, units_shrunk), no change
+            // nothing.
             let units = match (&before, &after) {
                 (None, None) => continue,
                 (Some(before), None) => write_units(item_size(before)),
@@ -899,7 +916,7 @@ impl CapacityMeter {
                     write_units(item_size(before)) + write_units(item_size(after))
                 }
                 (Some(before), Some(after)) if before == after => continue,
-                (Some(_), Some(after)) => write_units(item_size(after)),
+                (Some(before), Some(after)) => write_units(item_size(before).max(item_size(after))),
             };
             let target = if index.global {
                 entry.global.entry(index.name.clone())
@@ -992,9 +1009,15 @@ impl PageRead {
     }
 
     /// Records the read units on `meter`: the entries on the table or index read, the fetched
-    /// items on the table.
-    pub fn charge(&self, meter: &mut CapacityMeter, table: &str, index: Option<(&str, bool)>) {
-        meter.read(table, index, read_units(self.entries, self.consistent));
+    /// items on the table. `parts` are the sizes of the entries of each read that DynamoDB makes of
+    /// a `SELECT` and rounds by itself; a page without any is one read.
+    pub fn charge(&self, meter: &mut CapacityMeter, table: &str, index: Option<(&str, bool)>, parts: &[usize]) {
+        let units = if parts.is_empty() {
+            read_units(self.entries, self.consistent)
+        } else {
+            parts.iter().map(|size| read_units(*size, self.consistent)).sum()
+        };
+        meter.read(table, index, units);
         if self.fetched > 0 {
             meter.read(table, None, self.fetched_units);
         }

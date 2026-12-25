@@ -30,18 +30,19 @@
 //! `l[0]`, not nested as a `ProjectionExpression` does.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
 use super::partiql_checks::{
-    KeyRanges, check_key_type, check_overlaps_of, check_projection, check_read_keys, check_statement,
-    check_update_operands, check_update_paths, named_item, reads_by_key, selected_name,
+    KeyRanges, check_key_not_empty, check_key_type, check_overlaps_of, check_projection, check_read_keys,
+    check_statement, check_update_operands, check_update_paths, named_item, reads_by_key, selected_name,
 };
 use super::table::{
     CapacityMeter, HASH_KEY_TOO_LARGE, Index, KEY_MISMATCH, KeyAttribute, KeyInfo, PageRead, RANGE_KEY_TOO_LARGE,
     StoredKey, Table, read_units, write_units,
 };
+use super::transact::hash_value;
 use super::{State, table_not_found};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{
@@ -77,34 +78,9 @@ const RESERVED: &str = "\
     translate trim true tuple union unique unknown unpivot update upper usage user using value values varchar \
     varying view when whenever where with work write zone";
 
-/// Words of a statement that start no term of a WHERE clause (`tests/partiql_is_and_grammar.rs` and
+/// The reserved words that are operators (`tests/partiql_is_and_grammar.rs` and
 /// `tests/partiql_number_literals.rs` of dynoxide-rs).
 const OPERATORS: &[&str] = &["and", "between", "in", "is", "like", "or"];
-const CLAUSES: &[&str] = &[
-    "as",
-    "asc",
-    "at",
-    "by",
-    "delete",
-    "desc",
-    "from",
-    "group",
-    "having",
-    "insert",
-    "into",
-    "limit",
-    "on",
-    "order",
-    "remove",
-    "returning",
-    "select",
-    "set",
-    "union",
-    "update",
-    "value",
-    "values",
-    "where",
-];
 
 fn is_reserved(word: &str) -> bool {
     RESERVED.split(' ').any(|reserved| word.eq_ignore_ascii_case(reserved))
@@ -349,10 +325,13 @@ struct Parser<'a> {
     /// How many parentheses, `NOT`s and value brackets enclose the current position.
     depth: usize,
     /// While the item of an `INSERT` is read (outside its lists), the keys that enclose the
-    /// current position, without the attribute they are in.
+    /// current position, without the attribute they are in; in a value of `SET`, the keys and
+    /// list positions.
     item_path: Option<String>,
     /// Whether the literal being read is the item of an `INSERT`, at any depth.
     in_item: bool,
+    /// Whether the literal being read is the list or map that `SET` gives an attribute.
+    in_set: bool,
 }
 
 /// DynamoDB's refusal of a `<<set>>` whose first member is a parameter.
@@ -443,7 +422,32 @@ impl Parser<'_> {
         Ok((table, index))
     }
 
+    /// The path an `UPDATE` changes, which no reserved word starts.
+    fn target(&mut self) -> Result<Path> {
+        if self.reserved().is_some() {
+            return Err(not_well_formed("Expected identifier for simple path"));
+        }
+        self.path()
+    }
+
+    /// The word at the current position when DynamoDB reads it as a keyword, never as the name of
+    /// an attribute (literals aside, and `MISSING`).
+    fn reserved(&self) -> Option<&str> {
+        match self.peek() {
+            Some(Token::Word(word))
+                if is_reserved(word)
+                    && !["true", "false", "null", "missing"]
+                        .iter()
+                        .any(|literal| word.eq_ignore_ascii_case(literal)) =>
+            {
+                Some(word)
+            }
+            _ => None,
+        }
+    }
+
     fn path(&mut self) -> Result<Path> {
+        self.check_name()?;
         let mut elements = vec![PathElement::Name(self.identifier()?)];
         loop {
             if self.at_symbol(".") {
@@ -501,6 +505,12 @@ impl Parser<'_> {
                 let item_path = parser.item_path.take();
                 let mut values = Vec::new();
                 parser.members("]", |parser| {
+                    if let Some(path) = item_path.as_ref().filter(|_| parser.in_set) {
+                        parser.item_path = Some(format!("{path}[{}]", values.len()));
+                        if parser.peek() == Some(&Token::Param) {
+                            return Err(parser.misplaced_parameter());
+                        }
+                    }
                     values.push(parser.literal()?);
                     Ok(())
                 })?;
@@ -508,8 +518,8 @@ impl Parser<'_> {
                 Ok(AttributeValue::L(values))
             }),
             Some(Token::Symbol("{")) => self.nested(|parser| {
-                // The item itself, or a map in it (whose keys a refusal names).
-                let within = parser.item_path.clone().filter(|_| parser.depth > 1);
+                // The item itself, or a map in it (whose keys a refusal names) or in a `SET`.
+                let within = parser.item_path.clone().filter(|_| parser.in_set || parser.depth > 1);
                 let mut map = Item::new();
                 parser.members("}", |parser| {
                     let key = match parser.peek().cloned() {
@@ -525,6 +535,12 @@ impl Parser<'_> {
                     }
                     if key.is_empty() {
                         return Err(invalid("Path component cannot be an empty string"));
+                    }
+                    // Measured in eu-north-1 on 2026-12-25 (docs/parity, run 6, insert_key_twice).
+                    if parser.in_item && map.contains_key(&key) {
+                        let path = within.as_deref().unwrap_or_default();
+                        let at = parser.at(parser.position);
+                        return Err(invalid(format!("Duplicate keys in tuple. Key: {key} under root{path} at {at}")));
                     }
                     parser.position += 1;
                     parser.symbol(":")?;
@@ -588,20 +604,27 @@ impl Parser<'_> {
         }
     }
 
-    /// Refuses a word that starts no term. Other reserved words are read as names here: what DynamoDB
-    /// says of them outside a path is an open question (docs/parity).
+    /// Refuses a reserved word where the name of an attribute has to be, which double quotes make it
+    /// (measured in eu-north-1 on 2026-12-25 with `size`, `value`, `group`, `date` and `count`, in a
+    /// `SELECT` list and in a condition, `docs/parity`, run 6; the operators, `time` and `cast` as
+    /// dynoxide-rs captured them where a term starts).
+    fn check_name(&self) -> Result<()> {
+        let Some(word) = self.reserved() else { return Ok(()) };
+        Err(not_well_formed(match word.to_ascii_lowercase().as_str() {
+            word if OPERATORS.contains(&word) => "Unexpected operator",
+            "date" => "Expected date string followed by the keyword DATE, found SYMBOL",
+            "time" => "Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL",
+            "cast" => "Missing left parenthesis after cast",
+            _ => "Unexpected keyword",
+        }))
+    }
+
+    /// Refuses a word that starts no term.
     fn check_term(&self) -> Result<()> {
-        let Some(Token::Word(word)) = self.peek() else { return Ok(()) };
-        let is_one_of = |words: &[&str]| words.iter().any(|keyword| word.eq_ignore_ascii_case(keyword));
-        if is_one_of(OPERATORS) {
-            Err(not_well_formed("Unexpected operator"))
-        } else if is_one_of(CLAUSES) {
-            Err(not_well_formed("Unexpected keyword"))
-        } else if word.eq_ignore_ascii_case("missing") {
-            Err(invalid("MISSING must be compared using IS operator"))
-        } else {
-            Ok(())
+        if self.at_keyword("MISSING") {
+            return Err(invalid("MISSING must be compared using IS operator"));
         }
+        self.check_name()
     }
 
     fn operand(&mut self) -> Result<Operand> {
@@ -732,6 +755,12 @@ impl Parser<'_> {
                 candidates.push(parser.operand()?);
                 Ok(())
             })?;
+            // Measured in eu-north-1 on 2026-12-25 (docs/parity, run 6, in_none).
+            if candidates.is_empty() {
+                return Err(invalid(
+                    "IN operator must have a left hand argument of type Variable Reference and right hand argument of type Seq with at least one member",
+                ));
+            }
             // Captured against DynamoDB by dynoxide-rs in eu-west-2 on 2026-10-10.
             if candidates.len() > 100 {
                 return Err(invalid(format!(
@@ -815,6 +844,11 @@ impl Parser<'_> {
                 self.position += 1;
                 None
             } else {
+                // `SELECT VALUE x FROM ...` returns bare values, and `SELECT value FROM ...` is read as
+                // one without its x (docs/parity, run 6, reserved_value_selected).
+                if self.at_keyword("VALUE") {
+                    return Err(not_well_formed("Expected data manipulation"));
+                }
                 let mut paths = vec![self.path()?];
                 while self.at_symbol(",") {
                     self.position += 1;
@@ -851,6 +885,13 @@ impl Parser<'_> {
                 ));
             }
             self.keyword("VALUE")?;
+            if self.peek() == Some(&Token::Param) {
+                // Measured in eu-north-1 on 2026-12-25 (docs/parity, run 6, insert_value_parameter).
+                return Err(invalid(format!(
+                    "Unsupported format in item expression. Please use struct format {{...}} to express item values for insert statement. at {}",
+                    self.at(self.position)
+                )));
+            }
             self.item_path = Some(String::new());
             self.in_item = true;
             let value = self.literal()?;
@@ -884,7 +925,7 @@ impl Parser<'_> {
                     }
                 } else if self.at_keyword("REMOVE") {
                     self.position += 1;
-                    update.remove.push(self.path()?);
+                    update.remove.push(self.target()?);
                 } else {
                     break;
                 }
@@ -903,17 +944,6 @@ impl Parser<'_> {
             self.keyword("WHERE")?;
             let condition = self.condition()?;
             let returning = self.returning()?;
-            let refused = match returning {
-                Returning::None | Returning::AllOld => None,
-                Returning::AllNew => Some("ALL NEW"),
-                Returning::ModifiedOld => Some("MODIFIED OLD"),
-                Returning::ModifiedNew => Some("MODIFIED NEW"),
-            };
-            if let Some(refused) = refused {
-                return Err(invalid(format!(
-                    "Invalid returning clause: RETURNING {refused} *. Only RETURNING ALL OLD * is allowed in DELETE statements."
-                )));
-            }
             Statement::Delete { table, condition, returning }
         } else {
             return Err(self.error());
@@ -982,7 +1012,7 @@ impl Parser<'_> {
 
     /// `path = value` of a `SET` clause.
     fn assignment(&mut self, update: &mut UpdateExpression) -> Result<()> {
-        let path = self.path()?;
+        let path = self.target()?;
         self.symbol("=")?;
         self.set_value(path, update)
     }
@@ -996,7 +1026,14 @@ impl Parser<'_> {
                 return self.set_function(path, &lower, update);
             }
         }
+        // DynamoDB takes no parameter in the list or map a `SET` gives an attribute (measured in
+        // eu-north-1 on 2026-12-25, docs/parity, run 6, set_list_of_parameters, set_map_of_parameters).
+        // In a list that is the argument of a function it was not asked, and is taken here.
+        self.in_set = self.at_symbol("[") || self.at_symbol("{");
+        self.item_path = self.in_set.then(String::new);
         let left = self.update_operand()?;
+        self.in_set = false;
+        self.item_path = None;
         let value = if self.at_symbol("+") {
             self.position += 1;
             SetValue::Plus(left, self.update_operand()?)
@@ -1066,6 +1103,7 @@ fn parse(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
         depth: 0,
         item_path: None,
         in_item: false,
+        in_set: false,
     }
     .statement()
 }
@@ -1147,7 +1185,7 @@ fn equalities(condition: &Condition, out: &mut Vec<(String, AttributeValue)>) {
 /// The partition key values a WHERE clause requires (DynamoDB's "non-optional hash key
 /// conditions"): `key = value` and `key IN [...]`, joined by `AND`, or `OR`s of them. `None` when
 /// an item with another partition key value could match.
-fn partition_values(condition: &Condition, partition: &str) -> Option<Vec<AttributeValue>> {
+pub(super) fn partition_values(condition: &Condition, partition: &str) -> Option<Vec<AttributeValue>> {
     let names_partition = |path: &Path| path.is_top_level() && path.root() == partition;
     match condition {
         Condition::Compare(Operand::Path(path), Comparator::Eq, Operand::Value(value))
@@ -1222,7 +1260,7 @@ fn addressed_item<'a>(state: &State, statement: &'a Statement) -> Option<(&'a st
     let key = match statement {
         Statement::Insert { item, .. } => table.key.item_key(item),
         Statement::Update { condition, .. } | Statement::Delete { condition, .. } => {
-            write_key(table, condition).and_then(|key| table.key.exact_key(&key))
+            write_key(table, condition, true).and_then(|key| table.key.exact_key(&key))
         }
         Statement::Select { condition: Some(condition), index: None, .. } => {
             table.key.exact_key(&named_item(&table.key, condition)?)
@@ -1253,11 +1291,16 @@ fn named_keys(key: &KeyInfo, condition: &Condition) -> impl Iterator<Item = Resu
 }
 
 /// The key an `UPDATE` or `DELETE` writes, which its WHERE clause has to name in full.
-fn write_key(table: &Table, condition: &Condition) -> Result<Item> {
+/// An empty value of a key attribute has PartiQL's own message, except in a transaction
+/// (`in_transaction`), which refuses it like any action (`docs/parity`, run 6, empty_key_*).
+fn write_key(table: &Table, condition: &Condition, in_transaction: bool) -> Result<Item> {
     let mut key = Item::new();
     for named in named_keys(&table.key, condition) {
         let (attribute, value) = named?;
         check_key_type(&attribute, &value)?;
+        if !in_transaction {
+            check_key_not_empty(&value)?;
+        }
         key.insert(attribute.name, value);
     }
     if key.len() < table.key.names().len() {
@@ -1307,7 +1350,7 @@ fn prepare_write(
             Ok((prepare_put(table, item.clone(), None, none)?, Returning::None))
         }
         Statement::Update { update, condition, returning, .. } => {
-            let key = write_key(table, condition)?;
+            let key = write_key(table, condition, in_transaction)?;
             check_update_paths(update, &table.key)?;
             let stored = table.key.exact_key(&key)?;
             let Some(old) = table.items.get(&stored) else {
@@ -1319,7 +1362,7 @@ fn prepare_write(
             Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure)?, *returning))
         }
         Statement::Delete { condition, returning, .. } => {
-            let key = write_key(table, condition)?;
+            let key = write_key(table, condition, in_transaction)?;
             let stored = table.key.exact_key(&key)?;
             if !table.items.contains_key(&stored) {
                 let prepared = Prepared {
@@ -1379,28 +1422,20 @@ fn index_spans(partitions: Vec<StoredKey>) -> Vec<((StoredKey, StoredKey), (Stor
         .collect()
 }
 
-/// The key ranges a `SELECT` reads, in key order: each span (inclusive bounds, in key order and
-/// apart), or every key when there are none, and only the keys after `after`.
+/// The key ranges a `SELECT` reads, in the order it reads them: each span (inclusive bounds,
+/// apart), or every key when there are none, and only the keys after `after`, which is in one.
 fn read_ranges<K: Ord + Clone>(spans: Option<Vec<(K, K)>>, after: Option<&K>) -> Vec<(Bound<K>, Bound<K>)> {
-    let spans = match spans {
-        Some(spans) => {
-            spans.into_iter().map(|(lower, upper)| (Bound::Included(lower), Bound::Included(upper))).collect()
-        }
-        None => vec![(Bound::Unbounded, Bound::Unbounded)],
+    let Some(spans) = spans else {
+        return vec![(after.map_or(Bound::Unbounded, |after| Bound::Excluded(after.clone())), Bound::Unbounded)];
     };
-    spans
+    let whole = |(lower, upper)| (Bound::Included(lower), Bound::Included(upper));
+    let Some(after) = after else { return spans.into_iter().map(whole).collect() };
+    let mut spans = spans.into_iter().skip_while(|(lower, upper)| after < lower || after > upper);
+    let continued = spans.next().filter(|(_, upper)| after < upper);
+    continued
+        .map(|(_, upper)| (Bound::Excluded(after.clone()), Bound::Included(upper)))
         .into_iter()
-        .filter_map(|(lower, upper)| {
-            let Some(after) = after else { return Some((lower, upper)) };
-            if matches!(&upper, Bound::Included(upper) if after >= upper) {
-                return None;
-            }
-            let lower = match lower {
-                Bound::Included(lower) if *after < lower => Bound::Included(lower),
-                _ => Bound::Excluded(after.clone()),
-            };
-            Some((lower, upper))
-        })
+        .chain(spans.map(whole))
         .collect()
 }
 
@@ -1413,11 +1448,32 @@ fn start_position(table: &Table, index: Option<&Index>, start: &Item) -> Option<
     }
 }
 
-/// The `NextToken` of a page: the key of the last item it evaluated (the page's
-/// `LastEvaluatedKey`), as `name.typevalue` pairs in hexadecimal, joined by `:`.
-fn next_token_of(key: &Item) -> String {
+/// What a `NextToken` belongs to: the statement as it is written, and its parameters. DynamoDB
+/// refuses it with any other request (measured in eu-north-1 on 2026-12-25, `docs/parity`, run 6,
+/// `token_other_statement`), but for another `Limit`. That a space more is another statement, and
+/// the members of a set in another order the same parameter, dynoxide-rs captured on 2026-10-10.
+fn token_binding(statement: &str, parameters: &[AttributeValue]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    statement.hash(&mut hasher);
+    for parameter in parameters {
+        let mut parameter = parameter.clone();
+        match &mut parameter {
+            AttributeValue::Ss(members) => members.sort_unstable(),
+            AttributeValue::Ns(members) => members.sort_unstable(),
+            AttributeValue::Bs(members) => members.sort_unstable(),
+            _ => {}
+        }
+        hash_value(&parameter, &mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The `NextToken` of a page: what it belongs to ([`token_binding`]) and the key of the last item
+/// the page evaluated (its `LastEvaluatedKey`), as `name.typevalue` pairs in hexadecimal, joined by `:`.
+fn next_token_of(binding: u64, key: &Item) -> String {
     let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let mut token = String::from("key");
+    let mut token = format!("key{binding:016x}");
     for (name, value) in key {
         let (kind, bytes) = match value {
             AttributeValue::S(text) => ('S', text.as_bytes()),
@@ -1430,8 +1486,9 @@ fn next_token_of(key: &Item) -> String {
     token
 }
 
-/// The key a `NextToken` of [`next_token_of`] names (`None` when it is not such a token).
-fn decode_next_token(token: &str) -> Option<Item> {
+/// What a `NextToken` of [`next_token_of`] belongs to, and the key it names (`None` when it is not
+/// such a token).
+fn decode_next_token(token: &str) -> Option<(u64, Item)> {
     fn bytes(hex: &str) -> Option<Vec<u8>> {
         if !hex.len().is_multiple_of(2) {
             return None;
@@ -1439,9 +1496,7 @@ fn decode_next_token(token: &str) -> Option<Item> {
         (0..hex.len()).step_by(2).map(|index| u8::from_str_radix(hex.get(index..index + 2)?, 16).ok()).collect()
     }
     let mut parts = token.split(':');
-    if parts.next() != Some("key") {
-        return None;
-    }
+    let binding = u64::from_str_radix(parts.next()?.strip_prefix("key")?, 16).ok()?;
     let mut key = Item::new();
     for part in parts {
         let (name, value) = part.split_once('.')?;
@@ -1454,7 +1509,7 @@ fn decode_next_token(token: &str) -> Option<Item> {
         };
         key.insert(name, value);
     }
-    Some(key)
+    Some((binding, key))
 }
 
 /// Refuses a read of an index that names attributes the index does not hold, like DynamoDB
@@ -1528,6 +1583,7 @@ fn select(
     consistent: bool,
     limit: Option<u32>,
     next_token: Option<&str>,
+    binding: u64,
     mode: crate::types::ReturnConsumedCapacity,
 ) -> Result<ExecuteStatementOutput> {
     let Statement::Select { table: table_name, index, projection, condition, order } = statement else {
@@ -1557,43 +1613,42 @@ fn select(
     if let Some(index) = index {
         check_index_attributes(index, &table.key, projection.as_deref(), condition.as_ref())?;
     }
-    // A WHERE clause that names the partition key values is one query per value (no scan): only
-    // their items are read, evaluated (`Limit`) and charged.
-    let partitions: Option<Vec<StoredKey>> = condition
-        .as_ref()
-        .filter(|condition| reads_by_key(key, condition))
-        .and_then(|condition| partition_values(condition, &key.partition.name))
-        .map(|values| {
-            let mut partitions: Vec<StoredKey> = values.into_iter().map(|value| StoredKey::new(value, None)).collect();
-            partitions.sort();
-            partitions.dedup();
-            partitions
-        });
+    // A WHERE clause that names the partition key values is one read per value, or per key it gives
+    // (no scan): only their items are read, evaluated (`Limit`) and charged.
+    let ranges = KeyRanges::new(key, condition.as_ref(), directions.unwrap_or_default());
+    let partitions = ranges.partitions();
+    if partitions.as_ref().is_some_and(|partitions| partitions.len() > MAX_PARTITIONS) {
+        return Err(invalid("Too many decomposed read operations for a given query."));
+    }
     // A page continues after the key of the last item the previous page evaluated, wherever that
     // key is now: deleted or inserted items do not shift the rows of later pages.
     let start = match next_token {
         Some(token) => {
-            let start = decode_next_token(token).ok_or_else(|| invalid("Invalid NextToken"))?;
+            let (belongs_to, start) = decode_next_token(token).ok_or_else(|| invalid("Invalid NextToken"))?;
+            if belongs_to != binding {
+                return Err(invalid("NextToken does not match request"));
+            }
             let position = start_position(table, index, &start).ok_or_else(|| invalid("Invalid NextToken"))?;
             Some((position, start))
         }
         None => None,
     };
-    // The rows in the order the read evaluates them. Without ORDER BY, the key order (partitions
-    // by hash): each queried partition's range from the token's position on, read lazily, so a
-    // page reads only the rows it evaluates.
+    // The rows in the order the read evaluates them. Without ORDER BY, a scan's are in key order
+    // (partitions by hash) and those of the queried partitions by partition key value, each from
+    // the token's position on, read lazily, so a page reads only the rows it evaluates.
     let rows: Box<dyn Iterator<Item = &Item> + '_> = match directions {
         None => match index {
             None => {
                 let spans = partitions.map(table_spans);
-                let after = start.map(|((position, _), _)| position);
+                let after = start.as_ref().map(|((position, _), _)| position.clone());
                 let ranges = read_ranges(spans, after.as_ref());
                 Box::new(ranges.into_iter().flat_map(|range| table.items.range(range)).map(|(_, item)| item))
             }
             Some(index) => {
                 let spans = partitions.map(index_spans);
-                let after = start
-                    .map(|((position, table_position), _)| (position, table_position.unwrap_or_else(StoredKey::min)));
+                let after = start.as_ref().map(|((position, table_position), _)| {
+                    (position.clone(), table_position.clone().unwrap_or_else(StoredKey::min))
+                });
                 let ranges = read_ranges(spans, after.as_ref());
                 Box::new(
                     ranges
@@ -1653,10 +1708,13 @@ fn select(
     // Of the partitions, a sort key condition reads the keys it gives alone. A page that `Limit`
     // ends has a `NextToken` even when no key is left, except after a plain read of a key range
     // in ascending order (captured against DynamoDB by dynoxide-rs in eu-west-2 and us-east-1 on
-    // 2026-11-06 and 2026-11-13).
-    let ranges = KeyRanges::new(key, condition.as_ref());
-    let ends_with_last_key = ranges.ends_with_last_key() && directions.is_none_or(|(_, descending)| !descending);
+    // 2026-11-06 and 2026-11-13), when it is the first page (measured in eu-north-1 on 2026-12-25,
+    // docs/parity, run 6, token_other_limit).
+    let ends_with_last_key =
+        ranges.ends_with_last_key() && start.is_none() && directions.is_none_or(|(_, descending)| !descending);
     let mut limit_reached = false;
+    // The size of what each read of the statement took: DynamoDB rounds each up by itself.
+    let mut charged = Charged::new(table, index, &ranges, start.as_ref().map(|(_, start)| start));
     let mut rows = rows.filter(|item| ranges.take(item)).peekable();
     for (row, item) in rows.by_ref().enumerate() {
         let visible = match index {
@@ -1665,6 +1723,7 @@ fn select(
         };
         last = Some(item);
         read.entry(&visible);
+        charged.row(item, item_size(&visible));
         if fetch {
             read.fetch(item);
         }
@@ -1686,13 +1745,76 @@ fn select(
         if let Some(index) = index {
             last_key.extend(index.key.key_of(last));
         }
-        output.next_token = Some(next_token_of(&last_key));
+        output.next_token = Some(next_token_of(binding, &last_key));
         output.last_evaluated_key = Some(last_key);
     }
     let mut meter = CapacityMeter::default();
-    read.charge(&mut meter, &table.name, index.map(|index| (index.name.as_str(), index.global)));
+    let index = index.map(|index| (index.name.as_str(), index.global));
+    read.charge(&mut meter, &table.name, index, &charged.parts(output.next_token.is_some()));
     output.consumed_capacity = meter.table_report(&table.name, mode);
     Ok(output)
+}
+
+/// The most partition key values a `SELECT` takes. DynamoDB documents it of `IN`, and refused 51 of
+/// them for its "decomposed read operations" (measured in eu-north-1 on 2026-12-25, `docs/parity`,
+/// run 6, `in_51_partitions`). Whether each value of the sort key counts too was not asked.
+const MAX_PARTITIONS: usize = 50;
+
+/// What a page of a `SELECT` read, by the reads DynamoDB makes of it: each is rounded up by itself,
+/// and one that finds nothing costs as much as one of 4 KB.
+///
+/// A clause that names keys is a read of each key or key range (measured in eu-north-1 on
+/// 2026-12-25, `docs/parity`, run 6: `units_keys`, `units_partitions`, `order_by_partitions`), and
+/// one that names none a read of each of the table's partitions (`units_scan`, `units_scan_filter`,
+/// `negated_key_scan`). Later pages of such a scan cost what they read (dynoxide-rs, 2026-11-30).
+struct Charged<'a> {
+    table: &'a Table,
+    ranges: &'a KeyRanges<'a>,
+    /// A scan of the table, not of an index: what those cost was not asked.
+    whole_table: bool,
+    /// The read this page starts with.
+    first: usize,
+    /// Whether this page continues another.
+    continued: bool,
+    last: usize,
+    sizes: BTreeMap<usize, usize>,
+}
+
+impl<'a> Charged<'a> {
+    fn new(table: &'a Table, index: Option<&Index>, ranges: &'a KeyRanges<'a>, start: Option<&Item>) -> Self {
+        let first = start.and_then(|start| ranges.read_after(start, index.is_some())).unwrap_or_default();
+        Self {
+            table,
+            ranges,
+            whole_table: index.is_none() && ranges.count().is_none(),
+            first,
+            continued: start.is_some(),
+            last: first,
+            sizes: BTreeMap::new(),
+        }
+    }
+
+    /// Records a row the page read.
+    fn row(&mut self, item: &Item, size: usize) {
+        let read = if self.whole_table {
+            self.table.key.stored(item).segment(self.table.partitions()) as usize
+        } else {
+            self.ranges.read_of(item).unwrap_or_default()
+        };
+        self.last = read;
+        *self.sizes.entry(read).or_default() += size;
+    }
+
+    /// The size of what each read took that this page made, `more` when another page follows.
+    fn parts(&self, more: bool) -> Vec<usize> {
+        let made = match self.ranges.count() {
+            Some(_) if more => self.first..self.last + 1,
+            Some(count) => self.first..count,
+            None if self.whole_table && !self.continued => 0..self.table.partitions() as usize,
+            None => return self.sizes.values().copied().collect(),
+        };
+        made.map(|read| self.sizes.get(&read).copied().unwrap_or_default()).collect()
+    }
 }
 
 /// `ExecuteStatement`.
@@ -1711,6 +1833,7 @@ pub fn execute_statement(state: &mut State, input: &ExecuteStatementInput) -> Re
             input.consistent_read,
             input.limit,
             input.next_token.as_deref(),
+            token_binding(&input.statement, &input.parameters),
             input.return_consumed_capacity,
         );
     }
@@ -1918,7 +2041,7 @@ fn batch_read(
         for attribute in table.key.attributes() {
             key.get(&attribute.name).map_or(Ok(()), |value| check_key_type(attribute, value))?;
         }
-        select(state, statement, consistent, None, None, crate::types::ReturnConsumedCapacity::Total)
+        select(state, statement, consistent, None, None, 0, crate::types::ReturnConsumedCapacity::Total)
     };
     match read() {
         Ok(result) => {
@@ -2093,10 +2216,15 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             return Err(ServiceError::transaction_canceled(reasons).into());
         }
         for statement in &statements {
-            let Statement::Select { table, .. } = statement else { continue };
+            let Statement::Select { table, condition, .. } = statement else { continue };
             let table = state.table(table)?;
             let mode = crate::types::ReturnConsumedCapacity::None;
-            let item = match select(state, statement, true, None, None, mode) {
+            // An empty key has the message of an action that writes one (docs/parity, run 6,
+            // empty_key_transaction; a transaction of reads was not asked).
+            let key = condition.as_ref().and_then(|condition| named_item(&table.key, condition));
+            let checked = key.map_or(Ok(()), |key| table.key.exact_key(&key).map(|_| ()));
+            let read = checked.and_then(|()| select(state, statement, true, None, None, 0, mode));
+            let item = match read {
                 Ok(output) => output.items.into_iter().next(),
                 Err(error) => {
                     reasons[output.responses.len()] = invalid_reason(&error);

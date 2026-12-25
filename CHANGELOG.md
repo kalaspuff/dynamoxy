@@ -153,6 +153,17 @@ under the old ones, which only scans return. Stop the writers while you move the
   answer: it raised `WriteOutcomeUnknownError`, although it could be repeated.
 - `ExecuteTransaction` with an empty `client_request_token` is refused by the in-memory backend, as `TransactWriteItems` is. It took it for a token like any other.
 - A provisioned table that is restored as on-demand (`restore_backup()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
+- **The in-memory backend answers what we asked DynamoDB on 2026-12-25 as DynamoDB did** ([docs/parity](docs/parity/README.md#what-dynamodb-answered-run-6)).
+  A test may fail now where the statement or request fails in production:
+  - PartiQL: a reserved word as the name of an attribute without quotes (`SELECT size`, `SET count = 1`; write `"size"`), a `?` within the list or map of a
+    `SET` (`SET l = [?]`; pass the whole list as a parameter), `INSERT INTO t VALUE ?`, an attribute named twice in an `INSERT`, an empty `IN`, more than 50 partition key values, an
+    empty string as a key, and a `NextToken` given to another statement. A `DELETE` with a wrong operand and a wrong `RETURNING` names the operand.
+  - Several partition key values without `ORDER BY` are read by value, not in the order of a scan.
+  - Capacity: a `SELECT` costs a read for each key or partition it names, and one for each of an on-demand table's four partitions when it names none (2 units rather than 0.5). A
+    transaction's condition check costs 2 write units per KB, and an index entry that gets smaller costs its old size.
+  - Tags with a key that is empty, too long, reserved (`aws:`) or of other characters, a value that is too long, and a call without tags.
+  - `restore_backup()` of an on-demand table with a global index as a provisioned one, for which DynamoDB wants the index's capacity too.
+  - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 - Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name before the request; it was sent, and

@@ -569,10 +569,7 @@ async fn a_comma_separates_two_members_and_ends_no_list() {
         ("SELECT * FROM items WHERE pk IN ,'a')", ","),
         ("SELECT * FROM items WHERE pk IN 'a')", "a"),
         ("UPDATE items SET v = set_add(v, <<1>>,) WHERE pk = 'a' AND sk = 1", ")"),
-        ("UPDATE items SET v = 2, WHERE pk = 'a' AND sk = 1", "pk"),
         ("UPDATE items SET v = 2,, name = 'x' WHERE pk = 'a' AND sk = 1", ","),
-        ("UPDATE items SET v = 2, SET name = 'x' WHERE pk = 'a' AND sk = 1", "name"),
-        ("UPDATE items SET v = 2, REMOVE name WHERE pk = 'a' AND sk = 1", "name"),
         // REMOVE takes one path.
         ("UPDATE items REMOVE v, name WHERE pk = 'a' AND sk = 1", ","),
         ("UPDATE items REMOVE v, name = 'x' WHERE pk = 'a' AND sk = 1", ","),
@@ -583,6 +580,14 @@ async fn a_comma_separates_two_members_and_ends_no_list() {
             refused(&backend, statement).await,
             format!("{NOT_WELL_FORMED}unexpected token near '{near}'"),
             "{statement}"
+        );
+    }
+    // After the comma of a SET comes a path, which none of these words starts.
+    for rest in ["WHERE", "SET name = 'x' WHERE", "REMOVE name WHERE"] {
+        assert_eq!(
+            refused(&backend, &format!("UPDATE items SET v = 2, {rest} pk = 'a' AND sk = 1")).await,
+            format!("{NOT_WELL_FORMED}Expected identifier for simple path"),
+            "{rest}"
         );
     }
     assert_eq!(run(&backend, "SELECT * FROM items;", vec![]).await.unwrap(), stored, "nothing was written");
@@ -729,8 +734,8 @@ async fn every_literal_is_stored_as_what_it_says() {
         ("m", AttributeValue::M(item([("a b", n(1))]))),
     ]);
     assert_eq!(stored, [expected]);
-    // `size` is an attribute's name but before a parenthesis, and a path may name a key in brackets.
-    for condition in ["size = 3", "size(ss) = 2", "m['a b'] = 1", "f = FALSE AND t = true AND n = NULL"] {
+    // `size` is an attribute's name in quotes only, and a path may name a key in brackets.
+    for condition in ["\"size\" = 3", "size(ss) = 2", "m['a b'] = 1", "f = FALSE AND t = true AND n = NULL"] {
         assert_eq!(found(&backend, condition).await, "it's1", "{condition}");
     }
     // A binary value has no literal: a parameter gives it, also in a set.
@@ -1103,4 +1108,358 @@ fn the_effect_of_a_statement_says_whether_it_may_be_sent_again() {
     ] {
         assert_eq!(effect(&statement, &[]), expected, "{statement}");
     }
+}
+
+// What DynamoDB answered in eu-north-1 on 2026-12-25 (docs/parity, run 6: the `partiql_rules` facts
+// the tests name).
+
+/// `keys` (`pk` S, `sk` S) with the items a1, a2, a3, b1 and b2 of some 700 bytes, as the probe has them.
+async fn backend_of_the_probe(billing_mode: BillingMode, capacity: Option<(i64, i64)>) -> MemoryBackend {
+    let backend = MemoryBackend::default();
+    let definition = |name: &str| AttributeDefinition { name: name.into(), attribute_type: ScalarType::S };
+    let input = CreateTableInput {
+        table_name: "keys".into(),
+        attribute_definitions: vec![definition("pk"), definition("sk")],
+        key_schema: KeySchema { partition_key: "pk".into(), sort_key: Some("sk".into()) },
+        local_secondary_indexes: vec![],
+        global_secondary_indexes: vec![],
+        billing_mode,
+        provisioned_throughput: capacity.map(|(read_capacity_units, write_capacity_units)| ProvisionedThroughput {
+            read_capacity_units,
+            write_capacity_units,
+        }),
+        on_demand_throughput: None,
+        stream_specification: None,
+        sse_specification: None,
+        tags: BTreeMap::new(),
+        table_class: None,
+        deletion_protection_enabled: false,
+    };
+    backend.create_table_active(input, None).unwrap();
+    for (pk, sk) in [("a", "1"), ("a", "2"), ("a", "3"), ("b", "1"), ("b", "2")] {
+        let stored = item([("pk", s(pk)), ("sk", s(sk)), ("n", n(1)), ("z", s(&"z".repeat(700)))]);
+        let put = PutItemInput { table_name: "keys".into(), item: stored, ..Default::default() };
+        backend.put_item(put).await.unwrap();
+    }
+    backend
+}
+
+/// A page of `SELECT * FROM keys` with the rest of the statement: its keys in order, units and token.
+async fn page(
+    backend: &MemoryBackend,
+    rest: &str,
+    limit: Option<u32>,
+    next_token: Option<String>,
+) -> Result<(String, f64, Option<String>), String> {
+    let input = ExecuteStatementInput {
+        statement: format!("SELECT * FROM keys {rest}"),
+        limit,
+        next_token,
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    let output = backend.execute_statement(input).await.map_err(|error| message(&error))?;
+    let keys = output.items.iter().map(|item| match (&item["pk"], &item["sk"]) {
+        (AttributeValue::S(pk), AttributeValue::S(sk)) => format!("{pk}{sk}"),
+        _ => unreachable!(),
+    });
+    Ok((keys.collect::<Vec<_>>().join(" "), output.consumed_capacity.unwrap().capacity_units, output.next_token))
+}
+
+/// The keys and units of every page.
+async fn pages(backend: &MemoryBackend, rest: &str, limit: Option<u32>) -> Vec<(String, f64)> {
+    let (mut found, mut token) = (Vec::new(), None);
+    loop {
+        let (keys, units, next) = page(backend, rest, limit, token).await.expect(rest);
+        found.push((keys, units));
+        token = next;
+        if token.is_none() {
+            return found;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_select_costs_a_read_for_each_key_and_partition_it_names() {
+    // units_keys, units_partitions, order_by_partitions.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    for (rest, keys, units) in [
+        ("WHERE pk = 'a'", "a1 a2 a3", 0.5),
+        ("WHERE pk = 'a' AND sk IN ['1', '2', '3', '9']", "a1 a2 a3", 2.0),
+        ("WHERE pk = 'a' AND sk IN ['3', '1']", "a1 a3", 1.0),
+        ("WHERE pk IN ['a', 'b', 'none']", "a1 a2 a3 b1 b2", 1.5),
+        // By partition key value, not in the order of the statement or of a scan.
+        ("WHERE pk IN ['b', 'a']", "a1 a2 a3 b1 b2", 1.0),
+        ("WHERE pk = 'b' OR (pk = 'a' AND sk IN ['3', '2'])", "a2 a3 b1 b2", 1.5),
+        ("WHERE pk = 'a' AND (sk = '3' OR sk < '2')", "a1 a3", 1.0),
+        ("WHERE pk IN ['a', 'b'] ORDER BY pk ASC", "a3 a2 a1 b2 b1", 1.0),
+        ("WHERE pk IN ['a', 'b'] ORDER BY pk DESC, sk ASC", "b1 b2 a1 a2 a3", 1.0),
+        ("WHERE pk IN ['a', 'b'] AND n = 5", "", 1.0),
+    ] {
+        assert_eq!(pages(&backend, rest, None).await, [(keys.to_owned(), units)], "{rest}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_costs_the_reads_it_made() {
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let expected =
+        |pages: &[(&str, f64)]| pages.iter().map(|(keys, units)| ((*keys).to_owned(), *units)).collect::<Vec<_>>();
+    for (rest, limit, read) in [
+        // A key that is not there costs its read with the page that comes to it.
+        ("WHERE pk = 'a' AND sk IN ['0', '1', '2', '9']", 1, vec![("a1", 1.0), ("a2", 0.5), ("", 0.5)]),
+        ("WHERE pk = 'a' AND sk IN ['1', '2']  ORDER BY sk DESC", 1, vec![("a2", 0.5), ("a1", 0.5), ("", 0.5)]),
+        // The key a range starts after is read before the range, and after it in descending order.
+        ("WHERE pk = 'a' AND (sk > '1' OR sk = '1')", 1, vec![("a1", 0.5), ("a2", 0.5), ("a3", 0.5), ("", 0.5)]),
+        (
+            "WHERE pk = 'a' AND (sk = '1' OR sk > '1') ORDER BY pk, sk DESC",
+            1,
+            vec![("a3", 0.5), ("a2", 0.5), ("a1", 1.0), ("", 0.5)],
+        ),
+        ("WHERE pk IN ['b', 'a']", 2, vec![("a1 a2", 0.5), ("a3 b1", 1.0), ("b2", 0.5)]),
+        ("WHERE pk IN ['b', 'a'] ORDER BY pk DESC", 4, vec![("b2 b1 a3 a2", 1.0), ("a1", 0.5)]),
+    ] {
+        assert_eq!(pages(&backend, rest, Some(limit)).await, expected(&read), "{rest}");
+    }
+}
+
+#[tokio::test]
+async fn a_select_of_a_whole_table_costs_a_read_of_each_partition() {
+    // units_scan, units_scan_filter, negated_key_scan: an on-demand table has four partitions, and
+    // three with nothing to read cost as much as one with 4 KB. How many a provisioned table has,
+    // and what later pages cost, dynoxide-rs captured (its src/actions/partitions.rs).
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    for rest in ["", "WHERE n = 5", "WHERE size(pk) > 0 AND (n = 5 OR NOT sk = '1')"] {
+        let read = pages(&backend, rest, None).await;
+        assert_eq!((read.len(), read[0].1), (1, 2.0), "{rest}");
+    }
+    let by_page: Vec<f64> = pages(&backend, "", Some(2)).await.into_iter().map(|(_, units)| units).collect();
+    assert_eq!(by_page, [2.0, 0.5, 0.5]);
+    for (capacity, units) in [((5, 5), 0.5), ((3000, 1000), 1.0), ((3001, 1000), 1.5)] {
+        let backend = backend_of_the_probe(BillingMode::Provisioned, Some(capacity)).await;
+        assert_eq!(pages(&backend, "", None).await[0].1, units, "{capacity:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_belongs_to_its_statement_and_parameters() {
+    // token_same_statement, token_other_limit, token_other_statement.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let (keys, _, token) = page(&backend, "WHERE pk = 'a'", Some(1), None).await.unwrap();
+    assert_eq!(keys, "a1");
+    let (keys, _, next) = page(&backend, "WHERE pk = 'a'", None, token.clone()).await.unwrap();
+    assert_eq!((keys.as_str(), next), ("a2 a3", None));
+    // Another Limit is fine. One that a later page ends with leaves a token, as no first page does.
+    let (keys, _, next) = page(&backend, "WHERE pk = 'a'", Some(2), token.clone()).await.unwrap();
+    assert_eq!((keys.as_str(), next.is_some()), ("a2 a3", true));
+    let mismatch = "NextToken does not match request".to_owned();
+    for other in ["WHERE pk = 'b'", "WHERE  pk = 'a'", "WHERE pk = 'a' AND n = 1"] {
+        assert_eq!(page(&backend, other, None, token.clone()).await, Err(mismatch.clone()), "{other}");
+    }
+    for unknown in ["", "key", "key00", "nonsense"] {
+        let answer = page(&backend, "WHERE pk = 'a'", None, Some(unknown.into())).await;
+        assert!(answer.unwrap_err().contains("NextToken"), "{unknown}");
+    }
+
+    // The parameters are part of the request too, a set in any order.
+    let select = async |parameters: [AttributeValue; 2], next_token: Option<String>| {
+        let input = ExecuteStatementInput {
+            statement: "SELECT * FROM keys WHERE pk = ? AND tags <> ?".into(),
+            parameters: parameters.into(),
+            limit: Some(1),
+            next_token,
+            ..Default::default()
+        };
+        backend.execute_statement(input).await.map_err(|error| message(&error))
+    };
+    let set = |members: [&str; 2]| AttributeValue::Ss(members.map(str::to_owned).into());
+    let bytes = |byte: u8| AttributeValue::B(vec![byte]);
+    let token = select([s("a"), set(["x", "y"])], None).await.unwrap().next_token;
+    assert!(token.is_some());
+    assert_eq!(select([s("a"), set(["y", "x"])], token.clone()).await.unwrap().items[0]["sk"], s("2"));
+    assert_eq!(select([s("a"), set(["x", "z"])], token.clone()).await, Err(mismatch.clone()));
+    assert_eq!(select([s("b"), set(["x", "y"])], token).await, Err(mismatch.clone()));
+    let token = select([s("a"), bytes(1)], None).await.unwrap().next_token;
+    assert_eq!(select([s("a"), bytes(2)], token).await, Err(mismatch));
+}
+
+#[tokio::test]
+async fn partition_key_values_of_several_types_are_sorted() {
+    // Two conditions on the sort key leave the types unchecked, and a sort panics when it is given an
+    // order that contradicts itself (a text equal to every number).
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    for seed in 0..100 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut values: Vec<AttributeValue> =
+            (0..25).flat_map(|index| [n(index), s(&format!("k{index}"))]).chain([s("a")]).skip(1).collect();
+        rng.shuffle(&mut values);
+        let either = vec!["pk = ?"; values.len()].join(" OR ");
+        let within = vec!["?"; values.len()].join(", ");
+        for named in [format!("({either})"), format!("pk IN [{within}]")] {
+            let statement = format!("SELECT sk FROM keys WHERE {named} AND sk > '1' AND sk < '3'");
+            assert_eq!(run(&backend, &statement, values.clone()).await.unwrap(), [item([("sk", s("2"))])]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_select_names_at_most_50_partitions() {
+    // in_51_partitions.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let values = |count: usize| (0..count).map(|index| format!("'k{index}'")).collect::<Vec<_>>().join(", ");
+    assert_eq!(pages(&backend, &format!("WHERE pk IN [{}]", values(50)), None).await, [(String::new(), 25.0)]);
+    let refusal = Err("Too many decomposed read operations for a given query.".to_owned());
+    assert_eq!(page(&backend, &format!("WHERE pk IN [{}]", values(51)), None, None).await, refusal);
+    // Values of another attribute may be more.
+    page(&backend, &format!("WHERE pk = 'a' AND z IN [{}]", values(51)), None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_empty_key_in_a_where_clause_is_refused() {
+    // empty_key_update, empty_key_delete, empty_key_select, empty_key_batch, empty_key_transaction.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let refusal = "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value.";
+    for statement in [
+        "UPDATE keys SET n = 2 WHERE pk = 'a' AND sk = ''",
+        "DELETE FROM keys WHERE pk = 'a' AND sk = ''",
+        "DELETE FROM keys WHERE pk = '' AND sk = '1'",
+        "SELECT * FROM keys WHERE pk = 'a' AND sk = ''",
+        "SELECT * FROM keys WHERE pk IN ['a', '']",
+    ] {
+        assert_eq!(refused(&backend, statement).await, refusal, "{statement}");
+    }
+    let delete = "DELETE FROM keys WHERE pk = 'a' AND sk = ''";
+    let (code, message, _) = batch_error(&backend, delete).await;
+    assert_eq!((code.as_str(), message.as_str()), ("ValidationError", refusal));
+    let in_transaction = "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk";
+    for statement in [delete, "SELECT * FROM keys WHERE pk = 'a' AND sk = ''"] {
+        let error = transaction(&backend, &[statement]).await;
+        assert_eq!(reasons(&error), [("ValidationError", in_transaction)], "{statement}");
+    }
+}
+
+#[tokio::test]
+async fn an_insert_takes_a_literal_item_that_names_each_attribute_once() {
+    // insert_value_parameter, insert_key_twice, insert_key_twice_stored.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let whole = AttributeValue::M(item([("pk", s("i")), ("sk", s("1"))]));
+    assert_eq!(
+        run(&backend, "INSERT INTO keys VALUE ?", vec![whole]).await.unwrap_err(),
+        "Unsupported format in item expression. Please use struct format {...} to express item values for insert statement. at 1:24:1"
+    );
+    assert_eq!(
+        refused(&backend, "INSERT INTO keys VALUE {'pk': 'i2', 'sk': '1', 'n': 1, 'n': 2}").await,
+        "Duplicate keys in tuple. Key: n under root at 1:56:3"
+    );
+    assert_eq!(
+        refused(&backend, "INSERT INTO keys VALUE {'pk': 'i2', 'sk': '1', 'm': {'n': 1, 'n': 2}}").await,
+        "Duplicate keys in tuple. Key: n under root at 1:62:3"
+    );
+    assert_eq!(page(&backend, "WHERE pk = 'i2'", None, None).await.unwrap().0, "");
+    run(&backend, "INSERT INTO keys VALUE {'pk': 'i2', 'sk': '1', 'm': {'n': 1}, 'n': 2}", vec![]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_list_or_map_that_set_gives_holds_no_parameter() {
+    // set_list_of_parameters, set_map_of_parameters.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    for (value, path, column) in [
+        ("[?]", "root[0]", 22),
+        ("[1, ?]", "root[1]", 25),
+        ("[[1], [2, ?]]", "root[1][1]", 31),
+        ("{'x': ?}", "root.x", 27),
+        ("{'x': [{'y': ?}]}", "root.x[0].y", 34),
+    ] {
+        let statement = format!("UPDATE keys SET l = {value} WHERE pk = 'a' AND sk = '1'");
+        assert_eq!(
+            run(&backend, &statement, vec![n(1)]).await.unwrap_err(),
+            format!("Unsupported data type: Parameter under key {path} at 1:{column}:1"),
+            "{value}"
+        );
+    }
+    // Lists elsewhere were not asked: they take parameters here, and so do an INSERT's.
+    for (statement, parameters) in [
+        ("UPDATE keys SET l = ? WHERE pk = 'a' AND sk = '1'", vec![AttributeValue::L(vec![n(1)])]),
+        ("UPDATE keys SET l = list_append(l, [?]) WHERE pk = 'a' AND sk = '1'", vec![n(2)]),
+        ("UPDATE keys SET m = {'x': [1]}, o = ? WHERE pk = 'a' AND sk = '1' AND l = [?, 2]", vec![n(3), n(1)]),
+        ("INSERT INTO keys VALUE {'pk': 'l', 'sk': '1', 'l': [?]}", vec![n(4)]),
+    ] {
+        run(&backend, statement, parameters).await.expect(statement);
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_word_is_no_attribute_without_quotes() {
+    // reserved_*_selected, reserved_*_compared, reserved_*_set.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let date = "Expected date string followed by the keyword DATE, found SYMBOL";
+    for (word, selected, compared) in [
+        ("size", "Unexpected keyword", "Unexpected keyword"),
+        ("value", "Expected data manipulation", "Unexpected keyword"),
+        ("group", "Unexpected keyword", "Unexpected keyword"),
+        ("date", date, date),
+        ("Count", "Unexpected keyword", "Unexpected keyword"),
+    ] {
+        let simple = "Expected identifier for simple path";
+        let key = "pk = 'a' AND sk = '1'";
+        for (statement, why) in [
+            (format!("SELECT {word} FROM keys WHERE pk = 'a'"), selected),
+            (format!("SELECT * FROM keys WHERE pk = 'a' AND {word} = 1"), compared),
+            (format!("SELECT * FROM keys WHERE pk = 'a' AND contains({word}, 1)"), compared),
+            (format!("UPDATE keys SET {word} = 1 WHERE {key}"), simple),
+            (format!("UPDATE keys SET n = 1, {word} = 1 WHERE {key}"), simple),
+            (format!("UPDATE keys REMOVE {word} WHERE {key}"), simple),
+            (format!("UPDATE keys SET n = {word} + 1 WHERE {key}"), compared),
+        ] {
+            assert_eq!(refused(&backend, &statement).await, format!("{NOT_WELL_FORMED}{why}"), "{statement}");
+        }
+        run(&backend, &format!("UPDATE keys SET \"{word}\" = 7 WHERE {key}"), vec![]).await.unwrap();
+        let read = format!("SELECT \"{word}\" FROM keys WHERE pk = 'a' AND \"{word}\" = 7");
+        assert_eq!(run(&backend, &read, vec![]).await.unwrap(), [item([(word, n(7))])]);
+    }
+    assert_eq!(page(&backend, "WHERE pk = 'a' AND size(sk) = 1", None, None).await.unwrap().0, "a1 a2 a3");
+}
+
+#[tokio::test]
+async fn a_key_is_no_filter_beside_an_alternative_without_one() {
+    // negated_key_in_one, negated_key_in_two, key_as_bound.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let refusal = "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk";
+    for condition in [
+        "pk = 'a' AND (n = 5 OR NOT sk = '1')",
+        "pk IN ['a'] AND (n = 5 OR NOT sk = '1')",
+        "pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')",
+        "pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)",
+        "pk = 'a' AND (n = 5 OR z BETWEEN 'a' AND sk)",
+    ] {
+        let statement = format!("SELECT * FROM keys WHERE {condition}");
+        assert_eq!(refused(&backend, &statement).await, refusal, "{condition}");
+    }
+    let (keys, ..) = page(&backend, "WHERE size(pk) > 0 AND (n = 5 OR NOT sk = '1')", None, None).await.unwrap();
+    assert_eq!(keys, "b2 a2 a3");
+}
+
+#[tokio::test]
+async fn an_in_without_values_is_refused() {
+    // in_none.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    let refusal = "IN operator must have a left hand argument of type Variable Reference and right hand argument of type Seq with at least one member";
+    for condition in ["pk = 'a' AND n IN []", "pk IN ()", "pk = 'a' AND n NOT IN []"] {
+        assert_eq!(refused(&backend, &format!("SELECT * FROM keys WHERE {condition}")).await, refusal, "{condition}");
+    }
+}
+
+#[tokio::test]
+async fn the_operands_of_a_delete_are_checked_before_what_it_returns() {
+    // delete_two_mistakes.
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    assert_eq!(
+        refused(&backend, "DELETE FROM keys WHERE pk = 'a' AND sk = '1' AND begins_with(n, 1) RETURNING ALL NEW *")
+            .await,
+        "Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
+    );
+    assert_eq!(
+        refused(&backend, "DELETE FROM keys WHERE pk = 'a' AND sk = '1' RETURNING ALL NEW *").await,
+        "Invalid returning clause: RETURNING ALL NEW *. Only RETURNING ALL OLD * is allowed in DELETE statements."
+    );
 }

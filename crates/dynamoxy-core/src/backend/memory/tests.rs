@@ -1,5 +1,6 @@
 //! Behaviour of the in-memory backend. Each test documents a DynamoDB rule the backend models.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -1345,6 +1346,37 @@ async fn a_provisioned_table_restored_as_on_demand_has_no_capacity() {
 }
 
 #[tokio::test]
+async fn an_on_demand_table_restored_as_provisioned_needs_capacity_for_all_of_it() {
+    // Measured in eu-north-1 on 2026-12-25 (restore_provisioned in docs/parity).
+    let backend = backend_with_table().await;
+    let mut plain = table_input("plain");
+    plain.global_secondary_indexes.clear();
+    plain.attribute_definitions.retain(|definition| definition.name != "status");
+    backend.create_table_active(plain, None).unwrap();
+    let with_index = backend.create_backup("items", "with-index").await.unwrap().backup_arn;
+    let plain = backend.create_backup("plain", "plain").await.unwrap().backup_arn;
+    let capacity = Some(ProvisionedThroughput { read_capacity_units: 1, write_capacity_units: 1 });
+    let restore = |backup_arn: &str, provisioned_throughput| {
+        backend.restore_table_from_backup(RestoreTableFromBackupInput {
+            target_table_name: "restored".into(),
+            backup_arn: backup_arn.to_owned(),
+            overrides: RestoreOverrides {
+                billing_mode: Some(BillingMode::Provisioned),
+                provisioned_throughput,
+                ..RestoreOverrides::default()
+            },
+        })
+    };
+    let missing = "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED";
+    assert_eq!(message(&restore(&plain, None).await.unwrap_err()), missing);
+    assert_eq!(message(&restore(&with_index, None).await.unwrap_err()), missing);
+    let error = restore(&with_index, capacity).await.unwrap_err();
+    assert_eq!(message(&error), format!("{missing} for index by_status"));
+    let restored = restore(&plain, capacity).await.unwrap();
+    assert_eq!((restored.billing_mode, restored.provisioned_throughput), (BillingMode::Provisioned, capacity));
+}
+
+#[tokio::test]
 async fn global_indexes_have_capacity_on_provisioned_tables_only() {
     // Measured against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity).
     let backend = backend_with_table().await;
@@ -1502,6 +1534,78 @@ async fn refused_tag_requests_add_no_tags() {
     // Tags that replace the values of existing keys count once.
     backend.tag_resource(&arn, tags(40..50)).await.unwrap();
     assert_eq!(backend.list_tags_of_resource(&arn, None).await.unwrap().tags.len(), 50);
+}
+
+#[tokio::test]
+async fn tags_are_checked_like_dynamodb() {
+    // Measured in eu-north-1 on 2026-12-25 (table_settings.tag_* in docs/parity).
+    let backend = backend_with_table().await;
+    let arn = backend.describe_table("items").await.unwrap().table_arn.unwrap();
+    let tag = |key: &str, value: &str| BTreeMap::from([(key.to_owned(), value.to_owned())]);
+    let (long_key, long_value) = ("k".repeat(129), "v".repeat(257));
+    for (tags, refusal) in [
+        (tag("aws:team", "a"), "Tag Key cannot be prefixed with aws:, Key: aws:team".to_owned()),
+        (tag("", "a"), "The Tag Key provided is invalid, Key: ".to_owned()),
+        (tag("team#1", "a"), "The Tag Key provided is invalid, Key: team#1".to_owned()),
+        (tag(&long_key, "a"), format!("The Tag Key provided is invalid, Key: {long_key}")),
+        (tag("team", &long_value), format!("The Tag Value provided is invalid, Value: {long_value}")),
+        (BTreeMap::new(), "Atleast one Tag needs to be provided as Input.".to_owned()),
+    ] {
+        assert_eq!(message(&backend.tag_resource(&arn, tags).await.unwrap_err()), refusal);
+    }
+    assert!(backend.list_tags_of_resource(&arn, None).await.unwrap().tags.is_empty());
+    for (key, value) in [("team", ""), (&long_key[1..], &long_value[1..]), ("Équipe a_b.c:d/e=f+g-h@i", "å")] {
+        backend.tag_resource(&arn, tag(key, value)).await.unwrap();
+    }
+    // A table is created with tags of the same rules.
+    let created = CreateTableInput { tags: tag("aws:team", "a"), ..table_input("tagged") };
+    let error = backend.create_table(created).await.unwrap_err();
+    assert_eq!(message(&error), "Tag Key cannot be prefixed with aws:, Key: aws:team");
+}
+
+#[tokio::test]
+async fn a_condition_check_costs_what_a_write_of_its_item_would() {
+    // Measured in eu-north-1 on 2026-12-25 (partiql_rules.units_condition_check in docs/parity): 40 write
+    // units of an item of 20 KB, and no read units.
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("z", s(&"z".repeat(20_000)))])).await;
+    for (partition, units) in [("a", 40.0), ("missing", 2.0)] {
+        let check = TransactWriteItem::ConditionCheck {
+            target: tx_target(Some("attribute_not_exists(nothing)"), Values::new()),
+            key: item([("pk", s(partition)), ("sk", n(1))]),
+        };
+        let input =
+            TransactWriteItemsInput { return_consumed_capacity: ReturnConsumedCapacity::Total, ..tx(vec![check]) };
+        let capacity = &backend.transact_write_items(input).await.unwrap().consumed_capacity[0];
+        assert_eq!(
+            (capacity.capacity_units, capacity.read_capacity_units, capacity.write_capacity_units),
+            (units, 0.0, units),
+            "{partition}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_index_entry_made_smaller_costs_what_it_was() {
+    // Measured in eu-north-1 on 2026-12-25 (partiql_rules.units_shrunk in docs/parity): a transaction's put of 60
+    // units, 40 of the table and 20 of the entry it overwrites. dynoxide-rs captured the same outside of one.
+    let backend = MemoryBackend::default();
+    let mut input = table_input("items");
+    input.global_secondary_indexes[0].projection = Projection::all();
+    backend.create_table_active(input, None).unwrap();
+    let sized = |size: usize| item([("pk", s("s")), ("sk", n(1)), ("status", s("l")), ("z", s(&"z".repeat(size)))]);
+    put(&backend, sized(20_000)).await;
+    let shrink = TransactWriteItem::Put { target: tx_target(None, Values::new()), item: sized(0) };
+    let input = TransactWriteItemsInput { return_consumed_capacity: ReturnConsumedCapacity::Total, ..tx(vec![shrink]) };
+    assert_eq!(backend.transact_write_items(input).await.unwrap().consumed_capacity[0].capacity_units, 60.0);
+    put(&backend, sized(20_000)).await;
+    let input = PutItemInput {
+        table_name: "items".into(),
+        item: sized(0),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    assert_eq!(backend.put_item(input).await.unwrap().consumed_capacity.unwrap().capacity_units, 40.0);
 }
 
 /// Statements are parsed on the threads of the runtime (2 MiB stacks), for every backend
@@ -2382,8 +2486,9 @@ async fn queries_and_scans_match_a_reference_model() {
         assert_eq!(found.iter().collect::<Vec<_>>(), expected, "scan round {round}: {input:?}");
     }
 
-    // PartiQL SELECTs without ORDER BY read in key order (partitions by hash): those that name
-    // partition key values read only their partitions, and pages continue after their NextToken.
+    // PartiQL SELECTs without ORDER BY scan in key order (partitions by hash): those that name
+    // partition key values read only their partitions, by value, and pages continue after their
+    // NextToken.
     for round in 0..120 {
         let index = [None, Some("by_group"), Some("by_score")][round % 3];
         let partition_name = if index == Some("by_group") { "group" } else { "pk" };
@@ -2406,7 +2511,11 @@ async fn queries_and_scans_match_a_reference_model() {
             })
             .filter(|(_, _, item)| named.is_empty() || named.iter().any(|value| item[partition_name] == s(value)))
             .collect();
-        expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        expected.sort_by(|left, right| {
+            let by_partition = left.0.partition.cmp(&right.0.partition);
+            let by_partition = if named.is_empty() { Ordering::Equal } else { by_partition };
+            by_partition.then_with(|| (&left.0, &left.1).cmp(&(&right.0, &right.1)))
+        });
         let expected: Vec<&Item> = expected.into_iter().map(|(_, _, item)| item).collect();
         let target = match index {
             None => "diff".to_owned(),
@@ -2840,6 +2949,18 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
                 .map(|sk| update("updupd", sk, "SET filler = :v", Names::new(), values(&[(":v", filler.clone())])))
                 .collect(),
             4_393_257,
+        ),
+        // Measured on 2026-12-25 (payload_updates_placeholder): the name of six characters counts beside
+        // the text as sent.
+        (
+            "a placeholder",
+            (0..11)
+                .map(|sk| {
+                    let names = Names::from([("#f".into(), "filler".into())]);
+                    update("upd", sk, "SET #f = :v", names, values(&[(":v", filler.clone())]))
+                })
+                .collect(),
+            4_393_246,
         ),
         (
             "puts",
@@ -4685,6 +4806,21 @@ async fn an_index_key_of_the_wrong_type_in_a_put_uses_no_token_and_an_operand_do
     assert_eq!(reasons(&send("index", wrong()).await.unwrap_err()), expected);
     send("index", vec![put_item(key("x"), None)]).await.unwrap();
     assert_eq!(reasons(&send("index", wrong()).await.unwrap_err()), expected, "answered for its key, not its token");
+
+    // The same of an update that sets the key (eu-north-1, 2026-12-25, tokens.reason_index_key_update*).
+    let update = || {
+        vec![TransactWriteItem::Update {
+            target: TransactTarget {
+                expression_attribute_names: Names::from([("#s".into(), "status".into())]),
+                ..tx_target(None, values(&[(":one", n(1))]))
+            },
+            key: key("text"),
+            update_expression: "SET #s = :one".into(),
+        }]
+    };
+    assert_eq!(reasons(&send("update", update()).await.unwrap_err()), expected[..1]);
+    send("update", vec![put_item(key("z"), None)]).await.unwrap();
+    assert_eq!(reasons(&send("update", update()).await.unwrap_err()), expected[..1]);
 
     let operand = || {
         vec![TransactWriteItem::Update {
