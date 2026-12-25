@@ -572,7 +572,7 @@ async def test_a_put_whose_hooks_ran_longer_than_those_of_a_cut_one_counts_once(
     assert (await cards.stored())["uses"] == card.uses == 2
 
 
-@pytest.mark.parametrize("failure", ["throttled", "hook"])
+@pytest.mark.parametrize("failure", ["throttled", "hook", "throttled later"])
 @pytest.mark.parametrize("late", ["save", "put"])
 @PUTS
 async def test_a_put_that_fails_after_a_cut_one_keeps_what_the_hook_of_that_one_made(
@@ -582,7 +582,7 @@ async def test_a_put_that_fails_after_a_cut_one_keeps_what_the_hook_of_that_one_
     cards = Cards(client, Card)
     card = await cards.loaded(Card)
     tasks: list[asyncio.Task[Any]] = []
-    waits, goes_on = asyncio.Event(), asyncio.Event()
+    waits, goes_on, sent, cut = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
     made: list[str] = []
 
     async def token(one: Any, _: HookContext) -> None:
@@ -597,7 +597,12 @@ async def test_a_put_that_fails_after_a_cut_one_keeps_what_the_hook_of_that_one_
 
     async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         if request.operation == "PutItem" and asyncio.current_task() is tasks[0]:
+            sent.set()
+            await cut.wait()
             raise dynamoxy.ThrottlingError("too many")
+        if request.operation == "PutItem" and failure == "throttled later" and not cut.is_set():
+            goes_on.set()  # the hooks of the first one end before this one is cut
+            await sent.wait()
         return await call_next(request)
 
     client.hooks.add("before_save", token, model=Card)
@@ -605,12 +610,71 @@ async def test_a_put_that_fails_after_a_cut_one_keeps_what_the_hook_of_that_one_
     tasks.append(asyncio.create_task(getattr(cards.repository, late)(card)))
     await waits.wait()
     await cards.cut_call(getattr(cards.repository, put)(card))
+    cut.set()
     goes_on.set()
     with pytest.raises(dynamoxy.ThrottlingError):
         await tasks[0]
     assert (await cards.stored())["marks"] == card.marks == ["token 0"]
     await getattr(cards.repository, put)(card)
     assert (await cards.stored())["marks"] == card.marks == ["token 0"]
+
+
+@EACH_MODEL
+@PUTS
+@pytest.mark.parametrize("earlier", ["none", "cut before", "cut meanwhile"])
+@pytest.mark.parametrize("failure", ["none", "throttled", "hook", "hook cut"])
+async def test_what_is_assigned_while_a_hook_waits_is_stored(
+    client: dynamoxy.Client, model: type[Any], put: str, earlier: str, failure: str
+) -> None:
+    """It counted as the hook's: made again on the item of a cut one, the put left it out, and a failed one undid it."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    tasks: list[asyncio.Task[Any]] = []
+    waits, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def wait(one: Any, _: HookContext) -> None:
+        if tasks and asyncio.current_task() is tasks[0] and not goes_on.is_set():
+            one.uses += 1
+            waits.set()
+            await goes_on.wait()
+            if failure == "hook":
+                raise dynamoxy.ThrottlingError("the hook's")
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        first = bool(tasks) and asyncio.current_task() is tasks[0]
+        if failure == "throttled" and request.operation == "PutItem" and first:
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", wait, model=model)
+    client.use(fail)
+    card.marks.append("first")
+    if earlier == "cut before":
+        await cards.cut_call(getattr(cards.repository, put)(card))
+    tasks.append(asyncio.create_task(getattr(cards.repository, put)(card)))
+    await waits.wait()
+    if earlier == "cut meanwhile":
+        await cards.cut_call(getattr(cards.repository, put)(card))
+    card.holder = "Bob"
+    card.marks.append("second")
+    vars(card)["draft"] = "mine"
+    if failure == "hook cut":
+        tasks[0].cancel()
+    goes_on.set()
+    if failure == "none":
+        await tasks[0]
+    else:
+        with pytest.raises(asyncio.CancelledError if failure == "hook cut" else dynamoxy.ThrottlingError):
+            await tasks[0]
+        assert (card.holder, card.marks) == ("Bob", ["first", "second"])
+        if earlier != "cut meanwhile":
+            assert card.uses == 0
+        await getattr(cards.repository, put)(card)
+    item = await cards.stored()
+    assert (item["holder"], item["marks"]) == ("Bob", ["first", "second"])
+    if failure != "none":  # else the hook that makes it had run
+        assert item["search"] == "bob"
+    assert (card.holder, card.marks, vars(card)["draft"]) == ("Bob", ["first", "second"], "mine")
 
 
 async def test_many_puts_at_once_that_fail_leave_nothing_of_their_hooks(client: dynamoxy.Client) -> None:

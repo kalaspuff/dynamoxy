@@ -157,7 +157,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Coroutine, Generator, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -433,7 +433,6 @@ class _Hooked:
         "called",
         "failed",
         "held",
-        "keeps",
         "left",
         "reads",
         "runs",
@@ -455,10 +454,43 @@ class _Hooked:
         self.left: dict[str, Any] = {}
         self.failed: bool = False
         self.runs: bool = True
-        #: Whether a later put ended while its hooks ran: what it finds changed may be that one's, and stored.
-        self.keeps: bool = False
         if state is not None:
             state.hooked = [*(state.hooked or ()), self][-_UNDER_WAY:]
+
+    @types.coroutine
+    def run(self, schema: ModelSchema, instance: Any, hooks: Coroutine[Any, Any, None]) -> Generator[Any, Any, None]:
+        """Runs ``hooks``, and tells what they change from what is assigned while they wait.
+
+        That is the application's, or of the hook of another put, which may have stored it: it counts as held before.
+        """
+        resume: Callable[[], Any] = functools.partial(hooks.send, None)
+        while True:
+            try:
+                waits_for = resume()
+            except StopIteration:
+                return
+            values = {name: _copied(value) for name, value in schema.values(instance).items()}
+            beside = _beside(schema, instance)
+            try:
+                sent = yield waits_for
+            except GeneratorExit:
+                hooks.close()
+                raise
+            except BaseException as error:  # noqa: BLE001 - as a cancellation, which is the hooks' to handle
+                resume = functools.partial(hooks.throw, error)
+            else:
+                resume = functools.partial(hooks.send, sent)
+            for name, value in schema.values(instance).items():
+                if schema.differs(name, values[name], value):
+                    self.held[name] = _copied(value)
+            for held, then, now in zip(self.beside, beside, _beside(schema, instance), strict=True):
+                for name in then.keys() | now.keys():
+                    if then.get(name, _ABSENT) is now.get(name, _ABSENT):
+                        continue
+                    if name in now:
+                        held[name] = now[name]
+                    else:
+                        held.pop(name, None)
 
     def ran(self, schema: ModelSchema, instance: Any) -> None:
         """The hooks have run: the last ones for now, whose changes are on top of those of other puts."""
@@ -533,13 +565,11 @@ class _Hooked:
         if state is not None and state.hooked and self in state.hooked:
             at = state.hooked.index(self)
             running = [one for one in state.hooked[:at] if one.runs]  # it stored nothing of theirs
-            for one in running:
-                one.keeps = True
             state.hooked = [*running, *state.hooked[at + 1 :]] or None
 
     def _put_back(self, schema: ModelSchema, instance: Any) -> None:
-        if self.keeps or not self._is_current(schema.state(instance)):
-            return  # its values may be newer, or stored
+        if not self._is_current(schema.state(instance)):
+            return  # its values may be newer
         for name, value in self.before.items():
             if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
@@ -3258,7 +3288,8 @@ class Repository[M]:
         """Runs the ``before_save`` hooks; what they changed. An error of one leaves the instance as it was."""
         hooked = _Hooked(self.schema, instance)
         try:
-            await self.client.hooks.run("before_save", instance, self._context(operation))
+            hooks = self.client.hooks.run("before_save", instance, self._context(operation))
+            await hooked.run(self.schema, instance, hooks)
         except BaseException:
             hooked.ran(self.schema, instance)
             hooked.undo(self.schema, instance)
