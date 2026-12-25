@@ -304,11 +304,19 @@ class ItemNotFoundError(DynamoxyError):
         key: The key that was looked up.
     """
 
-    def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: type[Any] | None = None,
+        key: dict[str, Any] | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
         super().__init__(message)
         self.model = model
         self.key = key
         self.message: str | None = message
+        _copy_service_fields(self, cause)
 
 
 def condition_failed(

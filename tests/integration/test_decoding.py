@@ -16,7 +16,7 @@ import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, sort_key
+from dynamoxy import Attr, Model, PartitionKey, PydanticModel, SortKey, attr, field, partition_key, sort_key
 from dynamoxy.codecs import AnyCodec
 
 
@@ -141,6 +141,35 @@ async def test_keys_stored_in_another_form_address_their_item(client: dynamoxy.C
     assert await devices.table.scan(consistent=True).all() == []
 
 
+class Member(PydanticModel, table="decoding-members"):
+    """Validators that normalize run on reads, so an instance never shows the key as another writer stored it."""
+
+    pk: Annotated[str, PartitionKey(template="TENANT#{tenant}")] = ""
+    email: Annotated[str, SortKey(), pydantic.AfterValidator(str.lower)]
+    tenant: Annotated[str, pydantic.AfterValidator(str.lower)]
+    name: str = ""
+
+
+async def test_a_key_that_a_pydantic_validator_normalizes_is_written_as_stored(client: dynamoxy.Client) -> None:
+    await client.create_tables(Member)
+    members = client.model(Member)
+    key = {"pk": "TENANT#Acme", "email": "Ada@Example.com"}
+    await members.table.put({**key, "tenant": "Acme", "name": "a"})
+    member = await members.get_or_raise(key)
+    assert (member.email, member.tenant, member.primary_key()) == ("ada@example.com", "acme", key)
+    member.name = "b"
+    await members.save(member)
+    await members.update(member, attr(Member.name).set("c"))
+    stored = await members.table.scan(consistent=True).all()
+    assert [(item["pk"], item["email"], item["name"]) for item in stored] == [(key["pk"], key["email"], "c")]
+    member.email = "bob@example.com"  # another item
+    with pytest.raises(ValueError, match="the key of this instance changed"):
+        await members.save(member)
+    member.email = "ada@example.com"
+    await members.delete(member)
+    assert await members.table.scan(consistent=True).all() == []
+
+
 class Hook(Model, table="decoding-hooks"):
     """Free-form JSON: webhook payloads and UI state."""
 
@@ -180,3 +209,10 @@ async def test_json_values_read_their_numbers_as_json_does(client: dynamoxy.Clie
     assert read.payload == payload
     as_json = json.loads(read.model_dump_json())
     assert as_json == {"hook_id": "h1", "payload": payload}, "numbers, not the strings pydantic makes of Decimals"
+    # A set or binary data that another writer stored is no JSON: refused, not converted to a list or text.
+    await hooks.table.put({"hook_id": "h3", "payload": {"tags": {"a"}}})
+    await pydantic_hooks.table.put({"hook_id": "h3", "payload": {"tags": {"a"}}})
+    with pytest.raises(dynamoxy.ItemDecodeError, match="payload: cannot decode a stored dict"):
+        await hooks.get(Hook.hook_id.eq("h3"))
+    with pytest.raises(dynamoxy.ItemDecodeError):
+        await pydantic_hooks.get(attr(PydanticHook.hook_id).eq("h3"))

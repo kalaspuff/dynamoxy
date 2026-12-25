@@ -155,6 +155,11 @@ async def test_unsealed_cursors_must_hold_the_key_attributes_of_the_read(client_
         {"mailbox": "ada@example.com"},
         {"mailbox": "ada@example.com", "seq": 1, "sender": "ada@example.com"},
         {"mailbox": "ada@example.com", "other": 1},
+        # The right names, with values that no key of the table has.
+        {"mailbox": "ada@example.com", "seq": "1"},
+        {"mailbox": "ada@example.com", "seq": None},
+        {"mailbox": "ada@example.com", "seq": True},
+        {"mailbox": "ada@example.com", "seq": [1]},
     ):
         cursor = encode_cursor(key)
         assert cursor is not None
@@ -164,6 +169,9 @@ async def test_unsealed_cursors_must_hold_the_key_attributes_of_the_read(client_
                 with pytest.raises(dynamoxy.InvalidCursorError, match="key attributes"):
                     await read
         assert collected.calls == 0
+    for value in (1, "", b"a", None):
+        with pytest.raises(dynamoxy.InvalidCursorError, match="key attributes"):
+            await messages.scan().after(encode_cursor({"mailbox": value, "seq": 1}) or "").page()
     index_cursor = encode_cursor({"mailbox": "ada@example.com", "seq": 1, "sender": "ada@example.com"})
     assert index_cursor is not None
     by_sender = messages.query(Message.sender.eq("ada@example.com"), index=Message.by_sender)

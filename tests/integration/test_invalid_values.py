@@ -520,6 +520,8 @@ async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dyn
     await tally.update(typed.names.append_or_create(["a", "b"]))
     await tally.update(typed.names.append(["c", "d"]))
     assert (tally.count.root, tally.names) == (4, Pair(["a", "b", "c", "d"]))
+    await tally.update(dynamoxy.F("count").add(-1))  # an amount is not held to the rules of the sum
+    assert tally.count.root == 3
     # Neither is one appended through an untyped path, where the list it is a part of has two (#422).
     await tally.update(dynamoxy.F("names").append(["e"]))
     await tally.update(dynamoxy.F("names").prepend(["z"]))

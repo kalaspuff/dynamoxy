@@ -75,6 +75,7 @@ from dynamoxy._patching import (
 from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
+from dynamoxy.codecs import AnyCodec, Codec, IntCodec, OptionalCodec, RootModelCodec
 from dynamoxy.constraints import (
     GUARD_PREFIX,
     MissingGuard,
@@ -108,11 +109,13 @@ from dynamoxy.errors import (
 )
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import (
+    Arithmetic,
     Condition,
     ExpressionBuilder,
     F,
     IfNotExists,
     KeyValue,
+    ListAppend,
     Path,
     UpdateAction,
     Value,
@@ -142,11 +145,15 @@ from dynamoxy.schema import (
     _copied,
     _KnownValues,
     _makes_value,
+    at_steps,
     invalid_given,
+    member_field,
     prefix_of,
     registry_generation,
     schema_of,
+    stores_guards,
     unreadable_document,
+    unreadable_value,
 )
 
 if TYPE_CHECKING:
@@ -975,6 +982,8 @@ class Repository[M]:
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
                 schema.check_templates(target)
+                if not all(target.values()):
+                    schema.check_key_values(target)
                 schema.check_prefix(target)
                 return target
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
@@ -1685,6 +1694,7 @@ class Repository[M]:
                     f"{type(value).__name__}: give field values as {self.schema.key_argument(field.name)} instead"
                 )
             self.schema._check_template(field, value)
+        self.schema.check_key_values(key, reading=True)
         table_sort = self.schema.sort_key
         if table_sort is not None and table_sort.attribute in key:
             self.schema.check_prefix(key)  # another entity's item otherwise
@@ -1951,6 +1961,99 @@ class Repository[M]:
             raise validation_error(
                 f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
             )
+
+    def _check_untyped(self, spec: FieldSpec, action: UpdateAction) -> None:
+        """Refuses what an ``action`` on an untyped path (``F("limits", "tries")``) stores and ``spec`` does not read.
+
+        A typed path has checked its values itself, and the caller checks a whole field's value.
+
+        Raises:
+            ValidationError: A value is not of the type of what the path leads to.
+        """
+        operand = action.operand
+        if (
+            action.kind == "ADD"
+            and type(operand) is Value
+            and type(operand.value) is int
+            and type(spec.codec) is IntCodec
+        ):
+            return  # the common case, which nothing refuses (a path into a number leads nowhere)
+        steps = action.path.elements[1:]
+        codec, _ = at_steps(spec.codec, steps)
+        if codec is None or not isinstance(codec, Codec):
+            return
+        amounts: list[Any] = []  # numbers added
+        values: list[tuple[Any, bool]] = []
+        if action.kind == "SET":
+            given = operand.default if isinstance(operand, IfNotExists) else operand
+            nothing = isinstance(given, Value) and given.value is None  # a NULL is stored, not removed
+            if steps or nothing or isinstance(operand, ListAppend):
+                values = stored_literals(operand)
+            if isinstance(operand, Arithmetic):
+                amounts = [value for part in (operand.left, operand.right) for value, _ in stored_literals(part)]
+        elif action.kind == "ADD" and isinstance(operand, Value):
+            if isinstance(operand.value, (set, frozenset)):
+                values = [(operand.value, False)]
+            else:
+                amounts = [operand.value]
+        checks: list[tuple[Any, Any, bool]] = [(codec, value, part) for value, part in values]
+        inner = codec
+        while isinstance(inner, (OptionalCodec, RootModelCodec)):
+            inner = inner.inner
+        # Only the type of an amount is checked: the rules of a RootModel are for the sum.
+        if isinstance(inner, (IntCodec, AnyCodec)) or inner.dynamo_type not in (None, "N"):
+            checks += [(inner, amount, False) for amount in amounts]
+        for reads, value, part in checks:
+            stored = _as_stored(value)
+            if stored is MISSING:
+                continue  # said when the request is built
+            problem = unreadable_value(reads, stored, part=part)
+            if problem is not None:
+                at = f" (at {action.path.shown()})" if steps else ""
+                raise validation_error(
+                    f"{self.model_class.__name__}.{spec.name}: {problem}{at}",
+                    [FieldError(spec.name, f"{problem}{at}", value)],
+                )
+
+    def _checked_member(self, spec: FieldSpec, action: UpdateAction) -> UpdateAction:
+        """``action`` on a path into ``spec``, checked by the field of a nested document that it writes, if any.
+
+        A value set outright must satisfy that field (and is stored as its validators return it), and
+        a field that every document needs cannot be removed: the item would not read back.
+
+        Raises:
+            ValidationError: The field refuses the value, or its removal.
+        """
+        member = member_field(spec.codec, action.path.elements[1:])
+        if member is None:
+            return action
+        operand = action.operand
+        default = isinstance(operand, IfNotExists)
+        given = operand.default if isinstance(operand, IfNotExists) else operand
+        problem: str | None = None
+        value: Any = None
+        if action.kind == "REMOVE":
+            if member.empty() is MISSING and not member.has_default:
+                problem = "is required and cannot be removed: set a value instead"
+        elif action.kind == "SET" and isinstance(given, Value) and given.value is not None:
+            value = given.value if action.path._encoder is not None else _as_stored(given.value)
+            if value is MISSING:
+                return action  # said when the request is built
+            value = member.codec.decode(value)
+            try:
+                checked = member.validate(value)
+            except ValueError as error:
+                problem = f"holds an invalid value: {error}"
+            else:
+                if checked is not value and checked != value:
+                    stored = Value(member.codec.encode(checked))
+                    return UpdateAction("SET", action.path, IfNotExists(action.path, stored) if default else stored)
+        if problem is None:
+            return action
+        problem = f"{problem} (at {action.path.shown()})"
+        raise validation_error(
+            f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)]
+        )
 
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
         """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
@@ -2314,6 +2417,11 @@ class Repository[M]:
         state = self.schema.state(instance)
         return state.stored if state is not None and state.loaded else None
 
+    def _copy_call(self) -> str:
+        """How messages write the copy of an instance (``copy()`` of a pydantic model is pydantic's own)."""
+        method = "model_copy" if hasattr(self.model_class, "model_copy") else "copy"
+        return f"create(instance.{method}(...))"
+
     def _check_key_unchanged(self, stored: dict[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
         """The key of the ``stored`` item, which a write through a loaded instance (whose key is ``item``'s) addresses.
 
@@ -2328,7 +2436,7 @@ class Repository[M]:
         if key is None:
             raise ValueError(
                 f"{self.model_class.__name__}: the key of this instance changed since it was loaded, and DynamoDB "
-                "cannot change keys: write the new item from a copy (create(instance.copy())) and delete the old one"
+                f"cannot change keys: write the new item from a copy ({self._copy_call()}) and delete the old one"
             )
         return key
 
@@ -3377,7 +3485,7 @@ class Repository[M]:
             if spec.name in schema._key_template_fields:
                 raise ValueError(
                     f"{self.model_class.__name__}.{spec.name} is part of the key (a key template uses it) and cannot "
-                    "be updated: write the new item from a copy (create(instance.copy())) and delete the old one"
+                    f"be updated: write the new item from a copy ({self._copy_call()}) and delete the old one"
                 )
             if spec.immutable:
                 if not isinstance(action, FirstSet):
@@ -3387,7 +3495,11 @@ class Repository[M]:
             encoder = spec.codec if len(elements) == 1 else action.path._encoder
             for value, part in stored_literals(action.operand) if action.kind == "SET" else ():
                 self._check_readable(spec, encoder, value, part=part)
-            if len(elements) == 1:
+            if action.path._encoder is None:
+                self._check_untyped(spec, action)
+            if len(elements) > 1:
+                actions_list[position] = self._checked_member(spec, action)
+            else:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
                     literals[spec.name] = schema.decode_given(spec, value)
@@ -3512,8 +3624,15 @@ class Repository[M]:
             else []
         )
         # Values of the instance that its item may not get, but may hold already (stored before the template had its
-        # separator): only the item says whether the upsert would store them.
-        unfit = self._unfit(held, completion) if completion and instance is not None else []
+        # separator): only the item says whether the upsert would store them. So is it for the key of an upsert by key.
+        given_values: Mapping[str, Any] = completion
+        unfit: list[FieldSpec] = []
+        if instance is not None:
+            if completion:
+                unfit = self._unfit(held, completion)
+        elif upsert and any(spec.separators for spec in schema._key_specs):
+            given_values = self._key_field_values(key)
+            unfit = [spec for spec in self._unfit(None, given_values) if spec.role is not None]
         if unfit:
             loaded = stored_old = None
             parts.extend(schema._path(spec.attribute).exists() for spec in unfit)
@@ -3601,7 +3720,7 @@ class Repository[M]:
             if stored_old is None and needs_item:
                 raise self._item_gone(key, None)
             schema.check_separators(
-                [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], completion
+                [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], given_values
             )
         if made_of and stored_old is not None:
             for name, (spec, needed) in list(made_of.items()):
@@ -5304,7 +5423,7 @@ class Repository[M]:
                 f"{name} already exists (see .key)", model=self.model_class, key=key, item=stored, cause=error
             )
         if mode == "update" and stored is None and not write.upsert:
-            return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key)
+            return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key, cause=error)
         if write.needs_item and stored is None:
             return self._item_gone(key, error)
         if (
@@ -6133,6 +6252,19 @@ def _lock_name(key: Mapping[str, Any]) -> str:
     return repr(sorted((name, stored_identity(value)) for name, value in key.items()))
 
 
+def _as_stored(value: Any) -> Any:
+    """``value`` as a read gives it once it is stored, or ``MISSING`` for one that DynamoDB has no type for."""
+    try:
+        return _core.value_from_wire(_core.value_to_wire(value))
+    except (TypeError, ValueError, ValidationError):
+        return MISSING
+
+
+def _shares_table(schema: ModelSchema) -> bool:
+    """Whether the table may hold guard items of other models."""
+    return schema.rest_claims() is not None or (schema.table is not None and stores_guards(schema.table))
+
+
 def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool) -> dict[str, Any]:
     """Keyword arguments of ``Query``/``Scan`` that keep a read to the items of one model.
 
@@ -6141,7 +6273,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
       projected it into such indexes - so entries without one pass, and the items are checked
       on the client once they are known (``hydrate()``).
     * Models with unique attributes and no entity type skip guard items, by their partition key
-      prefix. Queries of the table, of local indexes and of global indexes keyed on the table's
+      prefix, and so do scans of a model without either whose table holds other models, which may
+      have unique attributes. Queries of the table, of local indexes and of global indexes keyed on the table's
       partition key need no filter: they select one partition key value (and DynamoDB refuses
       filters on the key attributes of what a query reads).
     * Models without an entity leave out the items that another model's entity claims, and
@@ -6198,7 +6331,9 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
             options["auto_filter"] = schema._path(table_sort.attribute).begins_with(prefix)
         elif spec is not None and (spec.sort_key is None or spec.sort_key.attribute != table_sort.attribute):
             options["checks"] = (_prefix_check(table_sort.attribute, prefix),)
-    elif schema.unique_fields and schema.partition_key is not None:
+    elif schema.partition_key is not None and (
+        schema.unique_fields or (not query and schema.partition_key.codec.key_type() == "S" and _shares_table(schema))
+    ):
         partition = schema.partition_key.attribute
         target_keys = (
             {spec.partition_key.attribute, *([spec.sort_key.attribute] if spec.sort_key else ())}

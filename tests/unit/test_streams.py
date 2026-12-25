@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import pickle
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -46,6 +46,35 @@ class Sticker(Model, table="notes"):
 
     pk: Attr[str] = partition_key()
     color: Attr[str] = field(default="yellow")
+
+
+class Pair:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class PairCodec(dynamoxy.Codec[Pair]):
+    dynamo_type = "S"
+
+    def validate(self, value: Any) -> Pair:
+        return value
+
+    def encode(self, value: Pair) -> str:
+        return value.text
+
+    def decode(self, value: Any) -> Pair:
+        return Pair(value)
+
+
+class Bond(Model, table="bonds", entity="Bond"):
+    pk: Attr[str] = partition_key(template="BOND#{pair}")
+    pair: Attr[Pair] = field(codec=PairCodec())
+
+
+class Leg(Model, table="bonds", entity="Leg"):
+    pk: Attr[str] = partition_key(template="BOND#{bond}#{leg}")
+    bond: Attr[str]
+    leg: Attr[str]
 
 
 def record(
@@ -286,6 +315,111 @@ def test_a_key_that_fits_several_models_is_refused() -> None:
     assert caught.value.key == {"pk": "NOTE#n2"}
 
 
+class Parcel(Model, table="parcels", entity="Parcel"):
+    pk: Attr[str] = partition_key(template="C#{customer}")
+    sk: Attr[str] = sort_key(template="PARCEL#{parcel}")
+    customer: Attr[str]
+    parcel: Attr[str]
+
+
+class ParcelLine(Model, table="parcels", entity="ParcelLine"):
+    pk: Attr[str] = partition_key(template="C#{customer}")
+    sk: Attr[str] = sort_key(template="PARCEL#{parcel}#LINE#{line}")
+    customer: Attr[str]
+    parcel: Attr[str]
+    line: Attr[int]
+
+
+class ParcelNote(Model, table="parcels", entity="ParcelNote"):
+    """Its keys have no form: they say nothing about whose they are."""
+
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+PARCEL = {"pk": "C#1", "sk": "PARCEL#5"}
+LINE = {"pk": "C#1", "sk": "PARCEL#5#LINE#1"}
+#: Of a parcel stored before values were checked for separators: no template of the table renders it.
+OLDER = {"pk": "C#1", "sk": "PARCEL#5#b"}
+
+
+def models_of(key: dict[str, Any], *models: type[Any], table: str = "parcels") -> list[type[Any]]:
+    """The models of the three kinds of records that hold no image, which are always the same."""
+    event = [
+        record("MODIFY", key, sequence="1", view="KEYS_ONLY", table=table),
+        record("REMOVE", key, sequence="2", view="NEW_IMAGE", table=table),
+        record("INSERT", key, sequence="3", view="OLD_IMAGE", table=table),
+    ]
+    found = [change.model for change in streams.changes(event, *models)]
+    assert found == found[:1] * 3 or not found
+    return found[:1]
+
+
+def test_a_key_without_images_is_the_models_whose_template_could_have_rendered_it() -> None:
+    assert models_of(LINE, Parcel) == [], "a line's, whose model was not given"
+    assert models_of(LINE, ParcelLine) == [ParcelLine]
+    assert models_of(LINE, Parcel, ParcelLine) == [ParcelLine]
+    for given in ((Parcel,), (Parcel, ParcelLine)):
+        assert models_of(PARCEL, *given) == [Parcel]
+    assert models_of(PARCEL, ParcelLine) == []
+
+
+def test_a_key_that_no_template_could_have_rendered_is_compared_by_its_prefix() -> None:
+    assert models_of(OLDER, Parcel) == [Parcel]
+    with pytest.raises(dynamoxy.StreamRecordError, match="fits several models: Parcel, ParcelLine"):
+        models_of(OLDER, Parcel, ParcelLine)
+    assert models_of({**LINE, "sk": "PARCEL#5#LINE#one"}, Parcel) == [Parcel], "a line's number is one"
+
+
+def test_a_model_whose_keys_have_no_form_can_have_written_any_key() -> None:
+    for key in (PARCEL, LINE, OLDER):
+        assert models_of(key, ParcelNote) == [ParcelNote]
+        with pytest.raises(dynamoxy.StreamRecordError, match="fits several models"):
+            models_of(key, Parcel, ParcelLine, ParcelNote)
+
+
+def test_a_key_that_other_models_render_too_is_the_given_ones() -> None:
+    key = {"pk": "NOTE#n1"}
+    assert models_of(key, Note, table="notes") == [Note], "as it is of a class that was declared again"
+    assert models_of(key, Memo, table="notes") == [Memo]
+
+
+def test_fields_that_allow_separators_render_keys_that_hold_them() -> None:
+    class File(Model, table="files", entity="File"):
+        pk: Attr[str] = partition_key(template=dynamoxy.KeyTemplate("FILE#{path}", allow_separators=["path"]))
+        path: Attr[str]
+
+    class Version(Model, table="files", entity="Version"):
+        pk: Attr[str] = partition_key(template="FILE#{name}#V#{number}")
+        name: Attr[str]
+        number: Attr[int]
+
+    key = {"pk": "FILE#a#V#1"}
+    assert models_of(key, File, table="files") == [File], "a path may be a#V#1"
+    assert models_of(key, Version, table="files") == [Version]
+    with pytest.raises(dynamoxy.StreamRecordError, match="fits several models: File, Version"):
+        models_of(key, File, Version, table="files")
+    assert models_of({"pk": "FILE#a#b"}, File, Version, table="files") == [File]
+
+
+def test_keys_of_a_codec_of_the_applications_may_hold_anything() -> None:
+    stored = Bond(pair=Pair("a#b")).to_item()
+    assert models_of({"pk": stored["pk"]}, Bond, table="bonds") == [Bond]
+
+
+def test_an_unlisted_model_whose_declaration_is_refused_claims_no_key() -> None:
+    class Good(Model, table="halves", entity="Good"):
+        pk: Attr[str] = partition_key(template="H#{a}")
+        a: Attr[str]
+
+    class Broken(Model, table="halves", entity="Broken"):
+        pk: Attr[str] = partition_key(template="H#{nowhere}")
+
+    with pytest.raises(TypeError):
+        schema_of(Broken)
+    assert models_of({"pk": "H#a#b"}, Good, table="halves") == [Good]
+
+
 def test_an_image_that_does_not_fit_raises_with_the_sequence_number() -> None:
     broken = user_item()
     del broken["name"]
@@ -414,6 +548,17 @@ def test_the_records_after_one_that_does_not_decode_are_read_one_at_a_time() -> 
         with contextlib.suppress(dynamoxy.StreamRecordError):
             read += [change.sequence_number for change in streams.changes(one, User)]
     assert read == ["1", "3"]
+
+
+def test_the_time_of_a_change_is_in_utc_whatever_the_zone_of_the_record() -> None:
+    moment = datetime(2026, 1, 2, 3, 4, tzinfo=timezone(timedelta(hours=2)))
+    record = {
+        "eventName": "REMOVE",
+        "dynamodb": {"Keys": {"user_id": {"S": "u"}}, "ApproximateCreationDateTime": moment},
+    }
+    [change] = streams.changes([record], User)
+    assert change.created_at is not None
+    assert change.created_at.isoformat() == "2026-01-02T01:04:00+00:00"
 
 
 def test_records_from_boto3() -> None:

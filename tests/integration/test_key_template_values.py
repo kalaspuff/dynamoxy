@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import inspect
+import uuid
 from collections.abc import Callable
 from typing import Annotated
 
@@ -333,3 +334,52 @@ async def test_an_instance_behind_its_item_is_not_refused_for_what_it_holds(
     await ranked.update(model.player_id.eq("1"), F("points").set(999))
     with pytest.raises(dynamoxy.ValidationError, match="points"):
         await ranked.update(loaded, F("points").add(1))
+
+
+class PerTenant(Model, table="per-tenant-values"):
+    """A unique value per tenant, whose template reads a key field that has no template itself."""
+
+    tenant: Attr[str] = partition_key()
+    user: Attr[str] = sort_key()
+    email: Attr[str] = field(default="")
+    tenant_email: Attr[str] = field(template="EMAIL#{tenant}#{email}", unique=True)
+
+
+async def test_an_upsert_by_key_creates_no_item_whose_key_holds_a_separator(client: dynamoxy.Client) -> None:
+    await client.create_tables(PerTenant)
+    users = client.model(PerTenant)
+    key = (PerTenant.tenant.eq("t#a"), PerTenant.user.eq("1"))
+
+    async def in_transaction() -> None:
+        async with client.transaction() as tx:
+            tx.update(key, PerTenant.email.set("c"), upsert=True)
+
+    for upsert in (
+        lambda: users.update(key, PerTenant.email.set("c"), upsert=True),
+        lambda: users.update(key, PerTenant.email.set("c"), upsert=True, token=uuid.uuid4().hex),
+        lambda: users.patch(key, {"email": "c"}, fields=["email"], upsert=True),
+        in_transaction,
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^PerTenant\.tenant: must not contain '#'"):
+            await upsert()
+    assert await users.table.scan().all() == [], "neither the item nor a guard"
+    # An item stored with such a key, before the template had its separator, can be updated.
+    await users.table.put({"tenant": "t#a", "user": "1", "n": 1})
+    updated = await users.update(key, PerTenant.email.set("c"), upsert=True)
+    assert updated.tenant_email == "EMAIL#t#a#c"
+
+
+class Place(dynamoxy.Document):
+    city: Attr[str]
+
+
+class Visit(Model, table="visits-301"):
+    pk: Attr[str] = partition_key(template="PLACE#{place}#{n}")
+    place: Attr[Place]
+    n: Attr[int]
+
+
+def test_the_text_of_a_document_in_a_key_holds_no_separator() -> None:
+    assert Visit(place=Place(city="Oslo"), n=1).primary_key() == {"pk": "PLACE#{'city': 'Oslo'}#1"}
+    with pytest.raises(dynamoxy.ValidationError, match="must not contain '#'"):
+        Visit(place=Place(city="a#b"), n=1)
