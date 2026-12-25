@@ -1961,11 +1961,8 @@ class Repository[M]:
         amounts: list[Any] = []  # numbers added
         values: list[tuple[Any, bool]] = []
         if action.kind == "SET":
-            nothing = (
-                isinstance(operand, IfNotExists)
-                and isinstance(operand.default, Value)
-                and operand.default.value is None
-            )
+            given = operand.default if isinstance(operand, IfNotExists) else operand
+            nothing = isinstance(given, Value) and given.value is None  # a NULL is stored, not removed
             if steps or nothing or isinstance(operand, ListAppend):
                 values = stored_literals(operand)
             if isinstance(operand, Arithmetic):

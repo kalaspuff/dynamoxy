@@ -173,6 +173,7 @@ UNTYPED: dict[str, tuple[str, Callable[[], Any]]] = {
         lambda: F("counts", "z").set(F("counts", "z").if_not_exists(0.5) + 1),
     ),
     "a number added to a missing text": ("limits", lambda: F("limits", "note").add(1)),
+    "None for a number that has a default": ("score", lambda: F("score").set(None)),
     "None as a default of a number": ("score", lambda: F("score").set_if_not_exists(None)),
     "a number in a list of texts": ("names", lambda: F("names", 0).set(5)),
     "a number appended to it": ("names", lambda: F("names").append([5])),
