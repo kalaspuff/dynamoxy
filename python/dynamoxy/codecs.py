@@ -1442,7 +1442,13 @@ class DocumentCodec(Codec[Any]):
 
     @override
     def member(self, key: str) -> Codec[Any] | None:
-        field = self._schema().fields.get(key)
+        schema = self._schema()
+        field = schema.attributes.get(key)
+        if field is None and (named := schema.fields.get(key)) is not None:
+            raise ValueError(
+                f"{self.model.__name__}.{key} is stored as {named.attribute!r}, and a path names what is stored: "
+                f"write [{named.attribute!r}]"
+            )
         return field.codec if field is not None else None
 
     @override

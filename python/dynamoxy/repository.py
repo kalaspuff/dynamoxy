@@ -141,6 +141,7 @@ from dynamoxy.schema import (
     _KnownValues,
     _makes_value,
     invalid_given,
+    member_field,
     prefix_of,
     registry_generation,
     schema_of,
@@ -957,6 +958,8 @@ class Repository[M]:
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
                 schema.check_templates(target)
+                if not all(target.values()):
+                    schema.check_key_values(target)
                 schema.check_prefix(target)
                 return target
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
@@ -1664,6 +1667,7 @@ class Repository[M]:
                     f"{type(value).__name__}: give field values as {self.schema.key_argument(field.name)} instead"
                 )
             self.schema._check_template(field, value)
+        self.schema.check_key_values(key, reading=True)
         table_sort = self.schema.sort_key
         if table_sort is not None and table_sort.attribute in key:
             self.schema.check_prefix(key)  # another entity's item otherwise
@@ -1930,6 +1934,43 @@ class Repository[M]:
             raise validation_error(
                 f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
             )
+
+    def _checked_member(self, spec: FieldSpec, action: UpdateAction) -> UpdateAction:
+        """``action`` on a path into ``spec``, checked by the field of a nested document that it writes, if any.
+
+        A value set outright must satisfy that field (and is stored as its validators return it), and
+        a field that every document needs cannot be removed: the item would not read back.
+
+        Raises:
+            ValidationError: The field refuses the value, or its removal.
+        """
+        member = member_field(spec.codec, action.path.elements[1:])
+        if member is None:
+            return action
+        operand = action.operand
+        default = isinstance(operand, IfNotExists)
+        given = operand.default if isinstance(operand, IfNotExists) else operand
+        problem: str | None = None
+        value: Any = None
+        if action.kind == "REMOVE":
+            if member.empty() is MISSING and not member.has_default:
+                problem = "is required and cannot be removed: set a value instead"
+        elif action.kind == "SET" and isinstance(given, Value) and given.value is not None:
+            value = self.schema.decode_given(member, given.value)
+            try:
+                checked = member.validate(value)
+            except ValueError as error:
+                problem = f"holds an invalid value: {error}"
+            else:
+                if checked is not value and checked != value:
+                    stored = Value(member.codec.encode(checked))
+                    return UpdateAction("SET", action.path, IfNotExists(action.path, stored) if default else stored)
+        if problem is None:
+            return action
+        problem = f"{problem} (at {action.path.shown()})"
+        raise validation_error(
+            f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)]
+        )
 
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
         """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
@@ -3355,7 +3396,9 @@ class Repository[M]:
             encoder = spec.codec if len(elements) == 1 else action.path._encoder
             for value, part in stored_literals(action.operand) if action.kind == "SET" else ():
                 self._check_readable(spec, encoder, value, part=part)
-            if len(elements) == 1:
+            if len(elements) > 1:
+                actions_list[position] = self._checked_member(spec, action)
+            else:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
                     literals[spec.name] = schema.decode_given(spec, value)

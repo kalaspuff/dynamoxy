@@ -1759,7 +1759,7 @@ class ModelSchema:
             self._key_owners_cache = owners
         return owners
 
-    def check_key_values(self, item: Mapping[str, Any]) -> None:
+    def check_key_values(self, item: Mapping[str, Any], *, reading: bool = False) -> None:
         """Refuses empty text or binary in an attribute that keys the table or one of its indexes.
 
         DynamoDB refuses such a value in a key attribute (``The AttributeValue for a key attribute
@@ -1775,7 +1775,7 @@ class ModelSchema:
                 kind = "text" if isinstance(value, str) else "binary value"
                 hint = (
                     "give it a value"
-                    if keyed == "the table"
+                    if reading or keyed == "the table"
                     else "make the field optional: None stores no attribute, which leaves the item out of the index"
                 )
                 problem = (
@@ -2914,7 +2914,10 @@ class ModelSchema:
             if spec.template is not None and spec.template.fields:
                 needs += f" (or {', '.join(self.key_argument(name) for name in spec.template.fields)})"
             raise ValueError(f"{self.model.__name__}: the key needs {needs}")
-        return spec.codec.encode(self._checked_key(spec, value))
+        stored = spec.codec.encode(self._checked_key(spec, value))
+        if not stored:
+            self.check_key_values({spec.attribute: stored}, reading=True)
+        return stored
 
     def key_from(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, Any]:
         """The stored primary key from user arguments.
@@ -2946,6 +2949,8 @@ class ModelSchema:
             }
             if self._templated_keys:
                 self.check_templates(key)
+            if not all(key.values()):
+                self.check_key_values(key)
             self.check_prefix(key)
             return key
         positional = list(args)
@@ -2977,6 +2982,8 @@ class ModelSchema:
                     break
                 key[spec.attribute] = spec.codec.encode(self._checked_key(spec, value.value))
             else:
+                if not all(key.values()):
+                    self.check_key_values(key)
                 self.check_prefix(key)
                 return key
         return self.key_from((), self.named_values(args, method))
@@ -3845,6 +3852,20 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
 def _holds_documents(codec: object) -> bool:
     inner = getattr(codec, "inner", None)
     return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
+
+
+def member_field(codec: Any, steps: Iterable[str | int]) -> FieldSpec | None:
+    """The field of a nested document that ``steps`` lead to from a value of ``codec`` (``None``: to no field)."""
+    field: FieldSpec | None = None
+    for step in steps:
+        if codec is None:
+            return None
+        while isinstance(codec, (OptionalCodec, RootModelCodec)):
+            codec = codec.inner
+        document = isinstance(codec, DocumentCodec) and isinstance(step, str)
+        field = schema_of(codec.model).attributes.get(step) if document else None
+        codec = codec.element() if isinstance(step, int) else codec.member(step)
+    return field
 
 
 def unreadable_document(codec: Any, encoded: Any, *, part: bool = False) -> str | None:
