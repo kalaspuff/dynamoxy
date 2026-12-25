@@ -792,8 +792,8 @@ def F(name: str, *elements: str | int) -> Path[Any]:  # noqa: N802 - mirrors com
     """An untyped path: ``F("address", "city")`` or ``F("address")["city"]``.
 
     Values compared with untyped paths are stored as given (they must be DynamoDB-compatible:
-    str, int, float, Decimal, bytes, bool, None, list, dict or set). An ``update()`` of a model refuses those that
-    its field would not read back.
+    str, int, float, Decimal, bytes, bool, None, list, dict or set). An ``update()`` of a model refuses those of a
+    type that its field would not read back.
     """
     return Path(name, *elements)
 

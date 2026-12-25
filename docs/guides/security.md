@@ -177,6 +177,6 @@ assert await list_articles("a1", ["title"]) == []
   `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured, as the AWS SDKs do.
 - **Map errors to answers.** `ValidationError` (`InvalidCursorError` included) is invalid input
   (400 or 422), in a single write, a transaction, a batch or a PartiQL statement. What only DynamoDB refuses (a key over
-  2,048 bytes) raises `TransactionCanceledError` from a transaction and `UnprocessedItemsError` from a batch; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
+  2,048 bytes) raises `TransactionCanceledError` from a transaction (which a write that sets a `unique` value is) and `UnprocessedItemsError` from a batch; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
   stored item that does not fit its model, 500; `WriteOutcomeUnknownError` 504 (the write may have been
   applied), `AfterHookError` 500 (it was applied, its hook failed), and others 503 when `.retryable`. Do not return `str(error)` of other errors to clients.

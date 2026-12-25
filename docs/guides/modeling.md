@@ -304,8 +304,9 @@ class Reading(Base, table="readings"):
   (`class Address(dynamoxy.Document, datetime_format="iso_z")`). Plain pydantic models nested in a
   model use the `Annotated` form.
 - Reading accepts ISO text in either style whatever the format: `Z` or an offset, with or without
-  fractional seconds. Items written by other services, or before a change of the format, decode, but for epoch
-  numbers in a field that is now ISO.
+  fractional seconds. Items written by other services, or as ISO text before a change to an epoch format, decode.
+  A field that is now ISO does not read epoch numbers, and one that went from `epoch` to `epoch_ms` reads the old values as
+  times in January 1970, without an error.
 - Epoch formats are exact: a datetime is stored as the whole seconds or milliseconds since 1970
   before it (rounded down, also before 1970), and read back unchanged.
 - Keys, key templates, conditions and unique values compare the stored text: a sort key stored as

@@ -292,7 +292,7 @@ class Booking(dynamoxy.Model, table="bookings"):
     guests: Attr[int]
 
     @dynamoxy.validator
-    def check_capacity(self) -> None:  # runs on construction (not a PydanticModel's) and before every write
+    def check_capacity(self) -> None:  # on construction (not a PydanticModel's) and writes, not update()
         if self.guests > 2 * self.nights + 4:
             raise ValueError("too many guests for this stay")
 
@@ -314,7 +314,7 @@ class Booking(dynamoxy.Model, table="bookings"):
 ```
 
 The other hook points are `before_update`, `before_delete` and `after_delete`; all but `after_load` may
-be async. Hooks run in repositories and transactions alike; writes by key run none, but for `patch()`'s `before_save` and `after_save`. `before_update` hooks
+be async. Hooks run in repositories and transactions alike; writes by key run none, but for a `patch()` of a model with a `before_save` hook or rules of the whole item, which runs `before_save` and `after_save`. `before_update` hooks
 can abort, but the update only writes its actions: what they assign to the instance stays in it, and the next `save()` stores it. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
@@ -874,7 +874,7 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
   raises `ConditionalCheckFailedError` instead (a transaction in its `TransactionCanceledError`): `refresh()` the instance and retry. So does an upsert of
-  a loaded instance when the item is gone: `create()` the instance.
+  a loaded instance with a unique value that it does not set, when the item is gone: `create()` the instance.
 - **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
   unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, keys of missing items too. One
   conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
@@ -1824,7 +1824,7 @@ def current_tenant() -> str:
 
 ```python
 async def tenant_guard(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-    # None: a transaction, a batch of several tables or PartiQL, whose tables are in request.params (refused here).
+    # None: a transaction, client.batch_writer(), a batch of several tables or PartiQL (see request.params).
     if request.table is None or not request.table.startswith(current_tenant()):
         raise PermissionError(request.table or request.operation)
     return await call_next(request)

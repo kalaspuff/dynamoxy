@@ -6,7 +6,7 @@ Middleware wraps every DynamoDB call; lifecycle hooks run around model writes, d
 the parameters of the call, which it may change) and returns the :class:`Response`::
 
     async def tenant_guard(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        # None: a transaction, a batch of several tables or PartiQL (their tables are in request.params).
+        # None: a transaction, client.batch_writer(), a batch of several tables or PartiQL (see request.params).
         if request.table is None or not request.table.startswith(current_tenant()):
             raise PermissionError(request.table or request.operation)
         return await call_next(request)

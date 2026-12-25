@@ -667,7 +667,7 @@ make the change again and save.
   instance so. Allow `GetItem`, or change the items with `update()` only.
 
 A `save()` or `put()` raises the same errors for a field that you had assigned and another writer changed (without a `version()`, once an answered `update()` showed that
-write). That refusal ends
+write; with one, a `put()` checks nothing and replaces the value). That refusal ends
 [field by field](writing-data.md#unsaved-changes-and-updates), also by an `update()` that sets the field.
 
 ## Writes with unknown outcome

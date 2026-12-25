@@ -251,7 +251,7 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   new client, to change who the application is.
 - **A slow first load** counts against the first call's `timeout`. Load the credentials before you serve
   traffic, with a cheap read at startup, when their source takes long.
-- **Proxies**: with `HTTPS_PROXY` or `HTTP_PROXY`, credential requests to the container and instance metadata addresses and to
+- **Proxies**: with `HTTPS_PROXY` (`HTTP_PROXY` is for `http://` endpoints only), credential requests to the container and instance metadata addresses and to
   `localhost` never go to the proxy; those to STS and SSO, and every DynamoDB request, do, unless `NO_PROXY` names them.
 - **`credential_process`** has 30 seconds. Give the command a timeout of its own: one that hangs blocks no call
   longer than its `timeout`, but it is not killed.

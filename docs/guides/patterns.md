@@ -447,7 +447,7 @@ segment writes one item after the other, so `segments` does: start with one and 
 is no change to the item's readers; the version and the write id still change, for other writers.
 
 **A dry run** is a function that counts and returns `None`, as `on_decode_error` must then. `dynamoxy.changes(item)` says
-which fields the function changed (not the defaults and hooks' values that a write would add):
+which fields the function changed (not the defaults that a write would add; once it changed one, also those that a `before_save` hook changes):
 
 ```python
 wanted: set[str] = set()  # a set: an item may be given twice

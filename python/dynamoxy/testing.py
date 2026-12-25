@@ -636,7 +636,7 @@ def advance_time(target: Client | MemoryStore, seconds: float | timedelta) -> No
     A clock set with :func:`set_time` stands still at its new time; the system clock moved by
     ``seconds`` keeps running. A transaction repeated with its token after
     ``advance_time(client, timedelta(minutes=10))`` is a new transaction, as in DynamoDB
-    (one that writes models finds its write ids in the items, and is not applied again).
+    (a model write finds its write id while the item still holds it, and is not applied again).
     """
     if isinstance(seconds, timedelta):
         seconds = seconds.total_seconds()

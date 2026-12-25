@@ -44,6 +44,6 @@ For tokens: copy them, as DynamoDB would remember them, or leave them out.
 * A request that waits out an injected latency is applied to the restored state. A call of several requests can
   meet both states: a test that needs more isolation takes a copy.
 * A test that repeats a transaction of the seed with the same token sends a new one, unlike DynamoDB
-  within ten minutes (model writes find their write ids in the items and are not applied again). It makes the first request itself to test the repeat.
+  within ten minutes (a model write finds its write id while the item still holds it, and is not applied again). It makes the first request itself to test the repeat.
 * Times in a snapshot stay as they were: on the system clock, a table whose Time to Live the seed changed
   refuses another change for an hour, as it would without the snapshot.

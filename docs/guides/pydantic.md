@@ -47,7 +47,7 @@ Key values you give to reads and to writes by key
 (`customers.get(attr(Customer.customer_id).eq("c1"))`, `query(attr(Customer.email).eq(...),
 index=Customer.by_email)`) and the values `update()` sets (`attr(Customer.name).set(...)`) are
 validated like the field of an instance, before any I/O (a value of another type is refused, also one that a `mode="before"`
-validator or pydantic would convert): its type, `Field` constraints, `Annotated`
+validator or pydantic would convert; a `Decimal`, `UUID` or enum field takes what it is made from, such as `"1.5"`): its type, `Field` constraints, `Annotated`
 validators (`AfterValidator(str.lower)` makes `attr(Customer.customer_id).eq("Ada")` find `ada`) and
 `@field_validator`s, under the model's config. Validators that take a `ValidationInfo` do not run on
 such values, since they may read other fields, which a single value does not have; nor do model
