@@ -430,6 +430,9 @@ To store an existing pydantic model without changing it, subclass it together wi
 `contact_id: Annotated[str, dynamoxy.PartitionKey()]`). Fields, defaults and validators are
 inherited.
 
+An update of a part of a value cannot check the field's own bounds: `add(-3)` below `ge=0`, or `append()` past `max_length`, is applied, and a
+`PydanticModel` then cannot read the item at all (`ItemDecodeError`). Always give it the rule as a condition: `condition=attr(Stock.available) >= 3`.
+
 ## 4. Reading
 
 <!-- example: setup

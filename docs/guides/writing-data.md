@@ -230,7 +230,8 @@ Values you `set()` are validated like constructor arguments (type, constraints s
 `pattern`, validators; for pydantic models the field's pydantic validators, see
 [pydantic](pydantic.md)), and removing a required field is refused, all before any I/O. Arithmetic
 (`add`, `increment`, `set(path + n)`) happens in DynamoDB and cannot be checked locally: guard it
-with a condition (`condition=Account.balance >= amount`).
+with a condition (`condition=Account.balance >= amount`). The same goes for the length of a list, set or map that `append()`, `add()`, `delete()` or a path changes.
+Without the condition, an item outside the constraints is stored: a pydantic model cannot read it (`ItemDecodeError`), and other models refuse its next `save()`.
 
 `update()` checks each value alone, since it trusts the code that calls it: rules of several fields
 (`@dynamoxy.validator`, pydantic's model validators and validators that take a `ValidationInfo`) and

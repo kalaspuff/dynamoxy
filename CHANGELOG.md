@@ -188,8 +188,9 @@ by [#562](https://github.com/kalaspuff/dynamoxy/issues/562) and [#570](https://g
 
 **An item is stored that no read decodes, or the in-memory backend differs** ([#579](https://github.com/kalaspuff/dynamoxy/issues/579)):
 
-- `add()` or `increment()` of an `IntEnum` field to a number that is no member, and `append()` to a pydantic list past its `max_length`. The call raises `ItemDecodeError` after it was applied, and so does every read. `set()` a member, and
-  give the `append()` a condition on the size.
+- **In a `PydanticModel`, an update that changes a part of a value can take it out of the field's own bounds**: `add()` or `increment()` past a number's `ge` or `le` (a stock with `ge=0` that goes below zero), `append()`, `add()` or a new map key past a
+  `max_length`, `delete()` or `remove()` of an element below a `min_length`. In any model, `add()` of an `IntEnum` field to a number that is no member. The call raises `ItemDecodeError` after it was applied, **and so does every read of the item** until an update by key
+  sets the value right. Give such an update a condition that says the rule (`condition=attr(Stock.available) >= 3` for `add(-3)`). Other models read a number, list, set or map that is out of bounds, and refuse the next `save()` until it is set right.
 - pydantic 2.11.0 does not check the members of a strict `Mapping`. Later and earlier versions that we tried do.
 - The in-memory backend reads and deletes with keys longer than DynamoDB takes, and counts the bytes of a `token=`: keep tokens to 36 ASCII characters.
 
