@@ -373,9 +373,10 @@ async def test_a_failed_put_puts_no_older_value_over_what_another_task_read(
 
 @pytest.mark.parametrize("model", [Card, PydanticCard])
 @pytest.mark.parametrize("answered", ["save", "put", "batch_put", "transaction"])
+@pytest.mark.parametrize("first", ["the answer", "the failure"])
 @PUTS
 async def test_a_failed_put_takes_nothing_from_an_answered_one(
-    client: dynamoxy.Client, model: type[Any], put: str, answered: str
+    client: dynamoxy.Client, model: type[Any], put: str, answered: str, first: str
 ) -> None:
     """Another task's write of the instance stored what the hook had made: the next one made and stored another."""
     cards = Cards(client, model)
@@ -395,6 +396,9 @@ async def test_a_failed_put_takes_nothing_from_an_answered_one(
             arrived.set()
             await goes_on.wait()
             raise dynamoxy.ThrottlingError("too many")
+        if request.operation != "GetItem" and first == "the failure" and not late.done():
+            goes_on.set()
+            await asyncio.wait([late])
         return await call_next(request)
 
     client.use(hold)
@@ -413,6 +417,44 @@ async def test_a_failed_put_takes_nothing_from_an_answered_one(
     assert card.marks == ["first"]
     await cards.repository.save(card)
     assert (await cards.stored())["marks"] == ["first"]
+
+
+class Numbered(Model, table="numbered-cards"):
+    id: Attr[str] = partition_key()
+    number: Attr[str] = field(default="")
+
+
+async def test_a_batch_writer_that_gives_up_an_instance_used_again_leaves_nothing_of_its_hooks(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Numbered)
+    names, fails = iter("1222"), False
+
+    def make(card: Any, _: HookContext) -> None:
+        card.id, card.number = next(names), f"sealed({card.number})"
+
+    async def leave(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if fails and request.operation == "BatchWriteItem":
+            response.output["unprocessed"] = request.params["requests"]
+        return response
+
+    client.hooks.add("before_save", make, model=Numbered)
+    client.use(leave)
+    card, writer = Numbered(id="0", number="1"), client.batch_writer()
+    await writer.put(card)
+    await writer.flush()
+    card.number, fails = "2", True
+    await writer.put(card)
+    with pytest.raises(dynamoxy.UnprocessedItemsError):
+        await writer.flush()
+    assert card.number == "2"
+    fails = False
+    await writer.put(card)
+    await writer.flush()
+    item = await client.model(Numbered).table.get({"id": "2"}, consistent=True)
+    assert item is not None
+    assert item["number"] == "sealed(2)"
 
 
 class Digested(dynamoxy.PydanticModel, table="digested-notes"):

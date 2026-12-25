@@ -901,6 +901,8 @@ class ModelState:
             that the delete left in the instance.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
+        hooked: Which put of the instance ran its ``before_save`` hooks last, an object for each: it was made with what
+            the hooks of the earlier ones left, which then stays when one of these fails.
         unread: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
@@ -942,6 +944,7 @@ class ModelState:
     loose: list[Any] | None = None  # as reads
     put: tuple[int, Any, Any] | None = None  # as reads
     ended: int = 0  # as reads
+    hooked: object = None  # as reads
 
     @property
     def loaded(self) -> bool:

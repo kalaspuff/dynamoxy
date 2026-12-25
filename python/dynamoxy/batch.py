@@ -346,6 +346,8 @@ class BatchWriter:
                 _start_over(repository, item)
             else:
                 _go_on(repository, item, given)
+            if (state := repository.schema.state(item)) is not None:
+                hooked = hooked._replace(stored=state.stored)
         schema = repository.schema
         try:
             prepared, values, _ = repository._prepare(item, "batch")

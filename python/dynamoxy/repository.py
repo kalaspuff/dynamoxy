@@ -422,6 +422,8 @@ class _Hooked(NamedTuple):
     beside_left: _Beside
     reads: object  # ``ModelState.reads`` then
     stored: dict[str, Any] | None  # and ``ModelState.stored``
+    put: object  # ``ModelState.hooked`` since
+    before: object  # and until then
 
     def undo(self, schema: ModelSchema, instance: Any) -> None:
         """Puts back what the hooks changed, but for what was assigned since.
@@ -430,6 +432,10 @@ class _Hooked(NamedTuple):
         made of an older value is no change that would undo another write.
         """
         state = schema.state(instance)
+        if state is not None:
+            if state.hooked is not self.put:
+                return  # another put is sending these values
+            state.hooked = self.before
         # Not once it took another item, by a read or the answer of another write: these values may be newer.
         same = state is None or (state.reads is self.reads and state.stored is self.stored)
         for name, value in self.called.items() if same else ():
@@ -3034,11 +3040,14 @@ class Repository[M]:
         reads, stored = (state.reads, state.stored) if state is not None else (None, None)
 
         def changed() -> _Hooked:
+            put, before = object(), None
+            if state is not None:
+                before, state.hooked = state.hooked, put
             called = {name: value for name, value in held.items() if schema.differs(name, value, get(name))}
             if state is not None and (state.reads is not reads or state.stored is not stored):
                 called = {}  # another task's answer or read replaced its values meanwhile: these are no hook's
             left = {name: _copied(get(name)) for name in called}
-            return _Hooked(called, left, beside, _beside(schema, instance), reads, stored)
+            return _Hooked(called, left, beside, _beside(schema, instance), reads, stored, put, before)
 
         try:
             await self.client.hooks.run("before_save", instance, self._context(operation))
