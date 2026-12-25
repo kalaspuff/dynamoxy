@@ -160,12 +160,12 @@ results, error codes and messages, size limits, transaction payload sizes and ta
 
 | | Answers like DynamoDB | Used for |
 | --- | --- | --- |
-| In-memory backend | Every probed fact that is not arbitrary | Your tests, and dynamoxy's |
+| In-memory backend | Nearly every probed fact that is not arbitrary; accepts [a few PartiQL statements](https://github.com/kalaspuff/dynamoxy/issues/584) that DynamoDB refuses | Your tests, and dynamoxy's |
 | [MiniStack](https://pypi.org/project/ministack/) | Most results; accepts some of what DynamoDB refuses (the size limits of transactions and local indexes, changes to a table being created) | dynamoxy's end-to-end tests and CI |
 | [LocalStack](https://www.localstack.cloud/) | Closer than MiniStack (DynamoDB Local inside); its free edition lacks backups and point-in-time recovery | dynamoxy's end-to-end tests, locally |
 
-So a request DynamoDB would refuse fails in your tests on the in-memory backend too, while an
-emulator that accepts a request is no proof that DynamoDB will. Every answer, with the probe that asked it, is
+So a request DynamoDB would refuse fails in your tests on the in-memory backend too, but for those
+statements, while an emulator that accepts a request is no proof that DynamoDB will. Every answer, with the probe that asked it, is
 in [docs/parity](https://github.com/kalaspuff/dynamoxy/blob/main/docs/parity/README.md).
 
 ## How it works

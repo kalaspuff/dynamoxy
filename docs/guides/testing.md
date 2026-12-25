@@ -706,7 +706,10 @@ Tests that inject faults or move the store's clock take `memory_only`.
 that dynamoxy's own test suite uses (`GATEWAY_PORT=4566 ministack` starts it on that port); DynamoDB Local and LocalStack work too. Emulators accept much
 of what DynamoDB refuses (filters on attributes an index does not hold, size limits, changes to a
 table being created) and the in-memory backend does not: see
-[Parity with DynamoDB](../parity/README.md). Use a unique `table_prefix` per test run and delete
+[Parity with DynamoDB](../parity/README.md). It does accept a few PartiQL statements that DynamoDB refuses
+([#584](https://github.com/kalaspuff/dynamoxy/issues/584)): a `?` within a list or map in `list_append()`, `if_not_exists()` or a condition, more
+than 50 keys named by partition and sort key together, an empty bound or prefix of a sort key, and a map with
+one key twice outside `INSERT`. Try such a statement on a real table. Use a unique `table_prefix` per test run and delete
 the tables afterwards.
 
 ## Testing hooks and validators
