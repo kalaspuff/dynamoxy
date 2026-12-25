@@ -56,6 +56,18 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   one that another answer gave the instance. What another task assigns while an async `before_delete` hook waits counts as the hook's, as nothing tells who assigned it.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
+  The `before_save` hooks of a put run again on that view, as they may encrypt a value that a hook decrypted when the item was read, or make one field from another. The changes are those
+  that the instance had before its hooks ran: what a hook made of an older value (`_Basis.called`) undoes nothing that the item holds. The same goes for the answer of an
+  `update()` after a put that was cut: the instance holds what the application assigned, not the encrypted text that the hook left there.
+  A put that is not made (refused, throttled, or whose hook or validation raises) first puts back what its hooks changed in the instance (`_Hooked.undo()`), its attributes included. So the next call has what
+  the application gave it, as if the first had not been called. A put that was cut leaves what its hooks made, with `_Basis.called` beside it.
+  A put that waits in a batch writer keeps it too, until the writer gives it up (`UnprocessedItemsError`). Nothing is put back once the instance took another item, as another task's answer or `refresh()` is newer. While a later put of the instance is under way, or runs its hooks, an earlier one that failed waits: the later one
+  sends what the earlier hooks made. If it fails as well, both are put back, the later one first (`ModelState.hooked`).
+  While an `async` hook waits, what another task assigns to the instance cannot be told from the hook's own changes: such an assignment is put back with them if the put then fails.
+  Attributes that no field declares have no stored value to compare with: the view gets those that the item's own load does not give. One that the load gives as well (an `after_load` hook made it)
+  counts as the item's if both are equal (one plain `==`), and otherwise the put is refused before anything is sent, as nothing tells an object that was assigned from one that was made of the older item.
+  If the item found is what a cut put of the instance wrote, on no cut update, all of them are the instance's, and nothing is compared. A pydantic private attribute counts as given only if an `after_load` hook,
+  a model validator, a `model_post_init()` or an `__init__()` of the application may have set it: every load gives it its default.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
   too when another task's update was made on its item meanwhile (`_first_attempt()`). It is not when a write was called between the two attempts, or a put is on top of the first: after a
   cut `set(5)` and a cut `set(9)`, another `set(5)` changes the value again. Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to
