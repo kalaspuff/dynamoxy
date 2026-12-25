@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
     from dynamoxy.repository import Repository, _Basis, _View, _WritePlan
+    from dynamoxy.schema import _Left
 
 __all__ = ["Get", "Transaction", "transact_get"]
 
@@ -310,9 +311,15 @@ class Transaction:
         """
         resolved = model or _model_of(target, ())
         repository = self._repository(resolved, target)
+        return self._delete(repository, target, condition, repository._leaves(target))
+
+    def _delete(
+        self, repository: Repository[Any], target: Any, condition: Condition | None, left: _Left | None
+    ) -> Self:
+        """Adds a delete. ``left``: what the instance held as it was called (:meth:`Repository._leaves`)."""
         return self._add(
-            f"delete {resolved.__name__}",
-            lambda: repository._plan_delete(target, condition, hooked=self._hooked, view=self._view),
+            f"delete {repository.model_class.__name__}",
+            lambda: repository._plan_delete(target, condition, hooked=self._hooked, view=self._view, left=left),
         )
 
     def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:

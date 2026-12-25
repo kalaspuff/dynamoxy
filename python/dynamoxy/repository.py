@@ -156,7 +156,7 @@ if TYPE_CHECKING:
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
     from dynamoxy.results import RewriteResult
-    from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
+    from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex, _Left
     from dynamoxy.table import Table
 
 __all__ = ["Repository"]
@@ -574,6 +574,8 @@ class _WritePlan:
         self.applied: bool = False
         # Why the item that an update left could not be read back, when it could not.
         self.unread: Exception | None = None
+        # What the instance of a delete held as it was called (ModelSchema.leaves).
+        self.left: _Left | None = None
         # The item that an update left was deleted before it was read back.
         self.gone: bool = False
         # An update's result evaluated on the item its plan read (when reading it back fails).
@@ -1392,7 +1394,8 @@ class Repository[M]:
         answer gave the instance since is none.
 
         Of an instance that no read nor put gave an item, an update knows the key only: it is an ``address``, and has
-        no changes. A put stores its values all the same.
+        no changes. Once its item was deleted, the changes are what was assigned since. A put stores the values of both
+        all the same.
         """
         schema = self.schema
         state = schema.state(instance)
@@ -1419,14 +1422,15 @@ class Repository[M]:
         stored = (basis, *basis.settled)
         known = {id(one) for one in stored}
         maybe = [one for one in self._pending_bases(state) if id(one) not in known]
-        address = address and last is None and all(one.stores is not None for one in stored)
+        emptied = address and state.emptied
+        address = address and last is None and not emptied and all(one.stores is not None for one in stored)
         if address and all(one.stores is not None for one in maybe):
             return {}
-        unsaved = schema.unsaved(instance, last, state.gave())
+        unsaved = schema.unsaved(instance, last, state.gave() if emptied or last is not None else None)
         kept = set() if address else set(unsaved)
         for one in sorted((*stored, *maybe), key=lambda one: one.at):  # the last write of a field decides
             later = self._later(instance, state, one)
-            if one.base is not last:  # what another item gave it since is no change
+            if one.base is not last or (emptied and one.at <= state.ended):  # what another item gave it is no change
                 later &= unsaved
             kept |= later
             if id(one) in known:
@@ -1457,7 +1461,7 @@ class Repository[M]:
         state = self.schema.state(instance)
         if state is None or (state.pending is None and state.loose is None):
             return set()
-        maybe = [one for one in self._pending_bases(state) if one.base is state.last]
+        maybe = [one for one in self._pending_bases(state) if one.base is state.last and one.at > state.ended]
         return {name for one in maybe for name in self._later(instance, state, one)}
 
     def _end_changes(self, instance: M, basis: _Basis) -> None:
@@ -2155,11 +2159,13 @@ class Repository[M]:
         item: dict[str, Any] | None,
         basis: _Basis | None = None,
         view: _View | None = None,
+        left: _Left | None = None,
     ) -> None:
         """Makes ``instance`` what a put (with its ``basis``) or a delete of it left. It holds the put's values already.
 
         But for ``changes``, which the write made, and for what a ``view`` holds that the put was made on. What was
-        assigned since the call is a change: it is not what ``item`` says.
+        assigned since the call is a change: it is not what ``item`` says. ``left``: what it held as the delete was
+        called (:meth:`ModelSchema.leaves`).
 
         When another task's answer gave the instance another item since the call, it keeps those values. With a
         version they belong together: with this write's version, a later write would pass the check and undo this one
@@ -2186,6 +2192,12 @@ class Repository[M]:
             elif not basis.checked:
                 field = schema.version_field.attribute
                 state.put = basis.at, (basis.base or {}).get(field), item.get(field)
+            if state.emptied and basis.at <= state.ended:  # its item was deleted since the call, which ended the rest
+                kept = self._kept(instance, basis)
+                self._assign_written(instance, item, "save")
+                for name, value in kept.items():
+                    schema.adapter.set(instance, name, value)
+                return
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
         if view is not None and basis is not None and state is not None:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
@@ -2212,9 +2224,10 @@ class Repository[M]:
         for name, value in changes.items():
             adapter.set(instance, name, value)
         if state is not None:
-            state.stored, state.forgotten = item, None
             if item is None:
-                state.given = None
+                schema.end(instance, state, left)
+            else:
+                state.stored, state.forgotten = item, None
             state.repository = self
             if state.loose is not None:
                 state.loose = None
@@ -3021,7 +3034,7 @@ class Repository[M]:
         parts = [name for name, whole in (basis.stores or {}).items() if not whole]
         if not parts:
             return set()
-        if stored is None:  # an address, but for what was assigned since a put that was cut
+        if stored is None and not state.emptied:  # an address, but for what was assigned since a put that was cut
             put = view is None and any(one.stores is None for one in self._pending_bases(state))
             changed = self._reassigned(instance) if put else ()
             return {name for name in changed if schema.fields[name].attribute in parts}
@@ -3030,7 +3043,7 @@ class Repository[M]:
             unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
         if unsaved:
             with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
-                unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
+                unsaved &= schema.unsaved(source, self._evaluate(stored or {}, actions), only=parts)
         return unsaved
 
     async def _refuse_mixed(self, instance: M, mixed: set[str], view: _View | None) -> None:
@@ -4916,6 +4929,7 @@ class Repository[M]:
         hooked: bool = False,
         found: Any = MISSING,
         view: _View | None = None,
+        left: _Left | None = None,
     ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
@@ -4927,7 +4941,7 @@ class Repository[M]:
         transaction it always does: the transaction must not commit when another writer stored
         the item after the read, as the delete would have deleted it then. ``found``: what the
         caller read already (``None``: no item), which spares the read of a target that was not loaded. ``view``: the
-        item of an earlier write of the instance, which it deletes.
+        item of an earlier write of the instance, which it deletes. ``left``: :meth:`_leaves` as the delete was called.
         """
         schema = self.schema
         instance = self._own(target)
@@ -4935,7 +4949,7 @@ class Repository[M]:
         key = self._write_key(target)
         hooks = self.client.hooks
         if not fresh and not hooked and instance is not None and hooks.has("before_delete", type(instance)):
-            await hooks.run("before_delete", instance, self._context("delete"))
+            await self._run_before_delete(instance, "delete", left)
         parts: list[Condition] = []
         expected: Any = None
         if instance is not None and schema.version_field is not None:
@@ -4990,18 +5004,19 @@ class Repository[M]:
                 state = schema.state(instance)
                 if state is not None:
                     write.note()
-                    state.stored, state.forgotten, state.given = None, None, None
+                    schema.end(instance, state, write.left)
                     state.caught_up()
                     state.repository = self  # stays bound
 
         async def after() -> None:
             if instance is not None and hooks.has("after_delete", type(instance)):
-                await hooks.run("after_delete", instance, self._context("delete"))
+                await self._run_after("after_delete", instance, "delete")
 
         write = _WritePlan(
             self, plan, "delete", key, expected, apply, after, old=old, stale=stale, absent=absent, guarded=guarded
         )
         write.owner, write.puts, write.known = instance, puts, known
+        write.left = left
         write.found = view.found if view is not None else ()
         write.checks_absence_only = absent and len(parts) == 1
         # Its conditions require only that the item holds the unique values it read: when another
@@ -5011,6 +5026,22 @@ class Repository[M]:
         write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         write.unconditional = only_guards
         return write
+
+    def _leaves(self, target: Any) -> _Left | None:
+        """What an instance holds as a delete of it is called: its answer ends that (:meth:`ModelSchema.end`)."""
+        instance = self._own(target)
+        state = self.schema.state(instance) if instance is not None else None
+        return self.schema.leaves(instance, state) if state is not None else None
+
+    async def _run_before_delete(self, instance: M, operation: str, left: _Left | None) -> None:
+        """Runs the ``before_delete`` hooks. What they assign ends with the delete, too: it is added to ``left``."""
+        before = dict(instance.__dict__)
+        try:
+            await self.client.hooks.run("before_delete", instance, self._context(operation))
+        finally:
+            if left is not None:
+                now = instance.__dict__
+                left[1].update((name, value) for name, value in now.items() if value is not before.get(name))
 
     async def delete(
         self,
@@ -5058,6 +5089,7 @@ class Repository[M]:
 
         own = target if isinstance(target, self.model_class) else None
         state = self.schema.state(own) if own is not None else None
+        left = planned.left if planned is not None else self.schema.leaves(own, state) if state is not None else None
         pending = list(state.pending or ()) if state is not None else []
         puts = state.puts if state is not None else 0
         view: _View | None = None
@@ -5065,14 +5097,14 @@ class Repository[M]:
         hooked = token is not None and own is not None and self._may_be_renamed(own, pending)
         if hooked and token is not None and own is not None:
             check_token(token)
-            await self.client.hooks.run("before_delete", own, self._context("delete"))
+            await self._run_before_delete(own, "delete", left)
             found = await self._look_for_pending(own, pending, token)
         while True:
             if found is not None:
                 assert own is not None
                 view, found, hooked = self._view(own, *found, "delete", view), None, True
                 planned = (
-                    await self._plan_delete(target, condition, standalone=True, view=view, hooked=True)
+                    await self._plan_delete(target, condition, standalone=True, view=view, hooked=True, left=left)
                     if many
                     else None
                 )
@@ -5081,13 +5113,13 @@ class Repository[M]:
                 if token is not None:
                     await self._with_token(
                         token,
-                        lambda tx: tx.delete(target, condition=condition, model=self.model_class),
+                        lambda tx: tx._delete(self, target, condition, left),
                         sent,
                         view=view,
                         hooked=hooked,
                     )
                     return None
-                deleted = await self._delete_once(target, condition, sent, planned, view=view, hooked=hooked)
+                deleted = await self._delete_once(target, condition, sent, planned, view=view, hooked=hooked, left=left)
             except Exception as error:
                 found = self._found_by(error, own, sent, view)
                 if found is not None:
@@ -5108,7 +5140,7 @@ class Repository[M]:
                 stored = state.stored
                 _end_pending(state, list(state.pending or ()), deleted=True)
                 self._emit_settled("delete")
-                earlier.puts = puts
+                earlier.puts, earlier.left = puts, left
                 await earlier.finalize(None)
                 return self._load_written(stored, "delete") if stored is not None and token is None else None
             except BaseException as error:
@@ -5129,21 +5161,25 @@ class Repository[M]:
         *,
         view: _View | None,
         hooked: bool,
+        left: _Left | None,
     ) -> dict[str, Any] | None:
         """One attempt of :meth:`_delete` without a token, whose plans are added to ``sent``: the item deleted."""
         state = self.schema.state(target) if isinstance(target, self.model_class) else None
         earlier = any(write.mode == "delete" for write in (state.pending if state is not None else None) or ())
-        sent.append(planned or await self._plan_delete(target, condition, standalone=True, hooked=hooked, view=view))
+        alone = planned is None
+        if planned is None:
+            planned = await self._plan_delete(target, condition, standalone=True, hooked=hooked, view=view, left=left)
+        sent.append(planned)
         # Another writer changed or deleted the item since the instance was loaded (or stored one
         # since the read found none): the delete is planned again from the item as stored now.
         # Not when the item is gone and an earlier delete of the instance was cut: that settles it.
         write, deleted = await self._execute_replanning(
             sent,
-            lambda: self._plan_delete(target, condition, fresh=True, standalone=True, view=view),
+            lambda: self._plan_delete(target, condition, fresh=True, standalone=True, view=view, left=left),
             settled=lambda item: (
                 (item is None and earlier) or self._found_in(sent[-1].known or (), item, view) is not None
             ),
-            hooks=planned is None,
+            hooks=alone,
         )
         if deleted is None and len(write.plan.operations) > 1:  # transactions return no item
             return write.old
@@ -5777,9 +5813,11 @@ class Repository[M]:
             )
         targets = list(targets)
         hooks = self.client.hooks
-        for target in targets:
-            if self._own(target) is not None and hooks.has("before_delete", type(target)):
-                await hooks.run("before_delete", target, self._context("batch_delete"))
+        held = [self._leaves(target) for target in targets]
+        for target, was in zip(targets, held, strict=True):
+            own = self._own(target)
+            if own is not None and hooks.has("before_delete", type(own)):
+                await self._run_before_delete(own, "batch_delete", was)
         key_identity = self.schema._key_identity
         keys = {key_identity(key): key for key in (self._write_key(target) for target in targets)}
         if not keys:
@@ -5788,16 +5826,16 @@ class Repository[M]:
         puts = {id(state): state.puts for state in states if state is not None}
         left, output = await self._batch_write([("delete", key) for key in keys.values()])
         done = [
-            target
-            for target in targets
+            (target, was)
+            for target, was in zip(targets, held, strict=True)
             if isinstance(target, self.model_class) and key_identity(self._target_key(target)) not in left
         ]
-        for target in done:
+        for target, was in done:
             state = self.schema.state(target)
             if state is not None:
                 state.note_write(self._target_key(target), puts.get(id(state), 0))
-            self._apply(target, {}, None)
-        await self._run_hooks("after_delete", done, "batch_delete", left, output)
+            self._apply(target, {}, None, left=was)
+        await self._run_hooks("after_delete", [target for target, _ in done], "batch_delete", left, output)
 
     async def delete_many(
         self, targets: Iterable[M | Mapping[str, Any] | Any] | AsyncIterable[M], *, concurrency: int = 4
