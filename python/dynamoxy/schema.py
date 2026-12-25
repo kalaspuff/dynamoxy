@@ -846,6 +846,10 @@ _NO_NAMES: frozenset[str] = frozenset()
 _PICKLED = 1
 
 
+#: What an instance held as a delete of it was called: how many writes of it had been called, and its values by field.
+type _Left = tuple[int, dict[str, Any]]
+
+
 class _Encoded(dict[str, Any]):
     """``ModelState.given`` as 0.10.0 and earlier pickled it: stored forms, by attribute (:meth:`ModelSchema.gave`)."""
 
@@ -885,6 +889,7 @@ class ModelState:
         given: ``(item, values)``: the values, by field, that came with ``item`` and are not what it says: what an
             ``after_*`` hook made of them, a default that each read makes anew (``uuid4``), and what another answer
             gave the instance. They are no changes of the application's (ADR 0066). Of the stored item it names only.
+            ``(None, values)``: all that it held as its delete was called (:attr:`emptied`).
         partial: For an instance that holds only the fields a projection read
             (``project(..., as_model=True)``): the key of its item as stored, which its writes
             address (``None`` for other instances). It is not loaded, and writes of the whole item
@@ -892,6 +897,8 @@ class ModelState:
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
         calls: How many writes of the instance were called, which tells their order.
+        ended: How many had been when its last answered delete was called: what they stored tells no change of a value
+            that the delete left in the instance.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
         unread: Whether a write of the instance is known to have been applied, and its item could not
@@ -922,7 +929,7 @@ class ModelState:
     # Pickles of 0.10.0 and earlier give the first six by position: no other may take their places.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     unread: bool = False
-    given: tuple[dict[str, Any], dict[str, Any]] | None = None
+    given: tuple[dict[str, Any] | None, dict[str, Any]] | None = None
     astray: frozenset[str] = _NO_NAMES
     reads: object = None  # copies and pickles start over
     sets: dict[str, object] | None = None  # as reads
@@ -934,6 +941,7 @@ class ModelState:
     calls: int = 0  # as reads
     loose: list[Any] | None = None  # as reads
     put: tuple[int, Any, Any] | None = None  # as reads
+    ended: int = 0  # as reads
 
     @property
     def loaded(self) -> bool:
@@ -962,6 +970,11 @@ class ModelState:
         if self.forgotten is not None:
             return self.forgotten[1] if self.forgotten[0] is self.reads else None
         return self.given[0] if self.reads is None and self.given is not None else None  # of a pickle
+
+    @property
+    def emptied(self) -> bool:
+        """Whether the instance's item was deleted, by an answered delete of it: :attr:`given` holds what that left."""
+        return self.given is not None and self.given[0] is None and self.last is None
 
     @property
     def read(self) -> frozenset[str] | None:
@@ -1001,9 +1014,9 @@ class ModelState:
         )
 
     def __reduce__(self) -> tuple[Callable[..., ModelState], tuple[Any, ...]]:
-        # Without a stored item, `given` names the last one (`last`).
+        # Without a stored item, `given` names the last one (`last`), or says that it was deleted.
         last, gave = self.last, self.gave()
-        given = (last, gave) if last is not None and (gave or self.stored is None) else None
+        given = (last, gave) if self.emptied or (last is not None and (gave or self.stored is None)) else None
         read = sorted(self.read) if self.stored is None and self.read is not None else None
         return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray), read)
 
@@ -1628,6 +1641,7 @@ class ModelSchema:
         self._whole_names = tuple(name for name, *_ in self._whole_fields)
         self._whole_attributes = tuple(attribute for _, attribute, *_ in self._whole_fields)
         self._other_fields = tuple(field for field, one in zip(self._changeable, whole, strict=True) if not one)
+        self._other_names = tuple(name for name, *_ in self._other_fields)
         self._load_partial: Callable[[dict[str, Any], ModelState, list[str]], Any] | None = getattr(
             self.adapter, "load_partial", None
         )
@@ -2484,9 +2498,33 @@ class ModelSchema:
     def give(self, instance: Any, names: Iterable[str]) -> None:
         """Notes that what ``instance`` holds in the fields ``names`` is no change of the application's."""
         state = self.adapter.state(instance)
-        if state is not None and state.last is not None:
+        if state is not None and (state.last is not None or state.emptied):
             values = {name: _copied(self.adapter.get(instance, name)) for name in names}
             state.given = (state.last, {**self.gave(state), **values}) if values else state.given
+
+    def leaves(self, instance: Any, state: ModelState) -> _Left:
+        """What ``instance`` holds as a delete of it is called, for :meth:`end`: the values themselves, not copies."""
+        return state.calls, dict(instance.__dict__) if self._dict_backed else self.values(instance)
+
+    def end(self, instance: Any, state: ModelState, left: _Left | None = None) -> None:
+        """Notes that the item of ``instance`` was deleted, by an answered delete of it.
+
+        That ends all that it held when the delete was called (``left``; ``None``: now): only what is assigned since is
+        a change (ADR 0066). A value that was changed in place before the answer counts as held then.
+        """
+        names, calls = self._changeable_names, state.calls
+        get = instance.__dict__.get if self._dict_backed else functools.partial(self.adapter.get, instance)
+        given = dict(zip(names, map(get, names), strict=True))
+        if left is not None:
+            calls, held = left
+            if any(map(operator.is_not, map(held.get, names), given.values())):
+                since = {name for name in names if self.differs(name, get(name), held.get(name))}
+                # (An answer gave the instance the others since.)
+                given |= {name: held.get(name) for name in since & self.unsaved(instance, state.last, self.gave(state))}
+        for name in self._other_names:  # the values of the others cannot change in place
+            given[name] = _copied(given[name])
+        state.stored, state.forgotten, state.put, state.ended = None, None, None, calls
+        state.given = (None, given)
 
     def gave(self, state: ModelState) -> dict[str, Any]:
         """:meth:`ModelState.gave`, with the values themselves also when an earlier version pickled them."""
@@ -3268,8 +3306,11 @@ def is_alike(value: Any, other: Any) -> bool:
 
 def _copied(value: Any) -> Any:
     """A deep copy of a field's value (the value itself when it cannot be copied)."""
-    if type(value) in _ATOMS:
+    kind = type(value)
+    if kind in _ATOMS:
         return value
+    if (kind is set or kind is list) and _ATOMS.issuperset(map(type, value)):  # deepcopy() takes ten times as long
+        return value.copy()
     try:
         return copy.deepcopy(value)
     except Exception:  # noqa: BLE001 - an application's type that refuses to be copied

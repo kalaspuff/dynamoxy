@@ -419,7 +419,7 @@ class DeleteMany:
         job.write = earlier
         _end_pending(job.state, job.known, deleted=True)
         self._repository._emit_settled("delete")
-        earlier.puts = job.state.puts
+        earlier.puts, earlier.left = job.state.puts, None
         await earlier.apply(None)
         await self._applied([job])
 

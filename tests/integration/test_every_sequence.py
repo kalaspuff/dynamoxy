@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import copy
+import functools
 import itertools
 import os
 import uuid
@@ -26,7 +27,7 @@ from dynamoxy import Attr, Model, field, partition_key, testing
 from tests.draws import drawn, replay
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 LENGTH = 3 if os.environ.get("HYPOTHESIS_PROFILE") == "long" else 2
 #: How many longer sequences are drawn for each case.
@@ -537,3 +538,220 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
                     seen = seen or sequence.sheet.clicks == theirs
     assert not undone, f"{len(undone)}, such as {undone[:5]}"
     assert refused, "some would have"
+
+
+#: Calls of one instance and what others do around its delete(). "late": a put() is called, and its request held back;
+#: "lands": it arrives once the item was deleted, and is answered, with "!" it is cut then. "renew": another writer
+#: creates the item again. "delete, assign": the note is assigned while the delete() waits for its answer.
+DELETED = ("assign", "assign note", "late", "lands", "lands!", "delete", "renew", "set", "add views", "patch note")
+DELETED += ("save", "put", "delete, assign")
+DELETES = ("delete", "delete_many", "with token", "in transaction", "batch_delete", "batch_writer")
+REFUSED = (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError, dynamoxy.ItemNotFoundError)
+
+
+class DeletedSequence:
+    """One instance whose item is deleted: what it holds then is no change, and what is assigned since is one."""
+
+    def __init__(self, client: dynamoxy.Client, other: dynamoxy.Client, model: Any) -> None:
+        self.client, self.model = client, model
+        self.sheets: Any = client.model(model)
+        self.reader: Any = other.model(model)
+        self.sheet_id = uuid.uuid4().hex
+        self.key = model.sheet_id.eq(self.sheet_id)
+        self.sheet: Any = None
+        self.item: Item | None = {}
+        self.held: Item = {}  # what the instance shows
+        self.unchanged: Item = {}  # what it was given last, or held as its item was deleted: the rest are changes
+        self.knows = True  # whether the instance holds the version that is stored
+        self.unknown = False  # whether a cut put() of it left the item
+        self.late: tuple[asyncio.Task[Any], asyncio.Event, Item] | None = None
+        self.landable = False  # whether the item was deleted since the late put() was called
+        self.deletes = itertools.count()
+
+    def new(self, **values: Any) -> Any:
+        names = {"name": self.sheet_id} if "name" in self.model.__annotations__ else {}
+        return self.model(sheet_id=self.sheet_id, **names, **values)
+
+    async def stored(self) -> Item | None:
+        sheet = await self.reader.get(self.key, consistent=True)
+        return None if sheet is None else {name: copy.copy(getattr(sheet, name)) for name in FIELDS}
+
+    def takes(self, item: Item, changes: Item) -> None:
+        """The instance was given ``item``, and keeps its ``changes``."""
+        self.item, self.unchanged, self.held = item, dict(item), item | changes
+        self.knows, self.unknown = True, False
+
+    @property
+    def changes(self) -> Item:
+        return {name: value for name, value in self.held.items() if value != self.unchanged[name]}
+
+    @property
+    def is_doubtful(self) -> bool:
+        """Whether the late put() was made on an item that is gone: other calls may be refused until a refresh()."""
+        return self.unknown and self.model is VersionedSheet
+
+    async def begin(self) -> None:
+        self.sheet = await self.sheets.create(self.new(clicks=5, views=2, note="x", tags=[9]))
+        self.takes({"clicks": 5, "views": 2, "note": "x", "tags": [9]}, {})
+
+    async def end(self) -> None:
+        if self.late is not None:
+            self.late[0].cancel()
+            await asyncio.wait([self.late[0]])
+
+    async def step(self, step: str, value: int) -> None:
+        match step:
+            case "assign":
+                self.sheet.clicks = self.held["clicks"] = value
+                self.sheet.tags.append(value)  # in place
+                self.held["tags"] = [*self.held["tags"], value]
+            case "assign note":
+                self.sheet.note = self.held["note"] = f"note {value}"
+            case "late" if self.late is None:
+                arrived, goes_on = asyncio.Event(), asyncio.Event()
+                self.late = asyncio.create_task(self.sheets.put(self.sheet), name="late"), goes_on, dict(self.held)
+                HELD_BACK[self.late[0]] = [arrived, goes_on, False]
+                waits = asyncio.ensure_future(arrived.wait())
+                await asyncio.wait([self.late[0], waits], return_when="FIRST_COMPLETED")
+                assert not self.late[0].done(), f"put() was refused: {self.late[0].exception()}"
+                self.landable = False
+            case "lands" | "lands!" if self.late is not None and self.landable and self.item is None:
+                task, goes_on, item = self.late
+                self.late, HELD_BACK[task][2] = None, step == "lands!"
+                goes_on.set()
+                await asyncio.wait([task])
+                assert task.cancelled() == (step == "lands!")
+                if step == "lands":
+                    self.takes(item, self.changes)
+                else:
+                    self.item, self.knows, self.unknown = item, False, True
+            case "delete" if self.item is not None:
+                await self.delete()
+            case "delete, assign" if self.item is not None:
+                await self.delete(f"note {value}")
+            case "renew" if self.item is None:
+                await self.reader.create(self.new(clicks=value, tags=[value]))
+                self.item, self.knows, self.unknown = await self.stored(), False, False
+            case "set" | "add views" | "patch note" | "save" | "put":
+                await self.write(step, value)
+        shown = {name: getattr(self.sheet, name) for name in FIELDS}
+        assert shown == self.held, f"after {step} it holds {shown}, not {self.held}"
+        assert await self.stored() == self.item, f"after {step} it is stored as {await self.stored()}, not {self.item}"
+
+    async def delete(self, note: str | None = None) -> None:
+        """``note``: what is assigned meanwhile."""
+        held = copy.deepcopy(self.held)
+        if note is not None:
+            MEANWHILE.append(functools.partial(setattr, self.sheet, "note", note))
+            self.held["note"] = note
+        kinds = [kind for kind in DELETES if self.model is not NamedSheet or not kind.startswith("batch")]
+        # (Only a delete of its own settles a put() that was cut.)
+        kind = "delete" if self.unknown else kinds[next(self.deletes) % len(kinds)]
+        known = self.knows or self.unknown or kind.startswith("batch") or self.model is not VersionedSheet
+        try:
+            match kind:
+                case "delete":
+                    await self.sheets.delete(self.sheet)
+                case "delete_many":
+                    await self.sheets.delete_many([self.sheet])
+                case "with token":
+                    await self.sheets.delete(self.sheet, token=uuid.uuid4().hex)
+                case "in transaction":
+                    async with self.client.transaction() as tx:
+                        tx.delete(self.sheet)
+                case "batch_delete":
+                    await self.sheets.batch_delete([self.sheet])
+                case _:
+                    async with self.client.batch_writer() as writer:
+                        await writer.delete(self.sheet)
+        except (*REFUSED, dynamoxy.ItemsNotDeletedError):
+            assert not known or self.is_doubtful, f"{kind} was refused"
+            return
+        assert known, f"{kind} deleted another writer's item"
+        self.item, self.unchanged = None, held
+        self.unknown, self.landable = False, True
+
+    async def write(self, step: str, value: int) -> None:
+        model, sheets, sheet, now = self.model, self.sheets, self.sheet, self.item
+        allowed = self.knows or self.unknown or model is not VersionedSheet
+        changes, after = self.changes, None
+        match step:
+            case "set":
+                call, field_ = sheets.update(sheet, model.clicks.set(value)), "clicks"
+                after = now and now | {"clicks": value}
+            case "add views":
+                call, field_ = sheets.update(sheet, model.views.add(value)), "views"
+                after = now and now | {"views": now["views"] + value}
+            case "patch note":
+                call, field_ = sheets.patch(sheet, {"note": f"patch {value}"}, fields=[model.note]), "note"
+                after = now and now | {"note": f"patch {value}"}
+            case _:
+                call, field_ = getattr(sheets, step)(sheet), ""
+                after, changes = copy.deepcopy(self.held), {}
+                # (With a version, a save() checks the one that was deleted.)
+                if step == "put":
+                    allowed = True
+                elif model is VersionedSheet:
+                    allowed = allowed and now is not None and (not self.unknown or now == self.held)
+        try:
+            await call
+        except REFUSED:
+            assert not allowed or after is None or self.is_doubtful, f"{step} was refused"
+            return
+        # (A save() may also go on from the item of the late put(), which is the instance's own.)
+        assert allowed or (step == "save" and self.is_doubtful), f"{step} replaced another writer's item"
+        assert after is not None, f"{step} made an item"
+        changes.pop(field_, None)
+        self.takes(after, copy.deepcopy(changes))
+
+
+#: By the task of a late put(): the events of its request's arrival and of its way on, and whether it is cut then.
+HELD_BACK: dict[asyncio.Task[Any], list[Any]] = {}
+#: What is done once the next write reached the table, before its answer does.
+MEANWHILE: list[Callable[[], None]] = []
+
+
+async def hold_back(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+    task = asyncio.current_task()
+    assert task is not None
+    if task not in HELD_BACK or request.operation not in WRITES:
+        try:
+            return await call_next(request)
+        finally:
+            if MEANWHILE and request.operation in {*WRITES, "DeleteItem", "BatchWriteItem"}:
+                MEANWHILE.pop()()
+    HELD_BACK[task][0].set()
+    await HELD_BACK[task][1].wait()
+    response = await call_next(request)
+    if HELD_BACK[task][2]:
+        raise asyncio.CancelledError
+    return response
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@EACH_MODEL
+async def test_no_sequence_around_a_delete_carries_what_it_ended_along(model: Any) -> None:
+    """An update stores and shows no value that the instance held as its item was deleted (#548)."""
+    failed: dict[str, str] = {}
+    async with (
+        testing.memory_client(tables=(model,), retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as other,
+    ):
+        client.use(hold_back)
+        count = 0
+        for steps in itertools.product(DELETED, repeat=LENGTH + 2):
+            if not {"delete", "delete, assign"} & set(steps):
+                continue
+            count += 1
+            sequence = DeletedSequence(client, other, model)
+            await sequence.begin()
+            try:
+                for number, step in enumerate((*steps, "save")):
+                    await sequence.step(step, 3 * 10**number + number)
+            except AssertionError as error:
+                failed[", ".join(steps)] = (str(error) or "it raised").splitlines()[0]
+            finally:
+                await sequence.end()
+                HELD_BACK.clear()
+                MEANWHILE.clear()
+    assert not failed, f"{len(failed)} of {count}, such as {dict(itertools.islice(failed.items(), 8))}"

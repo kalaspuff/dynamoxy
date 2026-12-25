@@ -165,11 +165,17 @@ class Holding:
     was: Mapping[str, Any]  # those of the item that it was given last (of none: what an item without them reads)
     base: dict[str, Any] | None  # that item, the object itself: another one with the same values was given since
     read: frozenset[str] | None = None  # the attributes that a projection read, for a partial instance
+    left: Mapping[str, Any] | None = None  # what the delete of its item left in it, until it is given another one
 
     @property
     def unsaved(self) -> set[str]:
         """The fields that the application changed."""
         return {name for name, value in self.now.items() if value != self.was[name]}
+
+    @property
+    def since_deleted(self) -> set[str]:
+        """The fields that were assigned since the item was deleted."""
+        return {name for name, value in self.now.items() if self.left is not None and value != self.left[name]}
 
 
 def as_dict(instance: Any) -> dict[str, Any]:
@@ -220,6 +226,11 @@ def writes_nothing(step: Any) -> bool:
     return step.kind == "update" and not step.chosen
 
 
+def comparable(values: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``values`` of an instance by field, as they are now: a set may change in place."""
+    return {name: frozenset(value) if isinstance(value, set) else value for name, value in values.items()}
+
+
 @dataclasses.dataclass
 class Held:
     """An instance the test holds (loaded, stale, deleted, fresh or partial)."""
@@ -234,6 +245,23 @@ class Held:
     # Why it refuses to be saved (ADR 0066): "unread" (an update of it was answered, and cut before its item was read
     # back), and the fields with a change that was not made from its item.
     behind: set[str] = dataclasses.field(default_factory=set)
+    # What an answered delete of it left in it: only what was assigned since is a change.
+    left: dict[str, Any] | None = None
+    ended: object = None  # that delete, as the instance notes it
+
+    def end(self) -> None:
+        """Its delete was answered."""
+        self.behind, self.left = set(), comparable(self.instance.__dict__)
+        self.ended = self.deleted()
+
+    def cut_delete(self) -> None:
+        """Its delete was cut: maybe in a hook, once it was answered."""
+        if self.deleted() is not self.ended:
+            self.end()
+
+    def deleted(self) -> object:
+        state = schema_of(type(self.instance)).state(self.instance)
+        return state.given if state is not None and state.emptied else None
 
     @property
     def partial(self) -> bool:
@@ -538,11 +566,11 @@ class InvariantMachine(RuleBasedStateMachine):
             state = schema_of(type(step.instance)).state(step.instance)
             base = state.last if state is not None else None
             was = self.read_as(step, base or {})
-            held = step.instance.__dict__  # without the fields that a projection left out
+            held = comparable(step.instance.__dict__)  # without the fields that a projection left out
             now = {name: held[name] for name in was if name in held}
-            now = {name: frozenset(value) if isinstance(value, set) else value for name, value in now.items()}
             read = state.read if state is not None and state.partial is not None else None
-            self.holdings[id(step)] = Holding(now, was, base, read)
+            left = step.held.left if step.held is not None and base is None else None
+            self.holdings[id(step)] = Holding(now, was, base, read, left)
 
     def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
         """The values, by field, that the ``item`` of a step reads as, also when it lacks some."""
@@ -579,16 +607,17 @@ class InvariantMachine(RuleBasedStateMachine):
         """The application's changes that stay in the instance of a step, on top of the item that ``writes`` left.
 
         Those that none of them stored: a put stores the whole item, an update what it sets, unless that was assigned
-        again since it was called. An instance that was never read nor written is an ``address`` to an update.
+        again since it was called. An instance that was never read nor written is an ``address`` to an update. Of one
+        whose item was deleted, only what was assigned since then is a change.
         """
         holding = self.holdings[id(step)]
         now, unsaved = holding.now, holding.unsaved
         if address and holding.base is None and all(write.sets is not None for write in writes):
             # But a cut put gave it values: what was assigned since is a change.
             pending = step.held.pending if step.held is not None else []
-            if all(entry.sets is not None or entry.kind == "delete" for entry in pending):
+            if holding.left is None and all(entry.sets is not None or entry.kind == "delete" for entry in pending):
                 return {}
-            fields = set[str]()
+            fields = holding.since_deleted
             for entry in (*(entry for entry in pending if entry.kind != "delete"), *writes):
                 may = now.keys() if entry.sets is None else entry.sets & now.keys()
                 later = {name for name in may if now[name] != entry.then.get(name)}
@@ -620,13 +649,14 @@ class InvariantMachine(RuleBasedStateMachine):
 
         Not when the instance holds what the update makes of its item: that is one change, made in both places.
         """
-        if step.kind != "update" or holding is None or holding.base is None:
+        if step.kind != "update" or holding is None or (holding.base is None and holding.left is None):
             return False
         after = self.values_from(step, holding.was)
         for action in step.chosen:
             after = action.apply(after)
         fields = self.fields_of(after)
-        parts = {action.attribute for action in step.chosen if action.changes_part} & holding.unsaved
+        changed = holding.unsaved if holding.base is not None else holding.since_deleted
+        parts = {action.attribute for action in step.chosen if action.changes_part} & changed
         return any(holding.now[name] != fields[name] for name in parts)
 
     def any_mixed(self, operation: Operation) -> bool:
@@ -946,12 +976,13 @@ class InvariantMachine(RuleBasedStateMachine):
             entry = Pending("delete", None)
             if isinstance(error, asyncio.CancelledError):
                 self.keep_many(step, entry, gone=gone and key in self.reference, what=what)
+                step.held.cut_delete()
             elif unknown:
                 step.held.pending = [*step.held.pending, entry][-PENDING_WRITES:]
             elif failure is None:
                 assert not step.instance.is_loaded, f"{what}: a deleted instance is no longer loaded"
                 step.held.pending = [entry] if error is not None else []
-                step.held.behind = set()
+                step.held.end()
             if failure is not None:
                 assert self.snapshot(step.instance) == snapshots[key], f"{what} reports {step}, and changed it"
             assert is_behind(step.instance) == self.still_behind(step), f"{what}: may {step} be saved?"
@@ -1249,6 +1280,8 @@ class InvariantMachine(RuleBasedStateMachine):
         holding = self.holdings[id(step)]
         values = [holding.was[name]] if holding.base is not None else []
         found = [one for write in step.held.pending for one in (*write.made_on, write)] if step.held is not None else []
+        if holding.base is None and all(write.sets is not None for write in found):
+            return True  # its item was deleted: nothing is known of the field
         for write in found:
             if write.sets is None:
                 values.append(write.then[name])
@@ -1270,6 +1303,8 @@ class InvariantMachine(RuleBasedStateMachine):
         items, _ = await self.items()
         steps = [step for step in operation.steps if step.instance is not None]
         for step, instance, snapshot in zip(steps, operation.instances, snapshots, strict=True):
+            if step.kind == "delete" and step.held is not None:
+                step.held.cut_delete()
             if self.snapshot(instance) == snapshot or (as_dict(instance) == snapshot[0] and not instance.is_loaded):
                 continue
             if step.kind == "delete":
@@ -1340,7 +1375,7 @@ class InvariantMachine(RuleBasedStateMachine):
             if step.kind == "delete":
                 assert not instance.is_loaded, f"{step!r}: a deleted instance is no longer loaded"
                 if step.held is not None:
-                    step.held.behind = set()
+                    step.held.end()
                 continue
             stored = await self.read_back(step)
             assert stored is not None

@@ -31,6 +31,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
     you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
     without your name before. The error names the fields. Set each with an `update()`, or `refresh()` the instance, change it again and repeat the `save()`.
     One such instance refuses its whole `batch_put()`, before anything is sent.
+  - After an answered `delete()`, only what you assigned since you called it is a change. An `update()` replaces the rest with the stored item. A `put()`, or a `save()`
+    without a `version()`, directly after the `delete()` stores the whole instance, as before.
+- **Two updates with the same actions and different tokens count twice** ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)). When the first `update(token=)` of an instance
+  was cut, the second one was answered as the first before, whatever its token was. Look for code that makes a token for each attempt instead of one for each request:
+
+  ```python
+  # Wrong: each attempt is an update of its own, and two of them can count.
+  for _ in range(3):
+      with contextlib.suppress(TimeoutError):
+          async with asyncio.timeout(1):
+              return await users.update(user, User.credits.add(10), token=str(uuid.uuid4()))
+
+  # Right: one token for the request, made before the first attempt. The caller's idempotency key is better still.
+  token = str(uuid.uuid4())
+  for _ in range(3):
+      with contextlib.suppress(TimeoutError):
+          async with asyncio.timeout(1):
+              return await users.update(user, User.credits.add(10), token=token)
+  ```
+
+  An update by key always counted twice in the first form.
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
@@ -114,7 +135,6 @@ under the old ones, which only scans return. Stop the writers while you move the
   was lost. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. Where nothing tells which is newer, `save()` and `put()` are refused until a `refresh()`.
 - With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
   item had been deleted and created again since the first attempt. The item is read back now.
-- An `update(token=)` after a cut `update(token=)` of the instance with the same actions and another token is an update of its own, and counts. It was answered as the cut one before.
 - An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again and, with a `version()`, when another task's `update(token=)` is answered then.
   [What an instance cannot see](docs/guides/errors-and-retries.md#what-an-instance-cannot-see) lists the cases that are left.
 - A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` also after an `update()`, and when an earlier `put()` that was cut had stored the item: the item may hold another one.
