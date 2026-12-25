@@ -22,7 +22,7 @@ with:
 - Its key cannot change (nor a field that a key template uses): `put()`, `save()`, `update()`,
   `delete()`, batch puts and deletes and transactions raise `ValueError` before any I/O, so no
   write reaches another item. Write a copy as a new item
-  (`await orders.create(order.copy(customer_id="c2"))`, of a pydantic model `order.model_copy(update={...})`) and delete the old one. `refresh()`
+  (`await orders.create(order.copy(customer_id="c2"))`, of a pydantic model `model_copy(update={...})`) and delete the old one. `refresh()`
   reloads the item the instance was loaded from, which undoes such a change.
 - `immutable=True` fields keep their stored value: a changed one raises `ValueError` when it would be written. A field
   that the stored item does not have yet can get its first value.
