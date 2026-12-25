@@ -155,7 +155,10 @@ class _Write:
 
     def undo_hooks(self) -> None:
         """Puts back what the hooks of a put that is given up changed in the instance, if it is still this item's."""
-        if self.hooked is not None and self.is_of_its_instance():
+        if self.hooked is None:
+            return
+        self.hooked.failed = True  # else, the instance is another item's now: with the last put of it that is given up
+        if self.is_of_its_instance():
             self.hooked.undo(self.repository.schema, self.instance)
 
     def finish(self) -> None:
@@ -305,7 +308,9 @@ class BatchWriter:
 
     async def _queue(self, write: _Write) -> None:
         slot = (write.table, write.identity)
-        self._pending.pop(slot, None)
+        replaced = self._pending.pop(slot, None)
+        if replaced is not None:
+            replaced.undo_hooks()  # once the newer put is given up too, if it is one of the same instance
         self._pending[slot] = write
         self._queued[slot] = next(self._numbers)
         if len(self._pending) >= self.flush_size and not self._aborted:

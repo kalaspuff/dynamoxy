@@ -250,6 +250,8 @@ _OWN_VALUES = 50
 
 #: How many writes of an instance are kept that no later one settles.
 _LOOSE_WRITES = 5
+#: How many puts under way an instance knows the changes of whose hooks: of more, the first ones are not undone.
+_UNDER_WAY = 100
 
 #: How many unsettled writes an instance keeps, which its next write checks (ADR 0044, ADR 0046).
 _PENDING_WRITES = 20
@@ -416,7 +418,19 @@ class _Beside(NamedTuple):
 class _Hooked:
     """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
 
-    __slots__ = ("assigned", "before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "stored")
+    __slots__ = (
+        "assigned",
+        "before",
+        "beside",
+        "beside_left",
+        "called",
+        "failed",
+        "held",
+        "left",
+        "reads",
+        "runs",
+        "stored",
+    )
 
     def __init__(self, schema: ModelSchema, instance: Any) -> None:
         """Before the hooks run, which change values in place."""
@@ -440,24 +454,27 @@ class _Hooked:
                     name for name in one.called.keys() - one.assigned if one.is_left(schema, name, self.held)
                 }
         self.failed: bool = False
+        self.runs: bool = True
         if state is not None:
-            state.hooked = [*(state.hooked or ()), self][-_LOOSE_WRITES:]
+            state.hooked = [*(state.hooked or ()), self][-_UNDER_WAY:]
 
     def ran(self, schema: ModelSchema, instance: Any) -> None:
-        """The hooks have run."""
+        """The hooks have run: the last ones for now, whose changes are on top of those of other puts."""
+        self.runs = False
         get = functools.partial(schema.adapter.get, instance)
         state = schema.state(instance)
         if self._is_current(state):  # else another task's answer or read replaced the values meanwhile
             self.before = {name: value for name, value in self.held.items() if schema.differs(name, value, get(name))}
             self.called = dict(self.before)
-            earlier = state.hooked or () if state is not None else ()
-            for one in itertools.takewhile(lambda one: one is not self, earlier):
-                if one._is_current(state):
+            for one in state.hooked or () if state is not None else ():
+                if one is not self and not one.runs and one._is_current(state):
                     for name, value in one.called.items():
                         if not schema.differs(name, self.held[name], one.left[name]):
                             self.called[name] = value
         self.left = {name: _copied(get(name)) for name in self.called}
         self.beside_left = _beside(schema, instance)
+        if state is not None and state.hooked and self in state.hooked:
+            state.hooked = [*(one for one in state.hooked if one is not self), self]
 
     def is_left(self, schema: ModelSchema, name: str, values: Mapping[str, Any]) -> bool:
         """Whether ``values`` hold what the hooks left in a field that they changed."""
@@ -473,14 +490,15 @@ class _Hooked:
         The put was not made: made again, its hooks start from what the application gave the instance, and what they had
         made of an older value is no change that would undo another write.
 
-        A later put of the instance sends what these hooks made, or is about to: they are put back once it failed too.
+        A later put of the instance sends what these hooks made, or is about to, as is one whose hooks still run: they
+        are put back once it failed too.
         """
         self.failed = True
         state = schema.state(instance)
         if state is None:
             self._put_back(schema, instance)
             return
-        while state.hooked and state.hooked[-1].failed:
+        while state.hooked and state.hooked[-1].failed and not any(one.runs for one in state.hooked):
             state.hooked.pop()._put_back(schema, instance)
 
     @contextlib.contextmanager
@@ -3419,6 +3437,8 @@ class Repository[M]:
     @staticmethod
     def _answered(state: ModelState, write: _WritePlan) -> None:
         """What is still pending once ``write`` was answered: what was cut since it was planned."""
+        if write.basis is not None and write.basis.hooked is not None:
+            write.basis.hooked.end(state)
         if state.pending is None:
             return
         _drop_pending(state, [write, *write.found])
