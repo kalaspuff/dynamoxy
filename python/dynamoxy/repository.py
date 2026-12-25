@@ -412,114 +412,45 @@ def _beside(schema: ModelSchema, instance: Any) -> tuple[dict[str, Any], dict[st
     return attributes, dict(getattr(instance, "__pydantic_private__", None) or {})
 
 
-def _share_beside(
-    held: tuple[dict[str, Any], dict[str, Any]], read: Callable[[], Any] | None, schema: ModelSchema, seen: Any
-) -> None:
-    """Gives ``seen`` what an instance ``held`` beside its fields when it was called (:func:`_beside`).
+def _why_unsure(names: Iterable[str]) -> str:
+    listed = ", ".join(sorted(names))
+    return (
+        f"{listed}, which no field declares, differs from what the hooks made of the stored item, and nothing tells "
+        "whether it was assigned since or made of an older item: refresh() the instance, which reads its fields "
+        f"alone, assign {listed} again and repeat this"
+    )
 
-    Not what its item gives by itself (``read`` reads it again): an ``after_load`` hook gave ``seen`` that of its item.
+
+def _share_beside(held: tuple[dict[str, Any], dict[str, Any]], seen: Any, *, whole: bool, private: bool) -> list[str]:
+    """Gives ``seen``, just loaded, what an instance ``held`` beside its fields when it was called (:func:`_beside`).
+
+    ``whole``: the item of ``seen`` is all the instance's own. Otherwise what the load gave as well, by a hook, is the
+    item's if both are equal. ``private``: whether the load may have given pydantic's private attributes more than
+    their defaults.
+
+    Returns:
+        The names that both gave and that differ: assigned by the application, or made of an older item.
     """
-    private: dict[str, Any] | None = getattr(seen, "__pydantic_private__", None)
-    if private is None:
-        private = {}
+    unsure: list[str] = []
+    beside: dict[str, Any] | None = getattr(seen, "__pydantic_private__", None)
+    if beside is None:
+        beside = {}
         if held[1]:
-            object.__setattr__(seen, "__pydantic_private__", private)
-    reads: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    if read is not None:
-        with contextlib.suppress(Exception):  # a hook of the application's
-            reads += [_beside(schema, read()), _beside(schema, read())]
-    for index, into in enumerate((vars(seen), private)):
-        for name, value in held[index].items():
-            if name not in into or not (reads and _is_given(name, value, reads[0][index], reads[1][index])):
+            object.__setattr__(seen, "__pydantic_private__", beside)
+    for now, into, given in ((held[0], vars(seen), not whole), (held[1], beside, not whole and private)):
+        for name, value in now.items():
+            if not given or name not in into:
                 into[name] = value
+            elif not _is_equal(value, into[name]):
+                unsure.append(name)
+    return unsure
 
 
-class _Alike:
-    """Whether two values are equal, or differ only in objects whose class does not say when they are equal.
-
-    Those (without an ``__eq__`` of their own) are compared by what ``pickle`` would store of them, and so is what may
-    hold them. What cannot be pickled raises an exception.
-
-    ``markers``: the ids of objects that are equal to themselves only, whatever they hold (:func:`_markers`).
-    """
-
-    def __init__(self, markers: AbstractSet[int] = frozenset()) -> None:
-        self.markers = markers
-        #: The pairs that were compared, by their ids, which stay theirs as long as they are kept.
-        self.pairs: dict[tuple[int, int], tuple[Any, Any]] = {}
-        #: How many times two objects held the same, and nothing else calls them equal.
-        self.untold = 0
-
-    def __call__(self, one: Any, other: Any) -> bool:
-        kind = type(one)
-        if one is other:
-            return True
-        if kind is not type(other):
-            return False
-        if kind in _PLAIN or isinstance(one, type):
-            return bool(one == other)
-        pair = id(one), id(other)
-        says = kind.__eq__ is not object.__eq__
-        if pair in self.pairs:  # a cycle, or compared before: what is beside it decides
-            self.untold += not says
-            return True
-        self.pairs[pair] = one, other
-        if kind is dict:
-            return one.keys() == other.keys() and all(self(one[key], other[key]) for key in one)
-        if kind in (list, tuple):
-            return len(one) == len(other) and all(map(self, one, other))
-        if says and one == other:
-            return True
-        if not self.markers.isdisjoint(pair):
-            return False
-        untold = self.untold
-        if not self(_held_by(one), _held_by(other)):
-            return False
-        if says:  # its answer stands, unless it is for such an object that it holds
-            return self.untold > untold
-        self.untold += 1
-        return True
-
-
-_PLAIN = frozenset({str, bytes, int, float, complex, bool, type(None)})
-
-
-def _markers(one: Any, other: Any) -> set[int]:
-    """The ids of the objects that two reads of an item both gave: not made for each, as the members of an enum are."""
-    found: set[int] = set()
-    seen: dict[tuple[int, int], tuple[Any, Any]] = {}
-    waiting = [(one, other)]
-    while waiting:
-        one, other = pair = waiting.pop()
-        kind = type(one)
-        if kind is not type(other) or kind in _PLAIN or isinstance(one, type) or (id(one), id(other)) in seen:
-            continue
-        seen[id(one), id(other)] = pair
-        if kind is dict:
-            waiting += [(one[key], other[key]) for key in one.keys() & other.keys()]
-        elif kind in (list, tuple):
-            waiting += zip(one, other, strict=False)
-        elif one is other:
-            found.add(id(one))
-        else:
-            waiting.append((_held_by(one), _held_by(other)))
-    return found
-
-
-def _held_by(one: Any) -> list[Any]:
-    """What ``pickle`` would store of an object."""
-    reduced = one.__reduce_ex__(2)
-    if isinstance(reduced, str):  # the name of a global
-        return [reduced]
-    make, args, state, *more = (*reduced, None, None, None)[:5]
-    return [make, args, state, *(list(each or ()) for each in more)]  # iterators, of a class of lists or dicts
-
-
-def _is_given(name: str, value: Any, then: Mapping[str, Any], again: Mapping[str, Any]) -> bool:
-    """Whether the ``value`` of an attribute is what two reads of the item gave (``then``, ``again``), of any kind."""
+def _is_equal(one: Any, other: Any) -> bool:
+    """Whether two objects of any kind are the same or say that they are equal."""
     try:
-        return name in then and _Alike(_markers(then[name], again.get(name)))(value, then[name])
-    except Exception:  # noqa: BLE001 - objects of any kind
+        return one is other or bool(one == other)
+    except Exception:  # noqa: BLE001 - of the application's class
         return False
 
 
@@ -3077,9 +3008,13 @@ class Repository[M]:
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
         beside = first.basis.beside if first is not None and first.basis is not None else None
-        if beside is not None and any(beside):
-            last = state.last if (state := schema.state(instance)) is not None else None
-            _share_beside(beside, (lambda: self._load(dict(last))) if last is not None else None, schema, seen)
+        if beside is not None:
+            # The item of a cut put is all the instance's own, unless that put was made on what a cut update left.
+            whole = all(one.stores is None for one in (basis, *settled))
+            private = self.client.hooks.has("after_load", type(instance)) or schema.adapter.gives_private
+            unsure = _share_beside(beside, seen, whole=whole, private=private)
+            if unsure:
+                raise self._not_sent(instance, f"{operation}()", _why_unsure(unsure))
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
         return _View(seen, (earlier, *(view.found if view is not None else ())), held)
 

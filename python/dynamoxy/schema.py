@@ -1024,6 +1024,11 @@ class ModelState:
 class ModelAdapter(Protocol):
     """How the schema reads, writes and creates instances of one kind of model class."""
 
+    @property
+    def gives_private(self) -> bool:
+        """Whether making an instance may set its private attributes to more than their defaults."""
+        ...
+
     def get(self, instance: Any, name: str) -> Any:
         """The value of a field (``None`` when unset)."""
         ...

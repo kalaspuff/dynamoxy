@@ -7,16 +7,8 @@ left. Its hooks run on that item with the application's changes: they encrypt it
 from __future__ import annotations
 
 import asyncio
-import collections
-import dataclasses
 import datetime as dt
-import enum
-import functools
-import random
-import threading
-from collections.abc import Callable, Sequence
-from decimal import Decimal
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any
 
 import pydantic
 import pytest
@@ -24,7 +16,6 @@ from pydantic import Field
 
 import dynamoxy
 from dynamoxy import Attr, F, HookContext, Model, PartitionKey, PydanticModel, field, partition_key
-from dynamoxy.repository import _is_given
 
 ID = {"id": "1"}
 
@@ -389,229 +380,196 @@ class PydanticVault(dynamoxy.PydanticModel, table="pydantic-vaults"):
         self.sealed, self._secret = f"sealed:{self._secret}", ""
 
 
+def hold(row: Any, value: Any) -> None:
+    """Assigns the secret of a vault, which is no field."""
+    if isinstance(row, Vault):
+        vars(row)["secret"] = value
+    else:
+        row._secret = value
+
+
+REFUSED = "which no field declares, differs from what the hooks made of the stored item"
+
+
 @pytest.mark.parametrize("model", [Vault, PydanticVault])
-@pytest.mark.parametrize("cut", ["of another field", "of the sealed value"])
+@PUTS
+@pytest.mark.parametrize("cut", ["of another field", "of the sealed value", "of a put"])
 @pytest.mark.parametrize("assigned", [True, False])
-async def test_the_hooks_see_an_attribute_as_it_was_assigned(
-    client: dynamoxy.Client, model: Any, cut: str, assigned: bool
+async def test_a_hook_seals_what_was_assigned_or_the_put_is_refused(
+    client: dynamoxy.Client, model: Any, put: str, cut: str, assigned: bool
 ) -> None:
-    """It was sealed as loaded, and the ``save()`` lost what was assigned: a hook made it part of a field."""
+    """An attribute that the load of the item gives as well, by a hook: it was sealed as loaded, and the other lost."""
     await client.create_tables(model)
     rows = client.model(model)
-    name = "secret" if model is Vault else "_secret"
     first = model(row_id="1")
-    (vars(first) if model is Vault else first.__pydantic_private__)[name] = "old"
+    hold(first, "old")
     await rows.create(first)
     row = await rows.get_or_raise(model.row_id.eq("1"), consistent=True)
+    calls = {
+        "of another field": lambda: rows.update(row, model.count.add(1)),
+        "of the sealed value": lambda: rows.update(row, model.sealed.set("sealed:cut")),
+        "of a put": lambda: rows.save(row),
+    }
+    if cut == "of a put":
+        row.count = 1
     remove = client.use(cut_after_a_put)
     with pytest.raises(asyncio.CancelledError):
-        await rows.update(row, model.count.add(1) if cut == "of another field" else model.sealed.set("sealed:cut"))
+        await calls[cut]()
     remove()
-    if assigned:
-        (vars(row) if model is Vault else row.__pydantic_private__)[name] = "new"
-    await rows.save(row)
+    if assigned or cut == "of a put":  # (whose hook took the secret)
+        hold(row, "new")
+    before = await rows.table.get({"row_id": "1"}, consistent=True)
+    if cut == "of the sealed value" or (assigned and cut == "of another field"):
+        for _ in range(2):
+            with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=REFUSED):
+                await getattr(rows, put)(row)
+            assert await rows.table.get({"row_id": "1"}, consistent=True) == before
+            hold(row, "new")
+        await rows.refresh(row)
+        hold(row, "new")
+    await getattr(rows, put)(row)
     stored = await rows.table.get({"row_id": "1"}, consistent=True)
     assert stored is not None
-    expected = "new" if assigned else ("old" if cut == "of another field" else "cut")
-    assert (stored["sealed"], stored["count"]) == (f"sealed:{expected}", int(cut == "of another field"))
+    secret = "old" if cut == "of another field" and not assigned else "new"
+    assert (stored["sealed"], stored.get("count", 0)) == (f"sealed:{secret}", int(cut != "of the sealed value"))
+
+
+class Account(dynamoxy.PydanticModel, table="accounts-with-a-password"):
+    """Its hook hashes a password, which nothing sets but the application."""
+
+    row_id: Annotated[str, dynamoxy.PartitionKey()]
+    hashed: str = ""
+    count: int = 0
+    _password: str | None = None
+
+    @dynamoxy.before_save
+    def hash(self) -> None:
+        if self._password is not None:
+            self.hashed, self._password = f"hash of {self._password}", None
+
+
+class CheckedAccount(Account, table="accounts-that-a-validator-reads"):
+    @pydantic.model_validator(mode="after")
+    def forget(self) -> CheckedAccount:
+        self._password = None
+        return self
+
+
+class StartedAccount(Account, table="accounts-that-start"):
+    def model_post_init(self, context: Any, /) -> None:
+        super().model_post_init(context)
+        self._password = None
+
+
+class MadeAccount(Account, table="accounts-with-an-init"):
+    def __init__(self, **values: Any) -> None:
+        super().__init__(**values)
+        self._password = None
+
+
+@PUTS
+@pytest.mark.parametrize("model", [Account, CheckedAccount, StartedAccount, MadeAccount])
+async def test_a_password_that_a_hook_hashes_is_not_lost(
+    client: dynamoxy.Client, model: type[Account], put: str
+) -> None:
+    """Every load gives a private attribute its default: that is no other value, unless code of the model sets it."""
+    await client.create_tables(model)
+    rows = client.model(model)
+    row = await rows.create(model(row_id="1"))
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await rows.update(row, F("count").add(1))
+    remove()
+    row._password = "pw"
+    if model is not Account:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=REFUSED):
+            await getattr(rows, put)(row)
+        await rows.refresh(row)
+        row._password = "pw"
+    await getattr(rows, put)(row)
+    stored = await rows.table.get({"row_id": "1"}, consistent=True)
+    assert stored is not None
+    assert (stored["hashed"], stored["count"]) == ("hash of pw", 1)
 
 
 class Parsed:
     """What a text says, without an ``__eq__``."""
 
     def __init__(self, text: str) -> None:
-        self.codec = Marker()  # a helper that holds nothing
-        self.parts = [Part(part) for part in text.split(",")]
-        self.whole = self  # as a tree refers to its root
-
-    def text(self) -> str:
-        return ",".join(part.text for part in self.parts)
+        self.parts = text.split(",")
 
 
-class Part:
-    __slots__ = ("__weakref__", "text")
+class ComparedParsed(Parsed):
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Parsed) and self.parts == other.parts
 
-    def __init__(self, text: str) -> None:
-        self.text = text
+    __hash__ = None  # type: ignore[assignment]
+
+
+class FailingParsed(Parsed):
+    """As an array of numpy, whose comparison has no single answer."""
+
+    def __eq__(self, other: object) -> bool:
+        raise ValueError("ambiguous")
+
+    __hash__ = None  # type: ignore[assignment]
 
 
 class Parsing(dynamoxy.Model, table="parsed-notes"):
     row_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
     raw: dynamoxy.Attr[str] = dynamoxy.field(default="")
+    count: dynamoxy.Attr[int] = dynamoxy.field(default=0)
+    kind = Parsed
 
     @dynamoxy.after_load
     @dynamoxy.after_save
     def parse(self) -> None:
-        vars(self)["parsed"] = Parsed(self.raw)
+        vars(self)["parsed"] = self.kind(self.raw)
 
     @dynamoxy.before_save
     def write(self) -> None:
         if "parsed" in vars(self):
-            self.raw = vars(self)["parsed"].text()
+            self.raw = ",".join(vars(self)["parsed"].parts)
 
 
-@pytest.mark.parametrize("change", ["nothing", "in place", "in place, further on", "another"])
+@pytest.mark.parametrize("kind", [Parsed, ComparedParsed, FailingParsed])
+@pytest.mark.parametrize("cut", ["update", "update of another field", "put"])
+@pytest.mark.parametrize("change", ["nothing", "in place", "another"])
 async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
-    client: dynamoxy.Client, change: str
+    client: dynamoxy.Client, monkeypatch: pytest.MonkeyPatch, kind: type[Parsed], cut: str, change: str
 ) -> None:
-    """Such an object is equal to no other: made of the older item, it was taken for one that was assigned."""
+    """Nothing tells one that was made of the older item from one that was assigned: they are not equal."""
+    monkeypatch.setattr(Parsing, "kind", kind)
     await client.create_tables(Parsing)
     rows = client.model(Parsing)
     await rows.create(Parsing(row_id="1", raw="a,b"))
     row = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
+    calls = {
+        "update": lambda: rows.update(row, Parsing.raw.set("a,b,c")),
+        "update of another field": lambda: rows.update(row, Parsing.count.add(1)),
+        "put": lambda: rows.put(row),
+    }
     remove = client.use(cut_after_a_put)
     with pytest.raises(asyncio.CancelledError):
-        await rows.update(row, Parsing.raw.set("a,b,c"))
+        await calls[cut]()
     remove()
-    if change.startswith("in place"):
-        vars(row)["parsed"].parts[-1 if "further" in change else 0].text = "c"
-    elif change == "another":
-        vars(row)["parsed"] = Parsed("c")
+
+    def edit() -> None:
+        if change == "in place":
+            vars(row)["parsed"].parts[0] = "c"
+        elif change == "another":
+            vars(row)["parsed"] = kind("c")
+
+    edit()
+    equal = kind is ComparedParsed and change == "nothing" and cut == "update of another field"
+    if cut != "put" and not equal:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=f"parsed, {REFUSED}"):
+            await rows.save(row)
+        await rows.refresh(row)
+        vars(row)["parsed"] = kind(row.raw)
+        edit()
     await rows.save(row)
-    expected = {"nothing": "a,b,c", "in place": "c,b", "in place, further on": "a,c", "another": "c"}[change]
-    assert (await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)).raw == expected
-
-
-class Named(str):
-    """A text with an attribute of its own."""
-
-    def __init__(self, _: str) -> None:
-        self.kind = "name"
-
-
-@dataclasses.dataclass
-class Holder:
-    parsed: Any
-
-
-class Pair(NamedTuple):
-    parsed: Any
-    text: Any
-
-
-class Tree(pydantic.BaseModel):
-    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
-    parsed: Any
-
-
-class Marker:
-    pass
-
-
-class Choice(enum.Enum):
-    """Its members are what they are, whatever they hold."""
-
-    KEEP = object()
-    CLEAR = object()  # noqa: PIE796 - another one
-
-
-class Picky:
-    """Says that two are never equal, and holds nothing else that tells them apart."""
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-    def __eq__(self, other: object) -> bool:
-        return self is other
-
-    __hash__ = None  # type: ignore[assignment]
-
-
-class FailedError(Exception):
-    kind = "failed"
-
-
-class Rows(list[Any]):
-    pass
-
-
-def test_a_marker_is_itself_only() -> None:
-    """The members of an enum are the same in two reads of the item, and what a hook makes for each read is not."""
-
-    def given(value: Any, make: Callable[[], Any]) -> bool:
-        return _is_given("name", value, {"name": make()}, {"name": make()})
-
-    keep, clear = object(), Marker()
-    for one, another in ((Choice.KEEP, Choice.CLEAR), (keep, object()), (clear, Marker()), (len, max)):
-        for wrap in (lambda each: each, lambda each: [each], lambda each: Pair(Parsed("x"), each), Holder):
-            assert given(wrap(one), functools.partial(wrap, one))
-            assert not given(wrap(another), functools.partial(wrap, one)), (wrap, one)
-    assert given(Marker(), Marker)
-    assert given([object()], lambda: [object()])
-    assert not _is_given("name", 1, {}, {})
-
-
-class Node:
-    """Of a tree, which knows its parent and holds a helper that holds nothing."""
-
-    def __init__(self, parent: Any, children: Sequence[Any] = ()) -> None:
-        self.parent, self.children, self.codec = parent, children, Marker()
-
-
-@dataclasses.dataclass
-class Leaf:
-    parent: Any = dataclasses.field(repr=False)
-    text: Any
-    codec: Marker = dataclasses.field(default_factory=Marker)
-
-
-def grown(seed: int, text: str, choice: Any = Choice.KEEP) -> Any:
-    """An object of objects of many kinds, the same ones for each ``seed``, that holds the ``text`` once."""
-    draw = random.Random(seed)
-    root = Node(None)
-    value: Any = text
-    for _ in range(draw.randint(1, 6)):
-        makes: Any = (lambda: 1, Marker, lambda: choice, lambda: root, lambda: Parsed("p"), lambda: Leaf(root, 2))
-        wraps: Any = (
-            lambda one, beside: [beside, one],
-            lambda one, beside: {"a": beside, "b": one},
-            lambda one, beside: Leaf(root, (one, beside)),
-            lambda one, beside: Pair(one, beside),
-            lambda one, beside: Rows([one, beside]),
-            lambda one, beside: Node(root, [beside, one]),
-            lambda one, beside: collections.deque([beside, one]),
-            lambda one, beside: Tree.model_construct(parsed=[beside, one]),
-        )
-        value = draw.choice(wraps)(value, draw.choice(makes)())
-    root.children = [value, choice]
-    return draw.choice((root, value, {"root": root}, [value, root]))
-
-
-def test_objects_of_objects_are_told_apart() -> None:
-    for seed in range(3000):
-        reads = {"name": grown(seed, "a")}, {"name": grown(seed, "a")}
-        assert _is_given("name", grown(seed, "a"), *reads), f"grown({seed}) is what the item gives"
-        assert not _is_given("name", grown(seed, "b"), *reads), f"grown({seed}) with another text was assigned"
-        if isinstance(grown(seed, "a"), Node):
-            assert not _is_given("name", grown(seed, "a", Choice.CLEAR), *reads), f"grown({seed}) has another marker"
-
-
-@pytest.mark.parametrize(
-    ("make", "says"),
-    [
-        (Parsed, True),
-        (Named, True),
-        (lambda text: Holder(Parsed(text)), True),
-        (lambda text: {"parsed": [Parsed(text)]}, True),
-        (lambda text: Rows([text]), True),
-        (set, True),
-        (FailedError, True),
-        (Decimal, True),
-        (lambda text: Pair(Parsed(text), "x"), True),
-        (lambda text: Pair(Parsed("x"), text), True),
-        (lambda text: collections.defaultdict(list, parsed=[Parsed(text)]), True),
-        (lambda text: collections.deque([Parsed(text)]), True),
-        (lambda text: Rows([Parsed(text)]), True),
-        (lambda text: Tree(parsed=Parsed(text)), True),
-        (Picky, False),
-        (lambda _: threading.Lock(), False),
-        (lambda _: lambda: None, False),
-    ],
-)
-def test_objects_are_told_apart_by_what_they_hold(make: Any, says: bool) -> None:
-    """What cannot be told is taken for another object: one that was assigned."""
-    texts = ["1", "2", "12"] if make in (Decimal, set) else ["a,b", "a,c", "a,b,c", "c,b"]
-    for one in texts:
-        for other in texts:
-            alike = _is_given("name", make(one), {"name": make(other)}, {"name": make(other)})
-            assert alike == (says and one == other), (one, other)
+    loaded = "a,b,c" if cut == "update" else "a,b"
+    expected = {"nothing": loaded, "in place": f"c{loaded[1:]}", "another": "c"}[change]
+    stored = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
+    assert (stored.raw, stored.count) == (expected, int(cut == "update of another field"))
