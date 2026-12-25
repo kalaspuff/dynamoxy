@@ -123,6 +123,21 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    [ADR 0054](adr/0054-an-after-hooks-error-is-not-the-writes.md)), deliver buffered events, record the `OperationRecord` (collectors,
    OpenTelemetry metrics).
 
+### What an instance holds
+
+An instance is an item, and the application's changes on top ([ADR 0066](adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)). `ModelState.last`
+is the item that it was given last, `ModelState.given` the values that came with that item and are not what it says (an `after_load` hook's), and
+`ModelSchema.unsaved()` compares the values with both: what differs is a change. Four parts of `repository.py` keep to that rule, and a new kind of write uses them:
+
+- **`_Basis`** is made as a write is called: the item that the instance holds, and which attributes the write stores (`stores`; `None`: all of them).
+- **`_take()`** gives an instance the item that a write left, or that a later call found, and puts back what `_kept()` says the write did not store. It
+  also decides when the instance is behind its item: after answers of tasks that share it, and when a change would undo what another writer stored (`_contradicted()`). `_apply()` is the shorter way of a put, whose values the instance holds. Without a version,
+  `_take_changes()` gives it only what the put changed when another answer came first. An answer whose item is not taken ends the changes that it stored (`_end_changes()`).
+- **`_View`** is what a call writes on when it finds an earlier write of its instance stored: that write's item with the changes on top, in an instance of its own.
+  The application's instance is not touched before the call is answered.
+- **`ModelState.pending`** lists the writes whose outcome is unknown, each with its basis. `_end_pending()` ends those that an answered write knew of; an update that may
+  still arrive stays as `late`, which the next put looks for.
+
 ### Bound instances
 
 Every instance a repository decodes or writes keeps a `ModelState` (in its `__dict__`; a pydantic model in a slot, since pydantic validates

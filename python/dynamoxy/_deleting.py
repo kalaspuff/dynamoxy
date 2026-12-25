@@ -282,7 +282,7 @@ class DeleteMany:
                 return
             except BaseException as error:
                 for job, write in _writes(pack):  # cut once it may have been sent: the next delete tells
-                    repository._keep_pending(job.state, job.pending, write, error, kept=True)
+                    repository._keep_pending(job.state, write, error, kept=True)
                 if not isinstance(error, Exception):
                     raise
                 self._stop(pack, error)
@@ -354,13 +354,13 @@ class DeleteMany:
             gone: list[_Job] = []  # the outcome is what matters; the read changes nothing
         except BaseException as cut:
             for job, write in _writes(pack):
-                repository._keep_pending(job.state, job.pending, write, cut, kept=True)
+                repository._keep_pending(job.state, write, cut, kept=True)
             raise
         else:
             gone = [job for job, write in _writes(pack) if write.unconditional and job.identity not in found]
         unknown = [job for job in pack if job not in gone]
         for job, write in _writes(unknown):
-            repository._keep_pending(job.state, job.pending, write, error, kept=True)
+            repository._keep_pending(job.state, write, error, kept=True)
         if unknown:
             self._stop(unknown, error)
         if gone:
@@ -403,21 +403,21 @@ class DeleteMany:
 
     async def _written(self, jobs: list[_Job]) -> None:
         """Makes the instances of a pack that was applied what ``delete()`` makes them, and runs their hooks."""
-        from dynamoxy.repository import _drop_pending
+        from dynamoxy.repository import _end_pending
 
         for job, write in _writes(jobs):
             if job.state is not None:
-                _drop_pending(job.state, job.known)
+                _end_pending(job.state, job.known, deleted=True)
             await write.apply(None)
         await self._applied(jobs)
 
     async def _settled(self, job: _Job, earlier: _WritePlan) -> None:
         """Ends the delete of an instance whose earlier delete was applied: the item is gone (ADR 0044)."""
-        from dynamoxy.repository import _drop_pending
+        from dynamoxy.repository import _end_pending
 
         assert job.state is not None
         job.write = earlier
-        _drop_pending(job.state, job.known)
+        _end_pending(job.state, job.known, deleted=True)
         self._repository._emit_settled("delete")
         earlier.puts = job.state.puts
         await earlier.apply(None)

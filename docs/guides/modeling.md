@@ -393,7 +393,7 @@ class Customer(dynamoxy.Model, table="customers"):
 | Hooks | Run for | Notes |
 | --- | --- | --- |
 | `before_save`, `after_save` | `create`, `put`, `save` (`customer.save()` too), batch puts, transactions | `before_save` may change the instance, and runs before validation. A `patch()` of a model with a `before_save` hook or rules of the whole item is a save too, and runs both on the item it read ([patches](writing-data.md#patches-of-models-with-rules-or-hooks)); `dynamoxy.changes()` runs `before_save` on a copy |
-| `before_update`, `after_update` | `update()` of an instance (and `patch()` of one, for other models), in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only, so changes `before_update` makes to the instance are not stored; `after_update` sees the refreshed instance |
+| `before_update`, `after_update` | `update()` of an instance (and `patch()` of one, for other models), in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only. What `before_update` assigns to the instance is a change like your own: it stays in the instance, and the next `save()` stores it ([unsaved changes](writing-data.md#unsaved-changes-and-updates)). `after_update` sees the refreshed instance; what it assigns there is no change, and later updates replace it |
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
 | `after_load` | every item a repository decodes | migrate old shapes in memory; one that raises on the item an `update()` left does not undo the update: `refresh()` the instance before saving it |
 

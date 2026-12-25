@@ -21,6 +21,14 @@ name: Fuzz
 # minutes every week, where the regular suite runs three short seeds, and for two on pull requests
 # that change it. It prints the process's memory, file descriptors, threads and connections after
 # each round, and a failure names the seed (CONTRIBUTING.md, Hostile network).
+#
+# The sequences job draws long sequences of calls on one instance, and rounds of tasks that share
+# instances (tests/integration/test_every_sequence.py, test_hostile_network.py), every week: the CI
+# workflow draws a few by a fixed seed.
+#
+# What is drawn follows DYNAMOXY_TEST_SEED (tests/draws.py) and --hypothesis-seed: the run's number
+# every week, and 0 on pull requests, which pass or fail by what they change and not by luck. Each
+# job prints its seed: set the variable to it, or give the option, to replay a failure.
 
 on:
   schedule:
@@ -62,6 +70,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_FUZZ_VERSION: "0.13.2"
+  DYNAMOXY_TEST_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
 
 jobs:
   fuzz:
@@ -156,7 +165,7 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: Run the property test
-        run: uv run pytest "tests/integration/$MACHINE" -p no:logging --timeout=0 --hypothesis-show-statistics
+        run: uv run pytest "tests/integration/$MACHINE" -p no:logging --timeout=0 --hypothesis-show-statistics --hypothesis-seed="$DYNAMOXY_TEST_SEED"
         env:
           MACHINE: ${{ matrix.machine }}
           HYPOTHESIS_PROFILE: long
@@ -184,3 +193,32 @@ jobs:
         env:
           HYPOTHESIS_PROFILE: long
           DYNAMOXY_HOSTILE_SECONDS: ${{ github.event_name == 'pull_request' && '120' || inputs.hostile_seconds || '1200' }}
+
+  sequences:
+    name: Sequences of calls on one instance
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync
+      - name: Draw long sequences
+        run: uv run pytest -v -n auto tests/integration/test_every_sequence.py -k long_sequence
+        env:
+          HYPOTHESIS_PROFILE: long
+          DYNAMOXY_SEQUENCES: "200000"
+      - name: Draw rounds of tasks that share instances
+        if: success() || failure()
+        run: uv run pytest -v -n auto tests/integration/test_hostile_network.py -k share_instances
+        env:
+          HYPOTHESIS_PROFILE: long

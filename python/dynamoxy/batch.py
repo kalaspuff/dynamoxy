@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
+from dynamoxy.repository import _Basis, note_loose
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -58,14 +59,13 @@ class _Write:
     """A queued put or delete, as it will be sent."""
 
     __slots__ = (
-        "fell",
+        "basis",
         "held",
         "identity",
         "instance",
         "item",
         "kind",
         "number",
-        "reads",
         "repository",
         "table",
         "values",
@@ -83,8 +83,7 @@ class _Write:
         # instance held in those of these fields that the application may assign.
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
-        self.reads: Any = None  # ModelState.reads when it was queued
-        self.fell: object = None  # ModelState.fell then
+        self.basis: Any = None  # the _Basis of a put as it was queued
         self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
@@ -93,7 +92,8 @@ class _Write:
         self.repository, self.instance = repository, instance
         if state is not None:
             state.puts += self.kind == "put"
-            self.reads, self.fell, self.number = state.reads, state.fell, state.puts
+            self.basis, self.number = _Basis(state), state.puts
+            self.basis.item = self.item
         return self
 
     @property
@@ -142,6 +142,11 @@ class _Write:
             return False
         return self.identity == stored_identity(self.repository.schema.key_values(state.newest[1]))
 
+    def doubt(self) -> None:
+        """Notes on the instance that this put may have been applied, if it is still this item's."""
+        if self.kind == "put" and self.instance is not None and self.is_of_its_instance():
+            note_loose(self.repository.schema.state(self.instance), self.basis)
+
     def finish(self) -> None:
         """Makes the instance what the write left, if it is still this item's.
 
@@ -165,7 +170,7 @@ class _Write:
         if state is not None:
             state.note_write(self.item, self.number - (self.kind == "put"))  # the puts before it are older
         if self.kind == "put":
-            repository._apply(instance, values, self.item, planned_on=self.reads, fell=self.fell)
+            repository._apply(instance, values, self.item, self.basis)
         else:
             repository._apply(instance, values, None)
         if state is not None:
@@ -434,6 +439,8 @@ class BatchWriter:
             # The call itself failed (cancelled, or refused before anything was sent): batch
             # writes are unconditional, so sending them again (the next flush) is safe.
             self._requeue(pending, taken)
+            for write in writes.values():
+                write.doubt()
             raise
         finally:
             # Before the after_* hooks, which may flush this writer again.
@@ -446,7 +453,12 @@ class BatchWriter:
         done = [write for write in writes.values() if write.instance is not None]
         if unprocessed:
             left = {(table, kind, stored_identity(item)) for table, kind, item in unprocessed}
-            done = [write for write in done if (write.table, write.kind, stored_identity(write.item)) not in left]
+            of_instances, done = done, []
+            for write in of_instances:
+                if (write.table, write.kind, stored_identity(write.item)) in left:
+                    write.doubt()  # a request that failed may have been applied
+                else:
+                    done.append(write)
         for write in done:
             write.finish()
         errors: list[Exception] = []
@@ -455,7 +467,7 @@ class BatchWriter:
             point, operation = ("after_save", "batch_put") if write.kind == "put" else ("after_delete", "batch_delete")
             if hooks.has(point, type(write.instance)):
                 try:
-                    await hooks.run(point, write.written(), write.repository._context(operation))
+                    await write.repository._run_after(point, write.written(), operation)
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if unprocessed:

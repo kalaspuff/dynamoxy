@@ -110,11 +110,6 @@ jobs:
         shell: bash
       - name: Tests (unit, integration on the in-memory backend and MiniStack, e2e)
         run: uv run pytest -n auto --dist worksteal --durations=15 --cov=dynamoxy --cov-report=term --cov-report=xml
-      - name: Every sequence of three calls on one instance, against a plain model of the item
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
-        run: uv run pytest -n auto tests/integration/test_every_sequence.py
-        env:
-          HYPOTHESIS_PROFILE: long
       - name: The runtime tests and the integration suite (in-memory backend and MiniStack) under uvloop
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
         run: uv run pytest -n auto --dist worksteal tests/unit/test_runtime.py tests/integration
@@ -125,6 +120,40 @@ jobs:
         with:
           name: coverage
           path: coverage.xml
+
+  # Every sequence of three calls on one instance, against a plain model of the item, in one job for each way that the
+  # instance begins: they take equally long, about five minutes. The job above tries those of two, and draws some longer
+  # ones by a fixed seed; the Fuzz workflow draws many more every week. Each finished case is a line of the output.
+  sequences:
+    name: Sequences of three calls (${{ matrix.start }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - start: loaded
+            cases: not created and not never
+          - start: created
+            cases: created
+          - start: never loaded
+            cases: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync
+      - name: Every sequence of three calls
+        run: uv run pytest -v -n auto --durations=5 tests/integration/test_every_sequence.py -k "not long_sequence and $CASES"
+        env:
+          CASES: ${{ matrix.cases }}
+          HYPOTHESIS_PROFILE: long
 
   other-platforms:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}

@@ -548,9 +548,12 @@ class MemberActor(Actor):
     async def write(
         self, what: str, member: Member, make: Callable[[], Awaitable[Any]], wanted: Callable[[Stored], Stored]
     ) -> Any:
-        """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``."""
+        """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``.
+
+        But an ``update()`` stores nothing of the instance's: an email that a save() did not store stays a change.
+        """
         life = self.life
-        before = {*life.may, (member.email, member.name)}
+        before = {*life.may} if what == "update()" else {*life.may, (member.email, member.name)}
         conflicts = (dynamoxy.VersionConflictError,) if life.unsettled >= self.PENDING else ()
         outcome = await self.call(what, make, *conflicts, write=True)
         life.calls.append(f"{self.calls[-1]} -> {(member.email, member.name)}")
@@ -566,7 +569,15 @@ class MemberActor(Actor):
                 life.late |= after
             return outcome
         life.unsettled = 0
-        stored = wanted((member.email, member.name))
+        held = (member.email, member.name)
+        if what == "update()":
+            changed = {str(change.path) for change in dynamoxy.changes(member)}
+            if "email" in changed:
+                state = self.members.schema.state(member)
+                assert state is not None
+                assert state.stored is not None
+                held = (state.stored["email"], member.name)
+        stored = wanted(held)
         if stored not in after:
             self.problem(f"{what} left the instance as {stored}, not one of {after}: {life.calls}")
         life.may = {stored}
@@ -1216,7 +1227,7 @@ class JournalActor(Actor):
         self.cuts.call = entry
         cut = any(self.pending[number] for number in entry.items)
         states = [self.repository.schema.state(self.items[number]) for number in entry.items]
-        behind = [state is not None and state.behind for state in states]
+        behind = [state is not None and bool(state.behind) for state in states]
         # Refused before it is sent: a write of the whole of an item whose instance is behind it.
         whole = [saves] + ["a save" not in entry.kind and saves] * (len(behind) - 1)
         refused = any(one and all_of_it for one, all_of_it in zip(behind, whole, strict=True))
@@ -1258,7 +1269,7 @@ class JournalActor(Actor):
                 for number in entry.items:
                     self.pending[number] += 1
                     state = self.repository.schema.state(self.items[number])
-                    self.unread[number] |= made or (state is not None and state.behind)
+                    self.unread[number] |= made or (state is not None and bool(state.behind))
             elif isinstance(outcome, Unknown):
                 self.repeat = entry
                 if entry.token is not None and entry not in self.tokens:
@@ -1282,7 +1293,7 @@ class JournalActor(Actor):
                 if entry.name not in self.logs[number]:
                     self.problem(f"{entry.kind} {entry.name} did not reach item {number} when it was made again")
                 state = self.repository.schema.state(self.items[number])
-                self.unread[number] |= state is not None and state.behind
+                self.unread[number] |= state is not None and bool(state.behind)
             self.repeat = later
             return
         for position, number in enumerate(entry.items):
@@ -1454,10 +1465,11 @@ class Cuts:
             raise
 
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        response = await call_next(request)
-        if self.wrote is not None and request.operation in self.WRITES:
-            await self.wrote(call)
-        return response
+        try:
+            return await call_next(request)
+        finally:  # one that is sent again after a lost answer is refused, though it was applied
+            if self.wrote is not None and request.operation in self.WRITES:
+                await self.wrote(call)
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         writes = request.operation in self.WRITES
@@ -1591,6 +1603,8 @@ class SharedCuts(Cuts):
         self.lock = asyncio.Lock()  # one write at a time, each followed by a look at the table
         self.arriving: set[asyncio.Future[Any]] = set()
         self.canceled: dict[str, str] = {}  # by token, on the emulator
+        #: Whose connections break (in memory): the client sends a request again by itself, also one that was applied.
+        self.breaks: random.Random | None = None
 
     async def deliver(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         """Sends a write. DynamoDB keeps the token of a transaction that it canceled for that request; MiniStack not."""
@@ -1612,13 +1626,31 @@ class SharedCuts(Cuts):
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         if request.operation not in self.WRITES:
             response = await call_next(request)
-            if self.client.backend != "memory":
+            if self.client.backend != "memory" or self.breaks is not None:
                 async with self.lock:  # what it read may not have been looked at yet
                     pass
             return response
 
         async def arrive() -> dynamoxy.Response:
             async with self.lock:
+                if self.breaks is not None and self.breaks.random() < 0.3:
+                    # An update that checks no version is applied again, with another one: nothing looks in between.
+                    condition = str(request.params.get("condition_expression"))
+                    checked = {
+                        name
+                        for key, name in (request.params.get("expression_attribute_names") or {}).items()
+                        if key in condition
+                    }
+                    applied = self.breaks.random() < 0.5 and (
+                        request.params.get("version") is None or "version" in checked
+                    )
+                    fault = testing.inject_fault(
+                        self.client, operation=request.operation, lose_response=applied, refuse_connection=not applied
+                    )
+                    try:
+                        return await self.deliver(call, request, call_next)
+                    finally:
+                        fault.cancel()  # the deadline may have passed before the request met it
                 return await self.deliver(call, request, call_next)
 
         # A caller that is cancelled does not take its request back. Nor does one whose deadline passes, on the
@@ -1794,13 +1826,38 @@ class SharedRound:
                 else set()
             )
             lost &= call.entries.get(number, set()) | own & call.cut.get(number, set())
-            back = {name for name in back if now[name] < call.marks.get(number, {}).get(name, 0)}
+            lost = {
+                name
+                for name in lost
+                if not self.was_dropped(number, lambda item, name=name: name in self.entries(item))
+            }
+            told = {name: call.marks.get(number, {}).get(name, 0) for name in back}
+            back = {
+                name
+                for name in back
+                if now[name] < told[name]
+                and not self.was_dropped(number, lambda item, name=name: item[name] >= told[name])
+            }
         if lost or back:
             self.problem(f"{write} took back {sorted(lost)} {sorted(back)} of item {number}")
         if len(set(held)) != len(held):
             again = {entry for entry in held if held.count(entry) > 1} - self.repeated
             if again:
                 self.problem(f"item {number} holds {again} twice after {write}")
+
+    def was_dropped(self, number: int, holds: Callable[[dict[str, Any]], bool]) -> bool:
+        """Whether another write had dropped, before the last one, what an instance was told that the item ``holds``.
+
+        A put of another copy may have replaced it, and a copy that wrote it again since brought it back: a put that
+        goes on from the item in between takes nothing back that its own instance had stored.
+        """
+        held = False
+        for item in self.history[number][:-1]:
+            if item is not None and holds(item):
+                held = True
+            elif held and item is not None:
+                return True
+        return False
 
     # ---- the calls ----
 
@@ -2174,15 +2231,22 @@ async def run_shared(
     steps: int,
     rate: float = 0.25,
     model: type[Board] | None = None,
+    breaks: bool = False,
 ) -> Round:
-    """A :class:`SharedRound` of ``steps`` steps for each task; ``direct`` reads the same store."""
+    """A :class:`SharedRound` of ``steps`` steps for each task; ``direct`` reads the same store.
+
+    ``breaks``: connections break too, and the in-memory ``client`` sends the requests again within a call.
+    """
 
     async def look(model: type[Any]) -> list[dict[str, Any]]:
         if client.backend == "memory":
             return testing.items(client, model)
         return await direct.model(model).table.scan(consistent=True).all()
 
-    return await SharedRound(client, look, seed=seed, rate=rate, model=model).run(steps)
+    shared = SharedRound(client, look, seed=seed, rate=rate, model=model)
+    if breaks:
+        shared.cuts.breaks = random.Random(f"{seed}/breaks")
+    return await shared.run(steps)
 
 
 # ---- a round --------------------------------------------------------------------------------

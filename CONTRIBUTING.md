@@ -33,8 +33,14 @@ fix the library; when the failure is DynamoDB's own behaviour, adjust the invari
 `tests/invariants.py` or the machine, with a comment that says why.
 
 `tests/integration/test_every_sequence.py` tries every sequence of calls on one instance, cut ones included, against
-a plain model of the item: those of two in every run, and those of three with `HYPOTHESIS_PROFILE=long`, as one job of
-the CI workflow does. The state machines leave to it which of two values is right after several cut writes.
+a plain model of the item: those of two in every run, and those of three with `HYPOTHESIS_PROFILE=long`, as jobs of their own
+in the CI workflow do. The state machines leave to it which of two values is right after several cut writes. Longer ones are drawn
+by a fixed seed, so that no pull request fails by luck, and in the Fuzz workflow by a new one every week, many more of them. The
+output shows the seed; `DYNAMOXY_TEST_SEED=<seed>` ([tests/draws.py](tests/draws.py)) draws the same cases again:
+
+```sh
+DYNAMOXY_TEST_SEED=<seed> HYPOTHESIS_PROFILE=long uv run pytest -n auto tests/integration/test_every_sequence.py -k long_sequence
+```
 
 `tests/integration/test_backend_differential.py` generates sequences of DynamoDB requests at the
 native level (conditions, updates, return values, queries and scans of every index projection,

@@ -8,6 +8,31 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Breaking
+
+- **An `update()` or `patch()` of an instance keeps what you assigned to it and did not save**, in every field that it did not write itself, and the
+  next `save()` stores it ([#505](https://github.com/kalaspuff/dynamoxy/issues/505), [ADR 0066](docs/adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)).
+  The answer replaced those values before, without an error: `user.name = "Ada"`, `await users.update(user, User.logins.add(1))` and
+  `await users.save(user)` stored no name. The same holds for `update(token=)` and for the updates of a transaction.
+  **Two kinds of code store wrong data now, without an error.** Look for instances that are given values which must not be stored, then updated, and saved later:
+  - **Unchecked input**: `user.status, user.name = form["status"], form["name"]`, then `users.update(user, User.name.set(user.name))` as only the name may be
+    changed, and a `users.save(user)` for another reason stores `status="admin"`. Use `patch(user, form, fields=[User.name])`,
+    which refuses any other field.
+  - **A field masked for display**: `user.email = "***"`, then an `update()` that counts the visit, and a later `save()` stores the mask. Mask a
+    `user.copy()`, or the response.
+
+  Other code to look for:
+  - Code that relied on `update()` to drop assigned values, or returned the instance as the stored state, has to call `refresh()`, which still drops them.
+  - What a `before_update` hook assigns to the instance is stored by its next `save()`.
+  - An action that changes a part of a value that you assigned or changed in place and did not save (`add()`, `append()`, a member of a map) raises
+    `ConditionalCheckFailedError`, or `VersionConflictError` with a `version()`, before anything is sent. One of the two changes was lost before.
+    `save()` first, or `refresh()`. An action that replaces the value (`set()`, `remove()`, every field of a `patch()`) wins over the assignment, as before.
+  - A `save()` or `put()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`) when it would undo what another writer changed in a field that
+    you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
+    without your name before. The error names the fields. Set each with an `update()`, or `refresh()` the instance, change it again and repeat the `save()`.
+- **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
+  queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
+
 ### Ambiguous key templates
 
 **Breaking:** a template that can give two items the same table key, index key or `unique` value raises `TypeError` when its model is
@@ -65,6 +90,20 @@ under the old ones, which only scans return. Stop the writers while you move the
 
 ### Fixed
 
+- Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
+  ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
+  attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
+  `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
+  holds after a write is one rule now, in place of one for each case.
+- With a `version()`, an `update()` or `patch()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
+  answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. Two cases are
+  left, both after a call that was cut. A `save()` or `put()` that is made again can still take the instance back, when another task's `update()` was answered while it was made again. So can an
+  `update()` made on the item of a `put()` whose answer was lost, when a later `put()` is answered before it.
+- With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
+  item had been deleted and created again since the first attempt. The item is read back now.
+- An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again.
+- A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` also after an `update()`, and when an earlier `put()` that was cut had stored the item: the item may hold another one.
+- A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
 - **An event hook is no longer called for its own calls.** An async `operation.failed` hook that writes to DynamoDB, as an audit does, was called
   again when that write failed, and so on without end: one failed call became thousands a second, and `close()` never returned.
 - A sync event hook that raises `asyncio.CancelledError` no longer fails the call it is told of, which may have been applied.
@@ -109,7 +148,8 @@ It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 
 These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
 No migration is needed, but for the keys that the next list names last: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
-were read by each other, and both can work on one table while you deploy, or roll back.
+were read by each other, and both can work on one table while you deploy, or roll back. Later versions read these pickled instances, and pickle
+their own in a form that neither of the two reads.
 
 #### What changes in 0.10.0 without an error
 
@@ -338,7 +378,7 @@ item without that field deleted the attribute made by the template (`label` in t
   a model without a `version()`. Without one, a `patch()` that writes the whole item (as in a model with a validator) and is made a second time, or a transaction with
   `tx.save()` or `tx.put()` repeated with its `token=` after DynamoDB forgot it, can also undo an update that another task made meanwhile (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
 - **An `update()` of a unique or derived value that is cancelled as it reads the item back no longer lets the instance undo what others wrote.** An instance of a model with a `version()`
-  that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` raises `VersionConflictError` now until a `refresh()`.
+  that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` and `put()` raise `VersionConflictError` now until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.

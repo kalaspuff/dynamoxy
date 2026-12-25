@@ -470,11 +470,13 @@ class SingleTableMachine(InvariantMachine):
     def fields_of(self, values: Stored) -> dict[str, Any]:
         return dict(values.fields)
 
-    def defaults_of(self, values: Stored) -> dict[str, Any]:
-        return {name: DEFAULTS[name] for name in FIELDS[values.kind]}
+    @override
+    def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
+        return {name: item.get(name, DEFAULTS[name]) for name in FIELDS[step.model]}
 
-    def with_fields(self, values: Stored, changes: Mapping[str, Any]) -> Stored:
-        return values.replace(**changes)
+    @override
+    def values_from(self, step: Any, fields: Mapping[str, Any]) -> Stored:
+        return stored(step.model, **fields)
 
     def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
         instance = held.instance
