@@ -285,7 +285,8 @@ and a stale instance would match it again
 
 A version also protects an item from requests that arrive late. A `save()` that timed out may still be on its way,
 and reach DynamoDB after other writes. Without a version it replaces them, and no error says so; with one it is
-refused ([What an instance cannot see](errors-and-retries.md#what-an-instance-cannot-see)).
+refused ([What an instance cannot see](errors-and-retries.md#what-an-instance-cannot-see)). And an `update()` that is made again after a
+timeout counts twice without one, [when another writer wrote the item in between](errors-and-retries.md#an-update-made-again-after-another-writers).
 
 <!-- example: new-namespace: the User of this section has a version and tags -->
 
@@ -347,6 +348,10 @@ the item still exists without a version, and a `save()` or an update stores its 
 another writer wrote it first, or deleted it (`ItemNotFoundError` for an update of a deleted item). So adding `version()` to a model protects
 its old items from the first write on. An instance that you made and never loaded names no item that could have a version, so its `update()` and
 `delete()` check none, as those by key.
+
+**Adding a `version()` to a model in use takes two deployments.** Processes that still run the older model keep an item's version as it is when they
+write it, so a `save()` of a newer process does not notice their changes, and can undo them. First deploy the field, while the code changes such items by `update()`, which
+stores only its own actions; deploy the code that relies on the version, a `save()` of what was read, once no process runs the older model.
 
 Versions are not counters: to count writes, keep a counter of your own
 (`User.edits.increment()`). The operations of a transaction with an idempotency token
