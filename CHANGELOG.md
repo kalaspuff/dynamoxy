@@ -94,7 +94,9 @@ under the old ones, which only scans return. Stop the writers while you move the
   `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
   holds after a write is one rule now, in place of one for each case.
 - With a `version()`, an `update()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
-  answered one. So did the older of two `put()` calls. The instance keeps the newer item now.
+  answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted.
+- With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
+  item had been deleted and created again since the first attempt. The item is read back now.
 - An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again.
 - A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` also after an `update()`, and when an earlier `put()` that was cut had stored the item: the item may hold another one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.

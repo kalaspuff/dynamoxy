@@ -575,7 +575,16 @@ class InvariantMachine(RuleBasedStateMachine):
         holding = self.holdings[id(step)]
         now, unsaved = holding.now, holding.unsaved
         if address and holding.base is None and all(write.sets is not None for write in writes):
-            return {}
+            # But a cut put gave it values: what was assigned since is a change.
+            pending = step.held.pending if step.held is not None else []
+            if all(entry.sets is not None or entry.kind == "delete" for entry in pending):
+                return {}
+            fields = set[str]()
+            for entry in (*(entry for entry in pending if entry.kind != "delete"), *writes):
+                may = now.keys() if entry.sets is None else entry.sets & now.keys()
+                later = {name for name in may if now[name] != entry.then.get(name)}
+                fields = (fields | later) - (set(may) - later if entry in writes else set())
+            return {name: now[name] for name in fields}
         kept, stored = set(unsaved), set[str]()
         for write in writes:
             fields = set(now) if write.sets is None else write.sets & now.keys()
@@ -931,8 +940,10 @@ class InvariantMachine(RuleBasedStateMachine):
             elif failure is None:
                 assert not step.instance.is_loaded, f"{what}: a deleted instance is no longer loaded"
                 step.held.pending = [entry] if error is not None else []
+                step.held.behind = ""
             if failure is not None:
                 assert self.snapshot(step.instance) == snapshots[key], f"{what} reports {step}, and changed it"
+            assert is_behind(step.instance) == bool(step.held.behind), f"{what}: may {step} be saved?"
         await self.check_store(after)
         self.reference = after
 
@@ -955,7 +966,7 @@ class InvariantMachine(RuleBasedStateMachine):
         sent = kept.count("delete") > sum(pending.kind == "delete" for pending in step.held.pending)
         assert not gone or "delete" in kept, f"{what} was cut, and {step} does not know of its delete"
         if kept == ["delete"]:  # it was told that the item is gone, which ends what was pending
-            step.held.pending = [entry]
+            step.held.pending, step.held.behind = [entry], ""
         elif sent:
             step.held.pending = [*step.held.pending, entry][-PENDING_WRITES:]
 
@@ -1201,9 +1212,19 @@ class InvariantMachine(RuleBasedStateMachine):
         if schema.version_field is None:
             theirs = any(not self.is_own(step, name, now[name]) for name in changes)
         else:
+            if holding.base is None and changes and settled is None:
+                # Assigned since a cut put, which need not have made this item.
+                return "" if self.is_made_by_a_put(step, now) else "changes"
             checked = settled is not None or holding.base is None or self.entry_of(step).checked
             theirs = not checked and any(holding.was[name] != now[name] for name in changes)
         return "changes" if theirs else ""
+
+    def is_made_by_a_put(self, step: Any, now: Mapping[str, Any]) -> bool:
+        """Whether a pending put left the item that a step updated, which reads as ``now``."""
+        sets = {name for write in step.held.pending for name in write.sets or ()}
+        sets |= self.entry_of(step).sets or set()
+        puts = [self.read_as(step, write.item) for write in step.held.pending if write.sets is None and write.item]
+        return any(all(put[name] == now[name] or name in sets for name in now) for put in puts)
 
     def is_own(self, step: Any, name: str, stored: Any) -> bool:
         """Whether a step's instance was given the ``stored`` value of a field, or a write of it may have left it."""

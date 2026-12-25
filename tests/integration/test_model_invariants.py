@@ -389,7 +389,7 @@ class Step:
             if self.loaded is not None:
                 current = self.loaded
         elif self.kind == "update":
-            if self.loaded is not None:
+            if self.loaded is not None and not (self.held is not None and self.held.behind):  # else it reads the item
                 current = self.loaded
             base = current
             if base is None:

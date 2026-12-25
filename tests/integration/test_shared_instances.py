@@ -2386,6 +2386,64 @@ async def test_an_update_answered_after_a_later_put_does_not_take_it_back(
     assert (now.views, now.clicks) == (7, 1)
 
 
+@pytest.mark.usefixtures("tables")
+@UPDATES_OF_CLICKS
+async def test_an_update_answered_after_a_delete_does_not_bring_the_item_back(
+    client: dynamoxy.Client, how: str
+) -> None:
+    """The instance was loaded again, with an item that is gone, and its next update went by that one's version."""
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    clicked = await answers.hold("UpdateItem" if how == "update" else "TransactWriteItems", click(client, tally, how))
+    await tallies.delete_many([VersionedTally.tally_id.eq("t1")])  # another task's
+    await tallies.put(tally)
+    await tallies.delete(tally)
+    await clicked()
+    assert not tally.is_loaded
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_answered_after_an_older_read_gives_its_item(client: dynamoxy.Client) -> None:
+    """An eventually consistent read showed the item that the update was made on, as another object."""
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    older: dynamoxy.Response | None = None
+
+    async def replica(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal older
+        if request.operation == "GetItem":
+            older = older or await call_next(request)
+            return older
+        return await call_next(request)
+
+    remove = client.use(replica)
+    await tallies.get(VersionedTally.tally_id.eq("t1"))
+    clicked = await answers.hold("UpdateItem", tallies.update(tally, VersionedTally.clicks.add(1)))
+    await tallies.refresh(tally)
+    remove()
+    assert tally.clicks == 0
+    await clicked()
+    assert tally.clicks == 1
+    await tallies.save(tally)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_repeated_token_gives_no_other_writers_values_with_its_own_version(client: dynamoxy.Client) -> None:
+    """The update was evaluated on the item that its repeat read, which another writer had changed since.
+
+    DynamoDB answers a repeated token with the first attempt's success, whatever the item is now: the instance held an
+    item that was never stored.
+    """
+    await client.create_tables(VersionedName)
+    names, token = client.model(VersionedName), uuid.uuid4().hex
+    held = await names.create(VersionedName(name_id="n1", name="ann"))
+    await held_back_cut(client, names.update(held, VersionedName.name.set("ann"), token=token))
+    await names.delete_many([held])
+    other = await names.create(VersionedName(name_id="n1", name="ann", views=7))
+    await names.update(held, VersionedName.name.set("ann"), token=token)
+    assert (held.views, held.version) == (7, other.version)
+
+
 async def held_back_cut(client: dynamoxy.Client, call: Awaitable[Any]) -> None:
     """Makes ``call``, whose write is cut once it was applied."""
 

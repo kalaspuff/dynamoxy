@@ -1255,8 +1255,8 @@ class Repository[M]:
 
         The write checked its version: its item came right after the one that the instance held then, or right after
         that of a cut write which had checked that one. So any other item, which a ``put()`` stored or a read showed,
-        came after them all. If the instance took this one back, its next ``put()``, which checks nothing, would undo
-        the newer one.
+        came after them all, and so did a delete. If the instance took this one back, its next ``put()``, which checks
+        nothing, would undo the newer one.
         """
         state, field = self.schema.state(instance), self.schema.version_field
         if field is None or state is None or not basis.checked:
@@ -1265,12 +1265,17 @@ class Repository[M]:
         chain = [basis, *basis.settled]
         for one in basis.settled:  # which name none that a put was made on
             chain += one.settled
-        if version is None or basis.left != version or not all(one.checked and one.base is basis.base for one in chain):
+        base = (basis.base or {}).get(field.attribute)
+        if version is None or basis.left != version:
+            return False
+        if not all(one.checked and (one.base or {}).get(field.attribute) == base for one in chain):
             return False
         if state.behind and state.fell is not basis.fell:
             return True  # a later write was applied and not read
-        now = (state.last or {}).get(field.attribute)
-        known = ((basis.base or {}).get(field.attribute), *(one.left for one in chain))
+        if state.last is None:
+            return basis.base is not None  # it was deleted since
+        now = state.last.get(field.attribute)
+        known = (base, *(one.left for one in chain))
         return now is not None and now not in known
 
     def _contradicted(
@@ -3585,7 +3590,11 @@ class Repository[M]:
                 # was read (or the instance was never loaded): the instance would hold values the
                 # item does not, and a versioned one would take the new version with them, so that
                 # a save() of it would pass the version check and replace the other writer's values.
-                exact = expected is not None
+                # Read for this plan, it may be another version than the one that a repeated token had checked.
+                field = schema.version_field
+                exact = expected is not None and stored_old is not None and field is not None
+                if exact and field is not None and stored_old is not None and stored_old is not loaded:
+                    exact = stored_old.get(field.attribute) == field.codec.encode(expected)
                 attributes = await self._refreshed_after_commit(
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read, view=view
                 )
