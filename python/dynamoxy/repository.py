@@ -51,7 +51,6 @@ import random
 import re
 import types
 import typing
-import weakref
 from collections.abc import AsyncIterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -575,8 +574,8 @@ def _why_unsure(names: Iterable[str]) -> str:
     listed = ", ".join(sorted(names))
     return (
         f"{listed}, which no field declares, differs from what the hooks made of the stored item, and nothing tells "
-        "whether it was assigned since or made of an older item: refresh() the instance, assign "
-        f"{listed} again and repeat this"
+        "whether it was assigned since or made of an older item: refresh() the instance, which reads its fields "
+        f"alone, assign {listed} again and repeat this"
     )
 
 
@@ -607,34 +606,11 @@ def _share(values: dict[str, Any], into: dict[str, Any], *, given: bool) -> list
     return unsure
 
 
-def _equal(one: Any, other: Any) -> bool | None:
-    """What one plain ``==`` says, or ``None`` when it raises or gives no ``bool``, as that of an array does."""
-    try:
-        equal = one == other
-    except Exception:  # noqa: BLE001 - of the application's class
-        return None
-    return equal if isinstance(equal, bool) else None
-
-
 def _is_equal(one: Any, other: Any) -> bool:
     """Whether two objects of any kind are the same or say that they are equal."""
     try:
         return one is other or bool(one == other)
     except Exception:  # noqa: BLE001 - of the application's class
-        return False
-
-
-def _stands_alone(value: Any, instance: Any) -> bool:
-    """Whether ``value`` equals a copy of it, and refers to no ``instance`` that is to be thrown away.
-
-    A lock, or any object without ``==``, does not, nor does what holds one.
-    """
-    if isinstance(value, weakref.ref) or getattr(value, "__closure__", None):
-        return False  # copied as they are
-    met: dict[int, Any] = {}
-    try:
-        return bool(_equal(copy.deepcopy(value, met), value)) and id(instance) not in met
-    except Exception:  # noqa: BLE001 - it cannot be copied
         return False
 
 
@@ -1060,9 +1036,9 @@ class Repository[M]:
     def _context(self, operation: str) -> Any:
         return self.client.hook_context(operation, self.model_class)
 
-    def _load(self, item: dict[str, Any], *, made: list[set[str]] | None = None) -> M:
+    def _load(self, item: dict[str, Any]) -> M:
         instance = self._decode_own(item)
-        self._run_after_load(instance, made=made)
+        self._run_after_load(instance)
         return instance
 
     def _decode_own(self, item: dict[str, Any]) -> M:
@@ -1073,18 +1049,11 @@ class Repository[M]:
         # Items come straight from responses: the instance's stored copy is the item itself.
         return schema._decode(item, item, self)
 
-    def _run_after_load(self, instance: M, *, written: str | None = None, made: list[set[str]] | None = None) -> None:
-        """``made`` is given the names of what the hooks set beside the fields, or delete there, as in ``_Beside``."""
+    def _run_after_load(self, instance: M, *, written: str | None = None) -> None:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
-            before = _beside(self.schema, instance) if made is not None else None
             hooks.run_sync("after_load", instance, self._context("load"), written=written)
             self.schema.note_given(instance)  # what they made of its values
-            if made is not None and before is not None:
-                made += (
-                    {name for name in was.keys() | now.keys() if was.get(name, _ABSENT) is not now.get(name, _ABSENT)}
-                    for was, now in zip(before, _beside(self.schema, instance), strict=True)
-                )
 
     def _check_entity(self, item: dict[str, Any]) -> None:
         """Refuses an item that another model of the table stores (see :meth:`ModelSchema.other_entity`).
@@ -1128,9 +1097,7 @@ class Repository[M]:
             message += f": the item with this key is {whose} ({why})"
         return ItemNotFoundError(message, model=self.model_class, key=key)
 
-    def _load_written(
-        self, item: dict[str, Any], operation: str, *, applied: bool = True, made: list[set[str]] | None = None
-    ) -> M:
+    def _load_written(self, item: dict[str, Any], operation: str, *, applied: bool = True) -> M:
         """:meth:`_load` of the item a write returned: its errors say that the write was made.
 
         Not ``applied``: the call has sent nothing that was applied, and its errors are a read's. The
@@ -1139,7 +1106,7 @@ class Repository[M]:
         call finds it, and does not write twice (ADR 0046).
         """
         if not applied:
-            return self._load(item, made=made)
+            return self._load(item)
         try:
             instance = self._decode_own(item)
         except ItemDecodeError as error:
@@ -1152,7 +1119,7 @@ class Repository[M]:
             )
             written.errors = error.errors
             raise written from None
-        self._run_after_load(instance, written=operation, made=made)
+        self._run_after_load(instance, written=operation)
         return instance
 
     def _load_page(self, items: list[dict[str, Any]]) -> list[M]:
@@ -1412,10 +1379,7 @@ class Repository[M]:
             raise self._not_found(key, item, "no longer exists")
         state = self.schema.state(instance)  # its first read gives an instance one
         behind = state is not None and state.behind
-        made: list[set[str]] = []
-        loaded = self._load(item, made=made)
-        self._renew_beside(instance, loaded, made, read=True)
-        self._assign(instance, loaded, item)
+        self._assign(instance, self._load(item), item)
         if state is not None and consistent:
             # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
             # an eventually consistent read may predate them. A write cut meanwhile stays pending: its own task
@@ -1457,48 +1421,7 @@ class Repository[M]:
                     if schema._remade:
                         schema.note_given(instance, schema._remade)
                     return
-        made: list[set[str]] = []
-        loaded = self._load_written(item, operation, applied=applied, made=made)
-        self._renew_beside(instance, loaded, made)
-        self._assign(instance, loaded, item)
-
-    def _renew_beside(self, instance: M, loaded: M, made: list[set[str]], *, read: bool = False) -> None:
-        """Gives ``instance`` what ``after_load`` hooks ``made`` of the item ``loaded`` beside its fields (ADR 0066).
-
-        It still holds the item before. An attribute that equals what the hooks make of that takes what they make of
-        the new item, if this is not equal. In every other case the instance keeps its own: never does it lose what the
-        application may have put there. A ``read`` drops what is not saved, and so takes what they make. What does not
-        stand alone (:func:`_stands_alone`) is never taken: it may be a lock that is held, or refer to ``loaded``.
-        """
-        state, before = self.schema.state(instance), None
-        if not made or state is None:
-            return  # no such hooks
-        made_before: list[set[str]] = []
-        held, given = _beside(self.schema, instance), _beside(self.schema, loaded)
-        for place, attribute in enumerate((None, *_PYDANTIC_BESIDE)):
-            into = vars(instance) if attribute is None else getattr(instance, attribute, None)
-            if into is None:
-                continue
-            for name in held[place].keys() | made[place]:
-                mine, now = held[place].get(name, _ABSENT), given[place].get(name, _ABSENT)
-                if _equal(mine, now):
-                    continue
-                if before is None:
-                    try:
-                        before = _beside(self.schema, self._load(dict(state.last or {}), made=made_before))
-                    except Exception:  # noqa: BLE001 - the hook's, or the item does not decode any more
-                        if not read:
-                            return
-                        before, made_before = _Beside({}, {}, {}), [set(), set(), set()]
-                if name not in made[place] and name not in made_before[place]:
-                    continue  # the application's own
-                was = before[place].get(name, _ABSENT)
-                if not read and not (_equal(mine, was) and _equal(was, now) is False):
-                    continue
-                if now is _ABSENT:
-                    del into[name]
-                elif _stands_alone(now, loaded):
-                    into[name] = now
+        self._assign(instance, self._load_written(item, operation, applied=applied), item)
 
     def _take(
         self, instance: M, basis: _Basis, item: dict[str, Any], operation: str = "update", *, applied: bool = True
