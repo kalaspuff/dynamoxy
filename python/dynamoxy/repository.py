@@ -2091,10 +2091,14 @@ class Repository[M]:
         state = schema.state(instance)
         if basis is not None and state is not None and schema.version_field is not None and item is not None:
             # When another put gave the instance its item meanwhile, one that was called earlier does not take it back.
-            older = self._holds_newer(instance, basis, item) if basis.checked else state.put and basis.at < state.put[0]
-            if older and state.reads is basis.reads and state.last is not basis.base:
-                if basis.checked and self._is_undecided(state, basis):
+            older = state.last is not basis.base and state.reads is basis.reads
+            if older and basis.checked:
+                older = self._holds_newer(instance, basis, item)
+                if older and self._is_undecided(state, basis):
                     self._leave_undecided(instance, basis)
+            elif older:
+                older = state.put is not None and basis.at < state.put[0]
+            if older:
                 return
             if not basis.checked:
                 field = schema.version_field.attribute
