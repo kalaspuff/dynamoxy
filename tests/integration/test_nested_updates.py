@@ -7,6 +7,7 @@ the nested document refuses, would be stored and leave an item that no longer re
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Annotated, Any
 
 import pydantic
@@ -156,6 +157,80 @@ async def test_conditions_compare_with_what_is_stored(model: Any, client: dynamo
     assert await jobs.scan().filter(counts["a"] == names[0]).count() == 0  # another path: compared as stored
     # An untyped path takes what DynamoDB stores.
     assert await jobs.scan().filter(F("counts")["a"] == "x").count() == 0
+
+
+UNTYPED: dict[str, tuple[str, Callable[[], Any]]] = {
+    "a text in a map of numbers": ("counts", lambda: F("counts", "a").set("x")),
+    "None in a map of numbers": ("counts", lambda: F("counts", "a").set(None)),
+    "a text as a default": ("counts", lambda: F("counts", "b").set_if_not_exists("x")),
+    "a fraction added to an int": ("counts", lambda: F("counts", "a").add(0.5)),
+    "a fraction in arithmetic": ("counts", lambda: F("counts", "a").set(F("counts", "a") + 0.5)),
+    "a number in a list of texts": ("names", lambda: F("names", 0).set(5)),
+    "a number appended to it": ("names", lambda: F("names").append([5])),
+    "a number put before it": ("names", lambda: F("names").prepend([5])),
+    "None in a document": ("limits", lambda: F("limits", "tries").set(None)),
+    "another type in a document": ("limits", lambda: F("limits", "label").set(5)),
+    "a document in a map": ("by_name", lambda: F("by_name", "n").set({"label": 5})),
+    "a number in a set of texts": ("limits", lambda: F("limits", "seen").add({1})),
+}
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("case", UNTYPED)
+async def test_untyped_paths_are_held_to_what_they_lead_to(case: str, model: Any, client: dynamoxy.Client) -> None:
+    await client.create_tables(model)
+    jobs = client.model(model)
+    before = await jobs.create(job(model))
+    name, action = UNTYPED[case]
+    with dynamoxy.collect() as usage, pytest.raises(dynamoxy.ValidationError, match=f"^{model.__name__}.{name}: ") as e:
+        await jobs.update(path(model, "job_id").eq("1"), action())
+    assert usage.calls == 0
+    assert [error.path for error in e.value.errors] == [name], "the model's field, not the document's"
+    assert await jobs.get_or_raise(path(model, "job_id").eq("1")) == before
+
+
+@pytest.mark.parametrize("model", MODELS)
+async def test_untyped_paths_store_what_fits(model: Any, client: dynamoxy.Client) -> None:
+    await client.create_tables(model)
+    jobs = client.model(model)
+    await jobs.create(job(model))
+    updated = await jobs.update(
+        path(model, "job_id").eq("1"),
+        F("counts", "a").add(Decimal(2)),
+        F("counts", "b").set(Decimal("7.0")),
+        F("maybe", "a").set(None),
+        F("names").append(("y",)),
+        F("limits", "tries").set(3),
+        F("limits", "note").set(None),
+        F("limits", "seen").add({"k"}),
+        F("limits", "unknown").set(None),
+        F("by_name", "m").set({"label": "c"}),
+        F("elsewhere").set({"any": {1, 2}}),
+    )
+    assert (updated.counts, updated.maybe, updated.names) == ({"a": 3, "b": 7}, {"a": None}, ["x", "y"])
+    assert (updated.limits.tries, updated.limits.note, updated.limits.seen) == (3, None, {"k"})
+    assert updated.by_name["m"].label == "c"
+
+
+class Payload(Model, table="nested-payloads"):
+    payload_id: Attr[str] = partition_key()
+    count: Attr[int] = field(default=0)
+    tags: Attr[set[str]] = field(default_factory=set)
+    body: Attr[dynamoxy.JsonValue] = field(default_factory=dict)
+
+
+async def test_untyped_paths_of_other_fields_are_held_to_them(client: dynamoxy.Client) -> None:
+    await client.create_tables(Payload)
+    payloads = client.model(Payload)
+    await payloads.create(Payload(payload_id="1", body={"tags": 1}))
+    key = Payload.payload_id.eq("1")
+    for action in (F("body", "tags").set({"a"}), F("count").add(0.5), F("tags").add({1})):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Payload\.\w+: holds an invalid value"):
+            await payloads.update(key, action)
+    updated = await payloads.update(
+        key, F("body", "tags").set(["a", None, 1.5]), F("count").add(1), F("tags").add({"a"})
+    )
+    assert (updated.body, updated.count, updated.tags) == ({"tags": ["a", None, 1.5]}, 1, {"a"})
 
 
 class Tally(Model, table="tallies"):

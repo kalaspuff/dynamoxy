@@ -135,6 +135,15 @@ async def test_create_get_and_automatic_fields(users: dynamoxy.Repository[User])
         await users.get_or_raise(User.user_id.eq("missing"))
 
 
+async def test_an_update_of_no_item_raises_with_the_attempts_and_duration_of_its_call(
+    users: dynamoxy.Repository[User],
+) -> None:
+    with pytest.raises(dynamoxy.ItemNotFoundError) as caught:
+        await users.update(User.user_id.eq("missing"), User.name.set("Ada"))
+    assert (caught.value.attempts, caught.value.operation) == (1, "UpdateItem")
+    assert caught.value.duration is not None
+
+
 async def test_create_refuses_existing_keys(users: dynamoxy.Repository[User]) -> None:
     await users.create(make_user())
     with pytest.raises(dynamoxy.ItemAlreadyExistsError) as caught:

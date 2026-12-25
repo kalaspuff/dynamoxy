@@ -74,6 +74,7 @@ from dynamoxy._patching import (
 from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
+from dynamoxy.codecs import Codec, IntCodec, OptionalCodec
 from dynamoxy.constraints import (
     GUARD_PREFIX,
     MissingGuard,
@@ -106,11 +107,13 @@ from dynamoxy.errors import (
 )
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import (
+    Arithmetic,
     Condition,
     ExpressionBuilder,
     F,
     IfNotExists,
     KeyValue,
+    ListAppend,
     Path,
     UpdateAction,
     Value,
@@ -140,12 +143,15 @@ from dynamoxy.schema import (
     _copied,
     _KnownValues,
     _makes_value,
+    at_steps,
     invalid_given,
     member_field,
     prefix_of,
     registry_generation,
     schema_of,
+    stores_guards,
     unreadable_document,
+    unreadable_value,
 )
 
 if TYPE_CHECKING:
@@ -1939,6 +1945,46 @@ class Repository[M]:
                 f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
             )
 
+    def _check_untyped(self, spec: FieldSpec, action: UpdateAction) -> None:
+        """Refuses what an ``action`` on an untyped path (``F("limits", "tries")``) stores and ``spec`` does not read.
+
+        A typed path has checked its values itself, and the caller checks a whole field's value.
+
+        Raises:
+            ValidationError: A value is not of the type of what the path leads to.
+        """
+        steps = action.path.elements[1:]
+        codec, _ = at_steps(spec.codec, steps)
+        if codec is None or not isinstance(codec, Codec):
+            return
+        operand = action.operand
+        amounts: list[Any] = []  # numbers added
+        values: list[tuple[Any, bool]] = []
+        if action.kind == "SET":
+            if steps or isinstance(operand, ListAppend):
+                values = stored_literals(operand)
+            if isinstance(operand, Arithmetic):
+                amounts = [part.value for part in (operand.left, operand.right) if isinstance(part, Value)]
+        elif action.kind == "ADD" and isinstance(operand, Value):
+            if isinstance(operand.value, (set, frozenset)):
+                values = [(operand.value, False)]
+            else:
+                amounts = [operand.value]
+        if type(codec.inner if isinstance(codec, OptionalCodec) else codec) is IntCodec:
+            values += [(amount, False) for amount in amounts]
+        for value, part in values:
+            try:
+                stored = _core.value_from_wire(_core.value_to_wire(value))
+            except (TypeError, ValueError, ValidationError):
+                continue  # no value of DynamoDB's: said when the request is built
+            problem = unreadable_value(codec, stored, part=part)
+            if problem is not None:
+                at = f" (at {action.path.shown()})" if steps else ""
+                raise validation_error(
+                    f"{self.model_class.__name__}.{spec.name}: {problem}{at}",
+                    [FieldError(spec.name, f"{problem}{at}", value)],
+                )
+
     def _checked_member(self, spec: FieldSpec, action: UpdateAction) -> UpdateAction:
         """``action`` on a path into ``spec``, checked by the field of a nested document that it writes, if any.
 
@@ -1960,7 +2006,7 @@ class Repository[M]:
             if member.empty() is MISSING and not member.has_default:
                 problem = "is required and cannot be removed: set a value instead"
         elif action.kind == "SET" and isinstance(given, Value) and given.value is not None:
-            value = self.schema.decode_given(member, given.value)
+            value = member.codec.decode(given.value)
             try:
                 checked = member.validate(value)
             except ValueError as error:
@@ -3414,6 +3460,8 @@ class Repository[M]:
             encoder = spec.codec if len(elements) == 1 else action.path._encoder
             for value, part in stored_literals(action.operand) if action.kind == "SET" else ():
                 self._check_readable(spec, encoder, value, part=part)
+            if action.path._encoder is None:
+                self._check_untyped(spec, action)
             if len(elements) > 1:
                 actions_list[position] = self._checked_member(spec, action)
             else:
@@ -5251,7 +5299,7 @@ class Repository[M]:
                 f"{name} already exists (see .key)", model=self.model_class, key=key, item=stored, cause=error
             )
         if mode == "update" and stored is None and not write.upsert:
-            return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key)
+            return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key, cause=error)
         if write.needs_item and stored is None:
             return self._item_gone(key, error)
         if version is not None and (mode in ("save", "update", "delete")) and (expected or mode == "save"):
@@ -6070,6 +6118,11 @@ def _lock_name(key: Mapping[str, Any]) -> str:
     return repr(sorted((name, stored_identity(value)) for name, value in key.items()))
 
 
+def _shares_table(schema: ModelSchema) -> bool:
+    """Whether the table may hold guard items of other models."""
+    return schema.rest_claims() is not None or (schema.table is not None and stores_guards(schema.table))
+
+
 def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool) -> dict[str, Any]:
     """Keyword arguments of ``Query``/``Scan`` that keep a read to the items of one model.
 
@@ -6137,8 +6190,7 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         elif spec is not None and (spec.sort_key is None or spec.sort_key.attribute != table_sort.attribute):
             options["checks"] = (_prefix_check(table_sort.attribute, prefix),)
     elif schema.partition_key is not None and (
-        schema.unique_fields
-        or (not query and schema.rest_claims() is not None and schema.partition_key.codec.key_type() == "S")
+        schema.unique_fields or (not query and schema.partition_key.codec.key_type() == "S" and _shares_table(schema))
     ):
         partition = schema.partition_key.attribute
         target_keys = (

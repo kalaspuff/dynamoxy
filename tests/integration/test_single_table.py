@@ -1487,3 +1487,22 @@ async def test_a_model_without_an_entity_leaves_out_the_guard_items_of_the_other
     assert (await leftovers.rewrite(seen)).written == 1
     assert await leftovers.delete_many(leftovers.scan()) == 1
     assert len(await leftovers.table.scan().all()) == 2, "the login and its guard item"
+
+
+async def test_scans_leave_out_the_guard_items_of_another_model_without_an_entity(client: dynamoxy.Client) -> None:
+    class Member(Model, table="shared-members"):
+        member_id: Attr[str] = partition_key()
+        email: Attr[str] = field(unique=True)
+
+    class MemberName(Model, table="shared-members"):
+        """Another view of the same items."""
+
+        member_id: Attr[str] = partition_key()
+
+    await client.create_tables(Member)
+    await client.model(Member).create(Member(member_id="m1", email="ada@example.com"))
+    names = client.model(MemberName)
+    assert [name.member_id for name in await names.scan().all()] == ["m1"]
+    assert await names.scan().count() == 1
+    result = await names.rewrite(lambda name: None)
+    assert (result.read, result.failed) == (1, 0)
