@@ -1184,16 +1184,15 @@ async def test_a_cursor_of_many_segments_and_long_keys_continues(notes: Reposito
     await notes.batch_put([Note(note_id=key) for key in keys])
     cursors: list[str] = []
 
-    def stop_late(progress: dynamoxy.RewriteResult) -> None:
+    def stop(progress: dynamoxy.RewriteResult) -> None:
         assert progress.cursor is not None
-        cursors.append(progress.cursor)
-        if progress.read >= 200:
+        if len(progress.cursor) > dynamoxy.query.MAX_CURSOR_LENGTH:  # enough segments are at a key of theirs
+            cursors.append(progress.cursor)
             raise RuntimeError("the deploy ends the run")
 
     with pytest.raises(RuntimeError, match="the deploy ends"):
-        await notes.rewrite(raise_level, segments=100, page_size=1, on_progress=stop_late)
-    assert len(cursors[-1]) > dynamoxy.query.MAX_CURSOR_LENGTH
-    assert (await notes.rewrite(raise_level, after=cursors[-1])).cursor is None
+        await notes.rewrite(raise_level, segments=100, page_size=1, on_progress=stop)
+    assert (await notes.rewrite(raise_level, after=cursors[0])).cursor is None
     assert {item["level"] for item in (await stored(notes)).values()} == {1}
 
 
