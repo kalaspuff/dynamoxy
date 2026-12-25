@@ -4300,8 +4300,8 @@ class Repository[M]:
                 by the names in ``values``), or the model's rules refuse the changed item.
                 Nothing was written.
             ItemDecodeError: The model cannot read the item as it is stored, before the patch (models with rules
-                or hooks of the whole item), or as the patch left it (the message says that it was applied): an error of the data in the
-                table, not of ``values``.
+                or hooks of the whole item), or as the patch left it (the message says that it
+                was applied): an error of the data in the table, not of ``values``.
             ConditionalCheckFailedError: ``condition`` did not hold, or other writers kept changing
                 the item while the patch was made.
             ValueError: ``fields`` names something that is not a field.
@@ -5802,8 +5802,8 @@ class Repository[M]:
         safe, also after an unknown outcome or a cancellation: what the first call deleted counts as deleted.
 
         ``before_delete`` and ``after_delete`` hooks run for each instance as for ``delete()``; a ``before_delete`` hook
-        that raises keeps its item, which is reported. The deleted items are not decoded, and ``after_load`` hooks don't run (but as
-        a query or scan given as ``targets`` reads them).
+        that raises keeps its item, which is reported. The deleted items are not decoded, and
+        ``after_load`` hooks don't run (but as a query or scan given as ``targets`` reads them).
         An item given twice is deleted once, for the first of its targets.
 
         A model without unique attributes works too: that checks versions, which :meth:`batch_delete` does not, at twice
