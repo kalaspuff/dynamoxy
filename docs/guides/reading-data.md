@@ -104,7 +104,7 @@ with the table's key ([ADR 0047](../adr/0047-typed-key-values.md)). `eq()` makes
 `batch_get()` as tuples (`(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`). For a field
 chosen at runtime, `dynamoxy.F("user_id").eq("u1")` names it by its attribute, unchecked. Annotate a
 key value you pass around `dynamoxy.KeyValue[User]`. Fields of pydantic models go through
-`dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`.
+`dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`, typed `KeyValue[object]`, as such a path belongs to no model.
 
 Plain values (`users.get("u1")`, `users.batch_get(["u1"])`) and keyword arguments
 (`orders.query(customer_id="c1")`) raise `TypeError`; type checkers refuse them too.
@@ -144,7 +144,7 @@ another item (see [single-table design](single-table-design.md#separators-in-val
 ## Consistency
 
 Reads are eventually consistent by default: a read right after a write may (rarely) miss it.
-`consistent=True` makes a read strongly consistent (`get`, `batch_get`, `query`, `scan`, `count`):
+`consistent=True` makes a read strongly consistent (`get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan`, `count`):
 it reflects every write that succeeded before it, at twice the read cost. Use it when you must
 read your own write, or refresh after writing (writes already refresh instances from DynamoDB's
 response).
@@ -193,6 +193,42 @@ Queries are immutable: every builder method returns a new query.
 `between()` (two `where()` calls, or a sort key value given to `query()` and a `where()`, raise
 `ValidationError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
+
+**A range of a field in a templated sort key**, such as the time in `"ENTRY#{at}#{entry_id}"`, is a range of the key's text: `where()` on the field
+itself is refused, and a `filter()` would read, and pay for, every entry. Write the bounds as the key begins, with times in UTC:
+
+<!-- example: setup
+from datetime import UTC, datetime
+
+
+class LogEntry(dynamoxy.Model, table="log-entries"):
+    pk: Attr[str] = partition_key(template="LOG#{log_id}")
+    sk: Attr[str] = sort_key(template="ENTRY#{at}#{entry_id}")
+    log_id: Attr[str]
+    at: Attr[datetime]
+    entry_id: Attr[str]
+
+
+await client.create_tables(LogEntry)
+for day in (1, 7, 8):
+    await LogEntry.create(client, log_id="l1", at=datetime(2026, 5, day, tzinfo=UTC), entry_id="e")
+start, end = datetime(2026, 5, 1, tzinfo=UTC), datetime(2026, 5, 8, tzinfo=UTC)
+-->
+
+```python
+def bound(at: datetime) -> str:
+    return f"ENTRY#{at.astimezone(UTC).isoformat(timespec='microseconds')}"  # as the template renders `at`
+
+
+# From start up to, but without, end: the key of an entry at `end` goes on after its time, so it sorts behind the bound.
+week = await LogEntry.query(client, LogEntry.log_id.eq("l1")).where(LogEntry.sk.between(bound(start), bound(end))).all()
+```
+
+<!-- example: setup
+assert [entry.at.day for entry in week] == [1, 7]
+-->
+
+`LogEntry.sk.begins_with("ENTRY#2026-05")` is a whole month. Numbers sort so only when the template pads them (`{seq:08d}`).
 
 What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that names
 the field and says what to write instead: a `where()` on another attribute than the sort key of what

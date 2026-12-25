@@ -201,7 +201,7 @@ formatted in UTC, so an item read back renders the same key. DynamoDB sorts keys
 - are rendered, not parsed: items must store the fields a template uses, unless those are declared
   with `from_key` (see [Values that only the keys hold](#values-that-only-the-keys-hold));
 - are recomputed by `update()` when a field they use changes, including `updated_at` and
-  `version` (dynamoxy reads the item first if the update does not set every field the template
+  `version` (dynamoxy reads the item first if an update by key does not set every field the template
   needs; an instance that was not loaded counts as a key, since its values need not be the
   stored ones). Changes by arithmetic or functions (`add`, `increment`, `set(path + 1)`,
   `set_if_not_exists`) are evaluated on the item as dynamoxy last read it, and the update
@@ -268,6 +268,10 @@ class LegacyMember(dynamoxy.Model, table="legacy"):
     tenant_id: Attr[str]
     user_id: Attr[str]
 ```
+
+For the table's key and `unique` values, your code then has to keep the values apart. The key of an index may be shared, but a query for one pair of
+values returns the items of the other pair too: filter on the fields as well
+(`.filter((Entry.region == region) & (Entry.branch == branch))`).
 
 A separator would change the keys of the stored items; [the upgrade notes](../../CHANGELOG.md#ambiguous-key-templates)
 say how to move them ([ADR 0067](../adr/0067-a-key-says-its-values.md)).

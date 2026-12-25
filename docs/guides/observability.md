@@ -38,6 +38,7 @@ JSON formatters can emit structured logs.
 | Category | Kinds | Why you care |
 | --- | --- | --- |
 | `request` | `retry`, `throttled`, `gave_up`, `slow`, `queued` | capacity problems (`throttled` names DynamoDB's throttling reasons in `reasons`: a hot key, an index or the table's capacity), latency, a client at its `max_connections` |
+| `request` | `outcome_unknown`, `outcome_settled` | an answer was lost. `outcome_unknown` is not the end: a model write or a commit reads its item then, and `outcome_settled` says that it was applied. Alert on the `WriteOutcomeUnknownError` that a call raises, not on this warning |
 | `batch` | `unprocessed`, `incomplete` | throttled batch jobs |
 | `table` | `created`, `updated`, `deleted` | schema changes made by the application |
 | `operation` | `succeeded` (debug), `failed` | every call, with duration, attempts and capacity |

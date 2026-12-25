@@ -41,7 +41,7 @@
   settled by a read after it. Its calls end by then as `total_timeout` ends them, so a write cut
   by it raises `WriteOutcomeUnknownError` after dynamoxy settled what it could, rather than a
   cancellation that leaves the outcome open (errors and retries, Timeouts): answer an unknown
-  outcome as 504, not as a failure the client can retry blindly.
+  outcome as 504, not as a failure the client can retry blindly. [A Lambda handler](#a-lambda-handler) shows all of it.
 - Python 3.12 and later warn (`DeprecationWarning: ... is multi-threaded, use of fork() may lead
   to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
   threads. Fork before the first call, or use the `spawn` or `forkserver` start method of
@@ -61,6 +61,87 @@ handler, a WSGI view) runs its calls in one:
   (`runner.run(client.close())`), at exit.
 - `asyncio.run()` raises inside a running loop (async code, Jupyter): there, `await` the call,
   or run the sync code in a thread (`await asyncio.to_thread(...)`), which then has no loop.
+
+## A Lambda handler
+
+A function that answers requests, with the time it has:
+
+<!-- example: setup
+import dynamoxy
+
+
+class Job(dynamoxy.Model, table="jobs"):
+    job_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    payload: dynamoxy.Attr[str]
+
+
+class Context:
+    def get_remaining_time_in_millis(self) -> int:
+        return 10_000
+
+
+async def create_jobs() -> None:
+    async with dynamoxy.Client() as admin:
+        await admin.create_tables(Job)
+-->
+
+```python
+import asyncio
+from collections.abc import Mapping
+from typing import Protocol
+
+import dynamoxy
+
+
+class LambdaContext(Protocol):
+    def get_remaining_time_in_millis(self) -> int: ...
+
+
+CALL_LIMIT = 3.0  # seconds for one call, its retries included
+client = dynamoxy.Client(timeout=1, retry=dynamoxy.RetryPolicy(total_timeout=CALL_LIMIT))  # once per process
+jobs = client.model(Job)
+
+
+async def enqueue(event: Mapping[str, str]) -> dict[str, object]:
+    job = Job(job_id=event["job_id"], payload=event["payload"])
+    try:
+        await jobs.create(job)
+    except dynamoxy.ItemAlreadyExistsError:  # the caller sent the request again, or uses the id for another job
+        stored = await jobs.get_or_raise(Job.job_id.eq(job.job_id), consistent=True)
+        if stored.payload != job.payload:
+            return {"statusCode": 409, "body": "this id names another job"}
+    return {"statusCode": 200, "body": job.job_id}
+
+
+def handler(event: Mapping[str, str], context: LambdaContext) -> dict[str, object]:
+    async def bounded() -> dict[str, object]:
+        # The read that settles a cut write may take CALL_LIMIT more; the last half second is for the answer.
+        with dynamoxy.deadline(context.get_remaining_time_in_millis() / 1000 - CALL_LIMIT - 0.5):
+            return await enqueue(event)
+
+    try:
+        return asyncio.run(bounded())  # one loop per invocation; the client outlives it
+    except dynamoxy.ValidationError:
+        return {"statusCode": 400, "body": "invalid request"}
+    except dynamoxy.WriteOutcomeUnknownError:
+        return {"statusCode": 504, "body": "it may have been made: send the same request again"}
+    except dynamoxy.DynamoxyError as error:
+        if not error.retryable:
+            raise  # a bug or a misconfiguration: Lambda reports it
+        return {"statusCode": 503, "body": "try again later"}
+```
+
+<!-- example: setup
+await create_jobs()
+for _ in range(2):  # sent twice
+    answer = await asyncio.to_thread(handler, {"job_id": "j1", "payload": "x"}, Context())
+    assert answer == {"statusCode": 200, "body": "j1"}
+other = await asyncio.to_thread(handler, {"job_id": "j1", "payload": "y"}, Context())
+assert other["statusCode"] == 409
+-->
+
+A function with a short timeout has no 3.5 seconds to spare: choose a smaller `total_timeout`. A client without a `total_timeout` leaves half of the time.
+A handler that works for minutes stops taking up new work well before the deadline, rather than be cut by it.
 
 ## Connections and concurrency
 

@@ -252,6 +252,11 @@ else:
     raise AssertionError
 -->
 
+Answer 412 rather than 409 where the condition is the version of an `If-Match` header. To say *which* step of a transaction
+was refused (the stock or the credit limit), look at `error.cancellation_reasons` where the transaction is made: `reason.step` is the
+position of the `tx.*()` call, from 0, and `reason.code == "ConditionalCheckFailed"` says that its condition failed
+([transactions](transactions.md)).
+
 A 504 leaves the outcome open: the caller repeats the request with the same idempotency key
 ([Retrying a request](errors-and-retries.md#retrying-a-request)), or reads what is there. What is
 left, `ItemDecodeError` among it, becomes a 500 that your monitoring sees: a stored item that does
@@ -307,6 +312,10 @@ Catch `TransactionCanceledError` and check whether the `Processed` create failed
 
 Maintain aggregates when writing instead of counting when reading: an `update(..., add(1))` on a
 summary item in the same transaction as the write keeps them consistent and makes reads O(1).
+
+One item takes one transaction at a time: writers that meet on a summary item are canceled with `TransactionConflict`, and retried. Where many
+write at once (a counter of a whole queue or tenant), split it: key the summary by its name and a shard from 0 to 7, chosen from a hash of
+the written item's id, and add up the shards in one `query()` ([a hot item](errors-and-retries.md#a-hot-item)).
 
 ## Evolving data
 
@@ -492,6 +501,25 @@ complete backfill that continues where it stopped.
 
 ## Multi-tenancy
 
-Put the tenant in the partition key (`template="TENANT#{tenant_id}#USER#{user_id}"`) and enforce
+Put the tenant in the partition key (`template="TENANT#{tenant_id}#USER#{user_id}"`, or a partition key field `tenant_id` and a
+sort key `user_id`), take it from the session, and enforce
 it in one place, either a repository base class that requires `tenant_id`, or middleware that
 checks `request.params["key"]`/`key_condition_expression` values against the current tenant.
+
+A tenant's id that is made by your system (a UUID, a number) needs nothing more. One that **people choose** may hold the
+`#` of a template, and every call for that tenant raises `ValidationError` then. Encode it once, where the session is read, to text without separators:
+
+```python
+from base64 import urlsafe_b64encode
+
+
+def tenant_key(name: str) -> str:
+    """The tenant's id as the keys hold it: letters, digits, `-` and `_`."""
+    return urlsafe_b64encode(name.encode()).decode().rstrip("=")
+
+
+assert "#" not in tenant_key("acme #1")
+```
+
+Then `tenant_id` holds this form in every model. Keep the name as it was chosen in an attribute of the tenant's own item. Choose no separator that the
+encoding uses: `#`, not `-` or `_`.
