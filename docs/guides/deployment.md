@@ -106,8 +106,10 @@ async def enqueue(event: Mapping[str, str]) -> dict[str, object]:
     job = Job(job_id=event["job_id"], payload=event["payload"])
     try:
         await jobs.create(job)
-    except dynamoxy.ItemAlreadyExistsError:
-        pass  # the caller sent the request again
+    except dynamoxy.ItemAlreadyExistsError:  # the caller sent the request again, or uses the id for another job
+        stored = await jobs.get_or_raise(Job.job_id.eq(job.job_id), consistent=True)
+        if stored.payload != job.payload:
+            return {"statusCode": 409, "body": "this id names another job"}
     return {"statusCode": 200, "body": job.job_id}
 
 
@@ -134,6 +136,8 @@ await create_jobs()
 for _ in range(2):  # sent twice
     answer = await asyncio.to_thread(handler, {"job_id": "j1", "payload": "x"}, Context())
     assert answer == {"statusCode": 200, "body": "j1"}
+other = await asyncio.to_thread(handler, {"job_id": "j1", "payload": "y"}, Context())
+assert other["statusCode"] == 409
 -->
 
 A function with a short timeout has no 3.5 seconds to spare: choose a smaller `total_timeout`. A client without a `total_timeout` leaves half of the time.
