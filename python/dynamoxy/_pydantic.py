@@ -114,6 +114,7 @@ class PydanticAdapter:
         # The fields that pydantic reads under another key than their name (their alias), by name:
         # decoded values come by field name, and pydantic would ignore them under it.
         self._renamed = {name: key for name, key in _input_keys(model).items() if key != name}
+        self._construct_keys = _construct_keys(model)
         #: The names of the fields by the aliases that pydantic reads them from.
         self.aliases: dict[str, tuple[str, ...]] = _aliases(model)
         #: The fields whose assignment pydantic refuses (``Field(frozen=True)``).
@@ -235,7 +236,11 @@ class PydanticAdapter:
         default factories take other values, which ``model_construct()`` would call with the values
         read so far (or the defaults of fields the projection left out).
         """
-        instance = self.model.model_construct(**values, **dict.fromkeys(unset))
+        given = {**values, **dict.fromkeys(unset)}
+        keys = self._construct_keys
+        if keys:
+            given = {keys.get(name, name): value for name, value in given.items()}
+        instance = self.model.model_construct(**given)
         for name in unset:
             instance.__dict__.pop(name, None)
             instance.__pydantic_fields_set__.discard(name)
@@ -260,27 +265,59 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
     A model takes its fields by name only when its configuration says so (``populate_by_name``,
     ``validate_by_name``); otherwise a field with an alias (its own, or one of the model's
     ``alias_generator``) takes the alias, and one with ``AliasChoices`` its first string choice.
+    A model that takes both looks for the alias first: when a field's alias is another field's name,
+    each gets its alias too, or it would be given the other's value.
 
     Raises:
-        TypeError: A field's validation alias is a path, which no flat key gives.
+        TypeError: A field's validation alias is a path, which no flat key gives, or pydantic reads two
+            fields from one key.
     """
     config = model.model_config
     by_name = bool(config.get("populate_by_name") or config.get("validate_by_name"))
+    first = {name: _first_alias(info) for name, info in model.model_fields.items()}
+    if by_name and (config.get("validate_by_alias") is False or not _names_a_field(model)):
+        return {name: name for name in first}
     keys: dict[str, str] = {}
-    for name, info in model.model_fields.items():
-        alias = info.validation_alias if info.validation_alias is not None else info.alias
-        if by_name or alias is None:
-            keys[name] = name
-        elif isinstance(alias, str):
-            keys[name] = alias
-        elif isinstance(alias, AliasChoices) and any(isinstance(choice, str) for choice in alias.choices):
-            keys[name] = next(choice for choice in alias.choices if isinstance(choice, str))
-        else:
+    fields: dict[str, str] = {}  # by the key they are read from
+    for name, alias in first.items():
+        if alias is None and not by_name and model.model_fields[name].validation_alias is not None:
             raise TypeError(
-                f"{model.__name__}.{name}: its validation alias is a path ({alias!r}), which dynamoxy cannot give a "
+                f"{model.__name__}.{name}: its validation alias is a path "
+                f"({model.model_fields[name].validation_alias!r}), which dynamoxy cannot give a "
                 "value: use a string alias, or set populate_by_name=True in the model's configuration"
             )
+        key = keys[name] = name if alias is None else alias
+        other = fields.setdefault(key, name)
+        if other != name:
+            raise TypeError(
+                f"{model.__name__}: pydantic reads the fields {other} and {name} both from {key!r}, an alias, "
+                "so one would be read with the stored value of the other: give each field an alias of its own"
+            )
     return keys
+
+
+def _names_a_field(model: type[BaseModel]) -> bool:
+    """Whether an alias of one of the model's fields is the name of another."""
+    fields = model.model_fields
+    return any(alias != name and alias in fields for name, info in fields.items() for alias in _names(info))
+
+
+def _construct_keys(model: type[BaseModel]) -> dict[str, str]:
+    """The fields that ``model_construct()`` must get under another key than their name, and that key.
+
+    It looks for the aliases of a field before its name, whatever the model's configuration.
+    """
+    if not _names_a_field(model):
+        return {}
+    keys = {name: info.alias or _first_alias(info) or name for name, info in model.model_fields.items()}
+    return {name: key for name, key in keys.items() if key != name}
+
+
+def _first_alias(info: FieldInfo) -> str | None:
+    """The alias that pydantic looks for first, or ``None`` for a field without one (or with paths only)."""
+    alias = info.validation_alias if info.validation_alias is not None else info.alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    return next((choice for choice in choices if isinstance(choice, str)), None)
 
 
 def _aliases(model: type[BaseModel]) -> dict[str, tuple[str, ...]]:

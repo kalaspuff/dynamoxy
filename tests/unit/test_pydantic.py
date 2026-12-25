@@ -14,7 +14,9 @@ import pytest
 from pydantic.alias_generators import to_camel
 
 import dynamoxy
+import dynamoxy.testing
 from dynamoxy import F, schema_of
+from dynamoxy._pydantic import build_plain_schema
 from dynamoxy.codecs import DateTimeCodec, JsonCodec
 from dynamoxy.expressions import ExpressionBuilder
 from tests.models import Account, Contact, ContactRecord
@@ -353,6 +355,73 @@ def test_aliased_fields_read_back_their_stored_values() -> None:
     assert Search.from_item({"search_id": "s2", "owner_name": "bo"}).search_query == "", "a missing one: the default"
     with pytest.raises(dynamoxy.ItemDecodeError, match="owner_name"):
         Search.from_item({"search_id": "s3"})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"populate_by_name": True},
+        {"validate_by_name": True, "validate_by_alias": False},
+        {"populate_by_name": True, "extra": "allow"},
+    ],
+)
+async def test_a_field_whose_alias_names_another_field_reads_its_own_value(config: dict[str, Any]) -> None:
+    # Pydantic looks for the aliases first, also in a model that takes its fields by name: author read the
+    # stored value of name, and the next save() stored it.
+    class Entry(dynamoxy.PydanticModel, table="crossed-aliases"):
+        model_config = pydantic.ConfigDict(**config)
+
+        entry_id: Annotated[str, dynamoxy.PartitionKey()]
+        author: str = pydantic.Field(default="", alias="name")
+        name: str = pydantic.Field(default="", alias="title")
+        title: str | None = pydantic.Field(
+            default=None, alias="heading", validation_alias=pydantic.AliasChoices("top", "author")
+        )
+
+    stored = {"entry_id": "e1", "author": "Ada", "name": "notes", "title": "Notes"}
+    async with dynamoxy.testing.memory_client(tables=(Entry,)) as client:
+        entries = client.model(Entry)
+        await entries.table.put(stored)
+        entry = await entries.get_or_raise(dynamoxy.attr(Entry.entry_id).eq("e1"))
+        assert (entry.author, entry.name, entry.title) == ("Ada", "notes", "Notes")
+        await entry.save()
+        await entry.update(dynamoxy.attr(Entry.author).set("Bo"))
+        assert (entry.author, entry.name, entry.title) == ("Bo", "notes", "Notes")
+        item = await entries.table.get({"entry_id": "e1"})
+        assert item is not None
+        assert {name: item[name] for name in stored} == {**stored, "author": "Bo"}
+        changed = entry.__replace__(name="diary")
+        assert (changed.author, changed.name, changed.title) == ("Bo", "diary", "Notes")
+        for names in (["author", "name", "title"], ["name"], ["title", "author"]):
+            [part] = await entries.scan().project("entry_id", *names, as_model=True).all()
+            assert {name: getattr(part, name) for name in names} == {name: getattr(entry, name) for name in names}
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_two_fields_that_pydantic_reads_from_one_key_are_refused(by_name: bool) -> None:
+    class Entry(dynamoxy.PydanticModel, table="shared-aliases"):
+        model_config = pydantic.ConfigDict(populate_by_name=by_name)
+
+        entry_id: Annotated[str, dynamoxy.PartitionKey()]
+        author: str = pydantic.Field(default="", alias="name")
+        name: str = ""
+
+    with pytest.raises(TypeError, match=r"Entry: pydantic reads the fields author and name both from 'name'"):
+        schema_of(Entry)
+
+    class Shared(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(populate_by_name=by_name)
+
+        raw: str = pydantic.Field(alias="body")
+        text: str = pydantic.Field(alias="body")
+
+    if by_name:  # each is read by its name
+        read = build_plain_schema(Shared).decode({"raw": "a", "text": "b"})
+        assert (read.raw, read.text) == ("a", "b")
+    else:
+        with pytest.raises(TypeError, match="both from 'body'"):
+            build_plain_schema(Shared)
 
 
 def test_fields_named_by_an_alias_generator_read_back_their_stored_values() -> None:

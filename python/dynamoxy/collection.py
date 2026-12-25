@@ -195,8 +195,9 @@ class Collection[M]:
 
         Raises:
             ValidationError: The model whose field is given refuses the value.
-            ValueError: No model can make a key of the fields given.
+            ValueError: No model can make a key of the fields given, or none declares ``index``.
         """
+        self._index_spec(index)
         named, owners = self._named_values(values, key_values, index)
         last_error: Exception | None = None
         refused: ValidationError | None = None
@@ -281,6 +282,9 @@ class Collection[M]:
         """Every item of the collection's models in the table.
 
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
+
+        Raises:
+            ValueError: No model of the collection declares ``index``.
         """
         schema, spec = self._index_spec(index)
         return CollectionScan(
@@ -311,9 +315,13 @@ class Collection[M]:
 
     def _index_spec(self, index: str | None) -> tuple[ModelSchema, IndexSpec | None]:
         """The declaration of ``index`` by one of the models, and that model's schema."""
-        if index is not None:
-            for repository in (*self._repositories.values(), *self._prefixes.values()):
-                spec = repository.schema.indexes.get(index)
-                if spec is not None:
-                    return repository.schema, spec
-        return self._first.schema, None
+        if index is None:
+            return self._first.schema, None
+        repositories = (*self._repositories.values(), *self._prefixes.values())
+        for repository in repositories:
+            spec = repository.schema.indexes.get(index)
+            if spec is not None:
+                return repository.schema, spec
+        names = ", ".join(repository.model_class.__name__ for repository in repositories)
+        known = ", ".join(sorted({name for repository in repositories for name in repository.schema.indexes})) or "none"
+        raise ValueError(f"no model of the collection ({names}) has an index {index!r} (indexes: {known})")
