@@ -1,0 +1,197 @@
+"""``before_save`` hooks see what a put stores, also when it is made again on the item of an earlier write (ADR 0066).
+
+A ``save()`` or ``put()`` finds an earlier write of its instance that was cut, and is made on the item which that one
+left. Its hooks run on that item with the application's changes: they encrypt it again, and make its fields from it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Annotated, Any
+
+import pytest
+from pydantic import Field
+
+import dynamoxy
+from dynamoxy import Attr, F, HookContext, Model, PartitionKey, PydanticModel, field, partition_key
+
+ID = {"id": "1"}
+
+
+class Card(Model, table="cards"):
+    id: Attr[str] = partition_key()
+    number: Attr[str] = field(default="")
+    holder: Attr[str] = field(default="")
+    search: Attr[str] = field(default="")  # made from the holder
+    marks: Attr[list[str]] = field(default_factory=list)
+    uses: Attr[int] = field(default=0)
+
+
+class VersionedCard(Card, table="versioned-cards"):
+    version: Attr[str] = dynamoxy.version()
+
+
+class PydanticCard(PydanticModel, table="pydantic-cards"):
+    id: Annotated[str, PartitionKey()]
+    number: str = ""
+    holder: str = ""
+    search: str = ""
+    marks: list[str] = Field(default_factory=list)
+    uses: int = 0
+
+
+def encrypt(card: Any, _: HookContext) -> None:
+    if not card.number.startswith("#"):
+        card.number = f"#{card.number[::-1]}"
+    card.holder = card.holder.strip()
+    card.search = card.holder.casefold()
+
+
+def decrypt(card: Any, _: HookContext) -> None:
+    if card.number.startswith("#"):
+        card.number = card.number[:0:-1]
+
+
+class Cut:
+    """A middleware that cuts writes once they were applied, or before they are sent."""
+
+    when = ""
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        when = self.when if request.operation in ("PutItem", "UpdateItem") else ""
+        if when == "before":
+            raise asyncio.CancelledError
+        response = await call_next(request)
+        if when == "after":
+            raise asyncio.CancelledError
+        return response
+
+
+class Cards:
+    def __init__(self, client: dynamoxy.Client, model: type[Any]) -> None:
+        self.cut, self.repository = Cut(), dynamoxy.Repository(client, model)
+        client.use(self.cut)
+        client.hooks.add("before_save", encrypt, model=model)
+        client.hooks.add("after_save", decrypt, model=model)
+        client.hooks.add("after_load", decrypt, model=model)
+
+    async def loaded(self, model: type[Any], **item: Any) -> Any:
+        """An instance that was read, of an ``item`` stored before the hooks were what they are."""
+        await self.repository.create_table()
+        await self.repository.table.put({**ID, "number": "#4321", "holder": "Ada", "search": "ada", **item})
+        return await self.repository.get_or_raise(dynamoxy.attr(model.id).eq("1"))
+
+    async def cut_call(self, call: Any, when: str = "after") -> None:
+        self.cut.when = when
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        self.cut.when = ""
+
+    async def stored(self) -> dict[str, Any]:
+        item = await self.repository.table.get(ID, consistent=True)
+        assert item is not None
+        return item
+
+
+EACH_MODEL = pytest.mark.parametrize("model", [Card, VersionedCard, PydanticCard])
+PUTS = pytest.mark.parametrize("put", ["save", "put"])
+
+
+@EACH_MODEL
+@PUTS
+@pytest.mark.parametrize("first", ["update", "patch", "save", "put"])
+async def test_what_a_hook_encrypts_is_never_stored_as_it_is(
+    client: dynamoxy.Client, model: type[Any], first: str, put: str
+) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    number = "1234"
+    if first == "update":
+        await cards.cut_call(cards.repository.update(card, F("uses").add(1)))
+    elif first == "patch":
+        number = "5678"
+        await cards.cut_call(cards.repository.patch(card, {"number": number}, fields=["number"]))
+    else:
+        card.number = number = "5678"
+        await cards.cut_call(getattr(cards.repository, first)(card))
+    card.marks.append("lost")
+    await getattr(cards.repository, put)(card)
+    item = await cards.stored()
+    assert item["number"] == f"#{number[::-1]}"
+    assert item["marks"] == ["lost"]
+    assert item.get("uses", 0) == (first == "update")
+    assert (card.number, card.marks, card.uses) == (number, ["lost"], first == "update")
+
+
+@EACH_MODEL
+@PUTS
+@pytest.mark.parametrize("item", [{}, {"holder": " Ada "}, {"search": ""}], ids=["tidy", "untidy", "made before"])
+async def test_what_a_hook_makes_of_an_older_value_undoes_no_cut_patch(
+    client: dynamoxy.Client, model: type[Any], put: str, item: dict[str, Any]
+) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model, **item)
+    await cards.cut_call(cards.repository.patch(card, {"holder": "Bob"}, fields=["holder"]))
+    # Its hook runs on the instance, and nothing is sent: what that leaves there is no assignment either.
+    await cards.cut_call(getattr(cards.repository, put)(card), "before")
+    card.uses += 1
+    await getattr(cards.repository, put)(card)
+    now = await cards.stored()
+    assert (now["holder"], now["search"], now["uses"]) == ("Bob", "bob", 1)
+    assert (card.holder, card.search, card.uses) == ("Bob", "bob", 1)
+
+
+@EACH_MODEL
+@PUTS
+async def test_a_field_is_made_from_what_is_stored(client: dynamoxy.Client, model: type[Any], put: str) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    card.holder = " Eve "
+    await cards.cut_call(cards.repository.update(card, F("holder").set("Bob")))  # the later change of the field
+    await getattr(cards.repository, put)(card)
+    now = await cards.stored()
+    assert (now["holder"], now["search"], card.holder, card.search) == ("Bob", "bob", "Bob", "bob")
+    # What is assigned after a cut write is the later change.
+    await cards.cut_call(cards.repository.patch(card, {"holder": "Cid"}, fields=["holder"]))
+    card.holder = " Dan "
+    await getattr(cards.repository, put)(card)
+    now = await cards.stored()
+    assert (now["holder"], now["search"], card.holder, card.search) == ("Dan", "dan", "Dan", "dan")
+
+
+async def test_what_a_hook_waits_for_is_no_change_and_what_is_assigned_meanwhile_is(client: dynamoxy.Client) -> None:
+    cards = Cards(client, Card)
+    card = await cards.loaded(Card)
+    await cards.cut_call(cards.repository.update(card, F("uses").add(1)))
+    runs: list[Any] = []
+
+    async def assign(seen: Any, _: HookContext) -> None:
+        runs.append(seen)
+        if len(runs) == 2:  # on the item that was found: another task changes the instance now
+            await asyncio.sleep(0)
+            card.holder = "Eve"
+
+    client.hooks.add("before_save", assign, model=Card)
+    await cards.repository.save(card)
+    assert runs[0] is card
+    assert runs[1] is not card
+    assert (await cards.stored())["holder"] == "Ada"
+    assert (card.holder, card.uses) == ("Eve", 1)
+    await cards.repository.save(card)
+    now = await cards.stored()
+    assert (now["holder"], now["search"], now["uses"]) == ("Eve", "eve", 1)
+
+
+@pytest.mark.parametrize("model", [Card, PydanticCard])
+async def test_a_hook_finds_the_attributes_of_the_instance_that_are_no_fields(
+    client: dynamoxy.Client, model: type[Any]
+) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    card.__dict__["actor"] = "Grace"
+    seen: list[str] = []
+    client.hooks.add("before_save", lambda one, _: seen.append(vars(one)["actor"]), model=model)
+    await cards.cut_call(cards.repository.update(card, F("uses").add(1)))
+    await cards.repository.save(card)
+    assert seen == ["Grace", "Grace"]
+    assert (await cards.stored())["uses"] == 1

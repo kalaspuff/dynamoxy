@@ -147,7 +147,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -275,6 +275,7 @@ class _Basis:
         "actions",
         "at",
         "base",
+        "called",
         "checked",
         "fell",
         "found",
@@ -317,6 +318,8 @@ class _Basis:
         self.actions: Sequence[UpdateAction] = ()
         #: The item of a put.
         self.item: dict[str, Any] | None = None
+        #: What the instance of a put held, in the fields that the ``before_save`` hooks of its call changed.
+        self.called: dict[str, Any] | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
@@ -389,6 +392,17 @@ class _View(NamedTuple):
     instance: Any  # of the item, with the changes that the earlier write did not store on top
     found: tuple[_WritePlan, ...]  # the earlier writes, the one whose item it is first
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
+
+
+def _share_attributes(schema: ModelSchema, instance: Any, seen: Any) -> None:
+    """Gives ``seen`` the attributes of ``instance`` that are no fields, which a ``before_save`` hook may look for."""
+    model = type(instance)
+    for name, value in vars(instance).items():
+        if name not in schema.fields and not isinstance(getattr(model, name, None), functools.cached_property):
+            vars(seen).setdefault(name, value)
+    private = getattr(instance, "__pydantic_private__", None)
+    if private:
+        object.__setattr__(seen, "__pydantic_private__", dict(private))
 
 
 def _repeat_guard(write_id: str) -> Condition:
@@ -1439,7 +1453,18 @@ class Repository[M]:
         later = set(then)
         if basis.stores is None:
             later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
-        return {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
+            then = then or basis.called or {}
+        later = {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
+        if later and state.pending:  # a cut put left what its hooks made of a value: that assigns nothing
+            for one in self._pending_bases(state):
+                hooked = one.called or {}
+                later -= {
+                    name
+                    for name in later & hooked.keys() & then.keys()
+                    if not self.schema.differs(name, hooked[name], then[name])
+                    and _same_stored(self._encoded(name, get(name)), one.item or {}, self.schema.fields[name].attribute)
+                }
+        return later
 
     def _stores(self, basis: _Basis) -> AbstractSet[str]:
         """The fields that the write of ``basis`` stores for sure, if it was applied."""
@@ -2343,7 +2368,8 @@ class Repository[M]:
     ) -> _WritePlan:
         """Plans a put; ``prepared`` (of ``planned``) plans it again with the item as stored now.
 
-        With a ``view`` it is made on the item of an earlier write, once the call's hooks ran.
+        With a ``view`` it is made on the item of an earlier write. The ``before_save`` hooks run again then, on
+        what it stores: they may encrypt a value of that item, or make one field from another.
 
         A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
         transaction stores the id its ``write_seed`` derives from the transaction's token, so that
@@ -2357,22 +2383,34 @@ class Repository[M]:
         state = schema.state(instance)
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
+        called: dict[str, Any] = {}
+        # Before any await but that of the first hooks: with the values it stores. Planned again, it stores these all
+        # the same.
+        basis = planned.basis if planned is not None else None
+        if view is not None and basis is None:
+            basis = _Basis(state, values=view.values, settled=self._bases(view.found))
         if prepared is None:
             if view is None:  # a create() replaces nothing, and is made with the item that it found
                 self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
-            if view is None and hooks.has("before_save", type(instance)):
-                held = self._held(instance)
+            if view is not None:
+                await hooks.run("before_save", source, self._context(mode))
+            elif hooks.has("before_save", type(instance)):
+                held, called = self._held(instance), schema.values(instance)
+                if state is not None and state.pending:  # one of which the call may find: a hook changes in place
+                    called = {name: _copied(value) for name, value in called.items()}
                 await hooks.run("before_save", instance, self._context(mode))
+                called = {
+                    name: value
+                    for name, value in called.items()
+                    if value is not (now := schema.adapter.get(instance, name)) and schema.differs(name, value, now)
+                }
                 self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
-        # Before any other await: with the values it stores. Planned again, it stores these all the same.
-        basis = planned.basis if planned is not None else None
         if basis is None:
-            basis = (
-                _Basis(state) if view is None else _Basis(state, values=view.values, settled=self._bases(view.found))
-            )
-            basis.item = prepared[0]
+            basis = _Basis(state)
+        if basis.item is None:
+            basis.item, basis.called = prepared[0], called
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
@@ -2595,7 +2633,7 @@ class Repository[M]:
 
         When its condition fails as an earlier write of the instance is stored, which was cut after it was sent, that
         one's answer has come now (ADR 0066). The call returns if it asks for the same; otherwise it is made
-        again on that item, with the application's other changes. The ``before_save`` hooks ran by then.
+        again on that item, with the application's other changes, for which the ``before_save`` hooks run again.
         """
         state = self.schema.state(instance)
         if Unchanged.of(condition, self, state, mode)[0] is not None:
@@ -2604,6 +2642,7 @@ class Repository[M]:
                 instance, state, await self._plan_put(instance, mode, condition, standalone=True)
             )
         view: _View | None = None
+        first: _WritePlan | None = None
         while True:
             sent: list[_WritePlan] = []
             try:
@@ -2623,8 +2662,10 @@ class Repository[M]:
                     self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False)
                     await self._end_same(instance, state, earlier, sent[0].puts)
                     return instance
-                self._check_values(instance, basis, earlier, item, f"{mode}()")
-                view = self._view(instance, earlier, item, mode, view, address=False)
+                first = first or sent[0]
+                with self._as_called(instance, first):
+                    self._check_values(instance, basis, earlier, item, f"{mode}()")
+                view = self._view(instance, earlier, item, mode, view, address=False, first=first)
             except BaseException as error:
                 if sent:
                     self._keep_pending(state, sent[-1], error)
@@ -2808,6 +2849,30 @@ class Repository[M]:
         if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.chain()[1:])):
             raise self._version_conflict(self._write_key(instance), held, item)
 
+    @contextlib.contextmanager
+    def _as_called(self, instance: M, first: _WritePlan | None) -> Generator[None]:
+        """``instance`` as the application had it, for what looks at its changes: not as ``before_save`` hooks left it.
+
+        ``first`` is the first plan of the call. What a hook made of a value that the instance held is no change of
+        the application's: made from an older value, it would undo what the item found holds. What was assigned since
+        the hooks ran is one.
+        """
+        basis = first.basis if first is not None else None
+        called = basis.called if basis is not None else None
+        state, adapter = self.schema.state(instance), self.schema.adapter
+        if called is None or basis is None or state is None:
+            yield
+            return
+        later = self._later(instance, state, basis)
+        hooked = {name: adapter.get(instance, name) for name in called if name not in later}
+        try:
+            for name in hooked:
+                adapter.set(instance, name, called[name])
+            yield
+        finally:
+            for name, value in hooked.items():
+                adapter.set(instance, name, value)
+
     def _view(
         self,
         instance: M,
@@ -2817,22 +2882,29 @@ class Repository[M]:
         view: _View | None,
         *,
         address: bool = True,
+        first: _WritePlan | None = None,
     ) -> _View:
         """The ``item`` that the ``earlier`` write of ``instance`` left, for the call that found it to write on.
 
         ``view``: of a write that the call found before. The request of the later one was still on its way then.
-        ``address``: as in :meth:`_kept`.
+        ``address``: as in :meth:`_kept`. ``first``: the first plan of a put, whose hooks ran.
         """
         schema = self.schema
         self._check_follows(instance, earlier, item)
         basis = earlier.basis
         assert basis is not None
         settled = (*basis.settled, *(self._bases(view.found) if view is not None else ()))
-        kept = self._kept(instance, basis.on(settled), address=address)
+        with self._as_called(instance, first):
+            kept = {
+                name: _copied(value) if first is not None else value
+                for name, value in self._kept(instance, basis.on(settled), address=address).items()
+            }
         self._emit_settled(operation)
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
+        if first is not None and first.basis is not None and first.basis.called is not None:
+            _share_attributes(schema, instance, seen)
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
         return _View(seen, (earlier, *(view.found if view is not None else ())), held)
 
