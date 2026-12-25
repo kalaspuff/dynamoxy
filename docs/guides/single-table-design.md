@@ -269,6 +269,10 @@ class LegacyMember(dynamoxy.Model, table="legacy"):
     user_id: Attr[str]
 ```
 
+For the table's key and `unique` values, your code then has to keep the values apart. The key of an index may be shared, but a query for one pair of
+values returns the items of the other pair too: filter on the fields as well
+(`.filter((Entry.region == region) & (Entry.branch == branch))`).
+
 A separator would change the keys of the stored items; [the upgrade notes](../../CHANGELOG.md#ambiguous-key-templates)
 say how to move them ([ADR 0067](../adr/0067-a-key-says-its-values.md)).
 
