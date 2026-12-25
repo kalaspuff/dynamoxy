@@ -3522,8 +3522,15 @@ class Repository[M]:
             else []
         )
         # Values of the instance that its item may not get, but may hold already (stored before the template had its
-        # separator): only the item says whether the upsert would store them.
-        unfit = self._unfit(held, completion) if completion and instance is not None else []
+        # separator): only the item says whether the upsert would store them. So is it for the key of an upsert by key.
+        given_values: Mapping[str, Any] = completion
+        unfit: list[FieldSpec] = []
+        if instance is not None:
+            if completion:
+                unfit = self._unfit(held, completion)
+        elif upsert and any(spec.separators for spec in schema._key_specs):
+            given_values = self._key_field_values(key)
+            unfit = [spec for spec in self._unfit(None, given_values) if spec.role is not None]
         if unfit:
             loaded = stored_old = None
             parts.extend(schema._path(spec.attribute).exists() for spec in unfit)
@@ -3587,7 +3594,7 @@ class Repository[M]:
             if stored_old is None and needs_item:
                 raise self._item_gone(key, None)
             schema.check_separators(
-                [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], completion
+                [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], given_values
             )
         if derived_specs:
             known: dict[str, Any] = {}
