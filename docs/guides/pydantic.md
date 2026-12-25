@@ -57,7 +57,8 @@ map's member, and what `append()` and `add()` put into a list or set, are held t
 validators too (`delete()` removes an element as given and as they return it), but not to those of the whole field, which only DynamoDB could check. An `append()` or `add()` can take a list or set past its
 `max_length`, a removed element take it below its `min_length`, and arithmetic take a number past its `ge` or `le`. The update is applied, and it and every
 read of the item then raise `ItemDecodeError`. Give it a condition that says the rule (`condition=attr(Player.scores).size() < 10`,
-`condition=attr(Stock.available) >= 3` for `add(-3)`), or set the whole value. In a list or map with a `BeforeValidator`,
+`condition=attr(Stock.available) >= 3` for `add(-3)`), or set the whole value.
+An empty set is stored as no attribute, which has no size: `condition=attr(Post.tags).not_exists() | (attr(Post.tags).size() < 10)`. In a list or map with a `BeforeValidator`,
 or a nested model with a `mode="before"` validator, only their types are checked, as that validator may correct them. Pydantic has no public API that
 validates one field, so dynamoxy builds a validator from the field's part of the model's core
 schema.
