@@ -27,7 +27,9 @@ uniqueness.
   Each fix is a transaction conditioned on the data being as scanned (the guard still missing or
   unchanged, the item still holding the value, the old owner unchanged), so a repair running next
   to live writers never takes or frees a value they hold; values several items hold are reported,
-  never resolved automatically.
+  never resolved automatically. A guard of such a value whose owner is gone, holds another value or
+  cannot be read refuses the writes of every holder, so it counts as orphaned too, and
+  `repair_unique(skip_duplicates=True)` deletes it. No holder gets a guard before it is the only one.
 * Batch writes of such models are refused; `update()` requires `set()`/`remove()` for unique
   fields so the new value is known.
 * Repository reads exclude guard items.

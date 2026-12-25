@@ -125,6 +125,11 @@ under the old ones, which only scans return. Stop the writers while you move the
 
 ### Fixed
 
+- **A `unique` value that several items hold can be resolved when the guard item's owner is gone** ([#555](https://github.com/kalaspuff/dynamoxy/issues/555)): deleted by another tool or
+  Time to Live, or changed by another tool. Every write that would change one of these items raised `UniqueConstraintError`, and no repair helped.
+  `repair_unique(skip_duplicates=True)` deletes such a guard now, and `verify_unique()` lists it as `orphaned`, so an alert on `.orphaned` may see more than before.
+  [The guide's steps](docs/guides/constraints-and-concurrency.md#unique-values) start with that call. A guard whose `_owner` is no key of the table is repaired too:
+  one with a value of another type failed the whole repair, and one with more than the key was always `skipped`.
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
   ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
