@@ -23,13 +23,13 @@ need escaping. :class:`ExpressionBuilder` compiles everything for one request.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, cast, overload, override
 
-from dynamoxy._utils import negated
+from dynamoxy._utils import MISSING, negated
 from dynamoxy.errors import ValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from datetime import timedelta
     from decimal import Decimal
 
@@ -367,6 +367,19 @@ def stored_literals(operand: Operand | None) -> list[tuple[Any, bool]]:
         parts = stored_literals(operand.first) + stored_literals(operand.second)
         return [(value, True) for value, _ in parts if value != []]
     return []
+
+
+def with_literals(operand: Operand | None, change: Callable[[Any], Any]) -> Operand | None:
+    """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them."""
+    if isinstance(operand, Value):
+        value = change(operand.value)
+        return operand if value is operand.value or value is MISSING else Value(value)
+    if isinstance(operand, IfNotExists):
+        return IfNotExists(operand.path, cast("Operand", with_literals(operand.default, change)))
+    if isinstance(operand, ListAppend):
+        first, second = (cast("Operand", with_literals(one, change)) for one in (operand.first, operand.second))
+        return ListAppend(first, second)
+    return operand
 
 
 def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:

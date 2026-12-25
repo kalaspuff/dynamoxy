@@ -123,6 +123,7 @@ from dynamoxy.expressions import (
     operand_roots,
     or_,
     stored_literals,
+    with_literals,
 )
 from dynamoxy.query import (
     ItemCheck,
@@ -150,6 +151,7 @@ from dynamoxy.schema import (
     prefix_of,
     prefixed_models,
     registry_generation,
+    rules_at,
     schema_of,
     stores_guards,
     unreadable_document,
@@ -2253,6 +2255,52 @@ class Repository[M]:
             f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)]
         )
 
+    def _checked_part(self, spec: FieldSpec, action: UpdateAction) -> UpdateAction:
+        """``action``, with what it stores inside ``spec`` checked as pydantic checks it in a value of the whole field.
+
+        That is an element of a list, a member of a map, and what is appended to a list or added to a set. They are
+        stored as pydantic's validators return them. (:meth:`_checked_member` checks fields of nested documents.)
+
+        Raises:
+            ValidationError: Pydantic refuses the value, or the key of the member.
+        """
+        operand = action.operand
+        steps = action.path.elements[1:]
+        if action.kind == "SET":
+            several = isinstance(operand, ListAppend)
+            if not several and (not steps or member_field(spec.codec, steps) is not None):
+                return action
+        elif action.kind == "ADD" and isinstance(operand, Value) and isinstance(operand.value, (set, frozenset)):
+            several = True
+        else:
+            return action
+        given: Any = None
+        try:
+            codec, rules = rules_at(spec, (*steps, 0) if several else steps)
+            if codec is None or rules is None:
+                return action
+
+            def checked(value: Any, codec: Codec[Any] = codec, rules: Callable[[Any], Any] = rules) -> Any:
+                nonlocal given
+                given = value
+                decoded = codec.decode(value)
+                result = rules(decoded)
+                return value if result is decoded or result == decoded else codec.encode(result)
+
+            def literal(value: Any) -> Any:
+                if action.path._encoder is None:
+                    value = _as_stored(value)
+                if value is MISSING:
+                    return value  # said when the request is built
+                return type(value)(map(checked, value)) if several else checked(value)
+
+            return UpdateAction(action.kind, action.path, with_literals(operand, literal))
+        except ValueError as error:
+            problem = f"holds an invalid value: {error} (at {action.path.shown()})"
+        raise validation_error(
+            f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, given)]
+        )
+
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
         """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
 
@@ -3831,7 +3879,7 @@ class Repository[M]:
             if action.path._encoder is None:
                 self._check_untyped(spec, action)
             if len(elements) > 1:
-                actions_list[position] = self._checked_member(spec, action)
+                actions_list[position] = self._checked_part(spec, self._checked_member(spec, action))
             else:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
@@ -3842,6 +3890,7 @@ class Repository[M]:
                     removed.add(spec.name)
                 else:
                     self._check_default(spec, action)
+                    actions_list[position] = self._checked_part(spec, action)
                     continue
                 if isinstance(action, CheckedSet):
                     continue  # validated when it was made: a validator runs once per value

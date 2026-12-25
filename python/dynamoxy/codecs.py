@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import enum
+import functools
 import json
 import operator
 import sys
@@ -1480,6 +1481,13 @@ class RootModelCodec(Codec[Any]):
     def __init__(self, model: type[Any], inner: Codec[Any]) -> None:
         self.model = model
         self.inner = inner
+
+    @functools.cached_property
+    def rules(self) -> Any:
+        """What pydantic checks of the elements or members of the root value (``None``: unknown)."""
+        from dynamoxy._pydantic import root_rules
+
+        return root_rules(self.model)
 
     @property
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
