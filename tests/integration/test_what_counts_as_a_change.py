@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pydantic
 import pytest
@@ -95,6 +95,52 @@ async def test_a_change_of_a_value_that_a_pydantic_model_changed_as_it_was_read_
     contact.scores.append(9)
     await contacts.update(contact, contacts.model_class.visits.add(1))
     assert (contact.city, contact.scores) == ("Rome", [1, 2, 3, 9])
+
+
+class Editor(PydanticModel, table="changes-editors"):
+    """Its validators change what they are given."""
+
+    editor_id: Annotated[str, dynamoxy.PartitionKey()]
+    city: str = ""
+    tags: list[str] = []  # noqa: RUF012 - pydantic copies defaults
+    notes: Any = None
+    visits: int = 0
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def strip(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "city" in data:
+            data["city"] = data["city"].strip()
+        return data
+
+    @pydantic.field_validator("tags", mode="before")
+    @classmethod
+    def sort_input(cls, tags: list[str]) -> list[str]:
+        tags.sort()
+        return tags
+
+    @pydantic.field_validator("notes")
+    @classmethod
+    def sort_notes(cls, notes: Any) -> Any:
+        if isinstance(notes, list):
+            notes.sort()
+        return notes
+
+
+async def test_what_a_validator_changes_in_its_input_is_no_change(client: dynamoxy.Client) -> None:
+    await client.create_tables(Editor)
+    table, fields, editors = client.table("changes-editors"), cast("Any", Editor), client.model(Editor)
+    await table.put({"editor_id": "1", "city": " Rome ", "tags": ["b", "a"], "notes": ["d", "c"], "visits": 0})
+    key = fields.editor_id.eq("1")
+    editor = await editors.get_or_raise(key)
+    assert (editor.city, editor.tags, editor.notes) == ("Rome", ["a", "b"], ["c", "d"])
+    await editors.update(key, fields.city.set("London"), fields.notes.set(["f", "e"]))
+    await editors.update(editor, fields.tags.append(["0"]))
+    assert (editor.city, editor.tags, editor.notes) == ("London", ["0", "a", "b"], ["e", "f"])
+    editor.tags.append("mine")
+    await editors.update(editor, fields.visits.add(1))
+    assert (editor.city, editor.tags, editor.visits) == ("London", ["0", "a", "b", "mine"], 1)
+    await editors.save(editor)
 
 
 class Money:

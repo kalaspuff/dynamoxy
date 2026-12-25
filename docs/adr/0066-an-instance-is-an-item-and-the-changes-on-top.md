@@ -111,7 +111,7 @@ Pickled instances name the values that came with the item by field, as Python va
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
   maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, an `update()`
   takes 16 to 19% longer than before (57 instead of 48 µs, with a `version()` and times 72 instead of 62), 20 to 25% beside an unsaved change, 4% with a list and a map of
-  1,000 values each, and a `patch()` 13 to 16%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before within 4%, but for items read as pydantic models (0.3 to 0.7 µs each, about 20% of making the instance), and a transaction up to 5% less.
+  1,000 values each, and a `patch()` 13 to 16%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before within 4%, but for items read as pydantic models (0.3 to 1 µs each, about a quarter of making the instance), and a transaction up to 5% less.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut

@@ -863,9 +863,9 @@ class ModelState:
 
     Attributes:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
-        forgotten: ``(reads, item)``: the item that the instance took its values from when it has no ``stored`` one,
-            a write
-            was applied whose item was not read back, or it is the attributes that a projection read (:attr:`last`).
+        forgotten: ``(reads, item, attributes)``: the item that the instance took its values from when it has no
+            ``stored`` one, as a write was applied whose item was not read back, or it is the attributes that a
+            projection read (:attr:`last`), with the names of those that it asked for (:attr:`read`).
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
         pending: The writes of the instance whose outcome is not known (cancelled, or failed, after they may have
@@ -880,7 +880,6 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
-        read: The attributes that this projection asked for, as nothing is known of the others (``None``: all).
         calls: How many writes of the instance were called, which tells their order.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
@@ -899,9 +898,9 @@ class ModelState:
         puts: How many times a batch writer queued a put of the instance.
         newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
             (the key of one it deleted). A flush would undo it with one of those puts.
-        put_at: The call (``calls``) of the last answered put that checked no version. With a version, an earlier one
-            that is answered after it does not take the instance back to its item.
-        put_from: The version that the instance held as that put was called, and the one that the put stored.
+        put: ``(call, before, stored)``: the last answered put that checked no version: which call it was (``calls``),
+            the version that the instance held then, and the one that it stored. With a version, an earlier one that is
+            answered after it does not take the instance back to its item.
         flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
@@ -919,13 +918,11 @@ class ModelState:
     puts: int = 0  # as reads, and so are the two below
     newest: tuple[int, dict[str, Any]] | None = None
     flushed: Any = None
-    forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
+    forgotten: tuple[object, dict[str, Any], frozenset[str] | None] | None = None  # as reads
     fell: object = None  # as reads
-    read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
     loose: list[Any] | None = None  # as reads
-    put_at: int = 0  # as reads, and so is the one below
-    put_from: tuple[Any, Any] | None = None
+    put: tuple[int, Any, Any] | None = None  # as reads
 
     @property
     def loaded(self) -> bool:
@@ -944,7 +941,7 @@ class ModelState:
     def forget(self) -> None:
         """The stored item is no longer the one that was read last, and what it is now is not known."""
         if self.stored is not None:
-            self.stored, self.forgotten = None, (self.reads, self.stored)
+            self.stored, self.forgotten = None, (self.reads, self.stored, None)
 
     @property
     def last(self) -> dict[str, Any] | None:
@@ -954,6 +951,11 @@ class ModelState:
         if self.forgotten is not None:
             return self.forgotten[1] if self.forgotten[0] is self.reads else None
         return self.given[0] if self.reads is None and self.given is not None else None  # of a pickle
+
+    @property
+    def read(self) -> frozenset[str] | None:
+        """The attributes that a projection asked for, as nothing is known of the others (``None``: all)."""
+        return self.forgotten[2] if self.forgotten is not None else None
 
     def gave(self) -> dict[str, Any]:
         """The values, by field, that came with the item the instance holds beside it (:attr:`given`)."""
@@ -968,12 +970,12 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, None, self.made, self.unread, self.given)
-        copied.forgotten, copied.read, copied.astray = self._left_out(), self.read, self.astray
+        copied.forgotten, copied.astray = self._left_out(), self.astray
         return copied
 
-    def _left_out(self) -> tuple[object, dict[str, Any]] | None:
+    def _left_out(self) -> tuple[object, dict[str, Any], frozenset[str] | None] | None:
         """:attr:`forgotten` for a copy, whose ``reads`` start over."""
-        return None if self.stored is not None or self.last is None else (None, self.last)
+        return None if self.stored is not None or self.last is None else (None, self.last, self.read)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
         return ModelState(
@@ -985,7 +987,6 @@ class ModelState:
             unread=self.unread,
             astray=self.astray,
             forgotten=copy.deepcopy(self._left_out(), memo),
-            read=self.read,
         )
 
     def __reduce__(self) -> tuple[Callable[..., ModelState], tuple[Any, ...]]:
@@ -2231,7 +2232,8 @@ class ModelSchema:
             load_stored = self._load_stored
             if load_stored is not None:
                 instance = load_stored(values, stored, repository)
-                self._note_loaded(instance, values)
+                if self._loads_beside:
+                    self._note_loaded(instance, values)
                 return instance
             instance = self.adapter.load(values)
         except ItemDecodeError:
@@ -2366,6 +2368,17 @@ class ModelSchema:
             return MISSING
 
     @functools.cached_property
+    def _loads_beside(self) -> bool:
+        """Whether an instance as read may hold other values than its item's (:meth:`_note_loaded`)."""
+        return self._converts_stored or bool(self._remade)
+
+    @functools.cached_property
+    def _edited(self) -> frozenset[str]:
+        """The fields whose value a pydantic model's validators may change in place before it can be compared."""
+        edited: frozenset[str] = self.adapter.edited[1]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        return edited.intersection(name for name, *_ in self._other_fields)
+
+    @functools.cached_property
     def _loads_alike(self) -> Callable[[Mapping[str, Any], Mapping[str, Any]], bool]:
         """Whether an instance holds the values that it was made of: one expression, as each read asks it."""
         names = [repr(name) for name in self._changeable_names]
@@ -2376,7 +2389,8 @@ class ModelSchema:
         """Notes what ``instance``, just made of the decoded ``values``, holds beside its item (:meth:`note_given`).
 
         A default that each read makes anew, and what a model's own validation (pydantic's) made of a value: another
-        one, or one that it derived.
+        one, or one that it derived. Such a function may change what it is given in place (``data["city"] = ...``,
+        ``tags.sort()``): lists and documents are then compared with the item itself.
         """
         beside = self._remade
         if self._converts_stored:
@@ -2385,6 +2399,7 @@ class ModelSchema:
                 same = self._loads_alike(now, values)
             except Exception:  # noqa: BLE001 - it lacks one, or an application's type does not compare
                 same = False
+            beside |= self._edited
             if not same:
                 names = self._changeable_names
                 beside = beside.union(
@@ -2482,7 +2497,7 @@ class ModelSchema:
                     unset.append(spec.name)
             # What was read tells what changes; not a field that was not read, whose default says nothing.
             read_item = item if isinstance(item, dict) else dict(item)
-            state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item), read=read)
+            state = ModelState(None, repository, partial=self.key_values(item), forgotten=(None, read_item, read))
             instance = load_partial(values, state, unset)
             self._note_loaded(instance, values)
             return instance  # noqa: TRY300

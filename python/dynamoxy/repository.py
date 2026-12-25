@@ -1286,9 +1286,9 @@ class Repository[M]:
         write was made on came between the two calls, so that the put was applied before that one, or after this write.
         """
         field = self.schema.version_field
-        if field is None or state.put_from is None or state.last is None or state.put_at >= basis.at:
+        if field is None or state.put is None or state.last is None or state.put[0] >= basis.at:
             return False
-        made_on, left = state.put_from
+        _, made_on, left = state.put
         return state.last.get(field.attribute) == left and (basis.base or {}).get(field.attribute) != made_on
 
     def _leave_undecided(self, instance: M, basis: _Basis) -> None:
@@ -2091,14 +2091,14 @@ class Repository[M]:
         state = schema.state(instance)
         if basis is not None and state is not None and schema.version_field is not None and item is not None:
             # When another put gave the instance its item meanwhile, one that was called earlier does not take it back.
-            older = self._holds_newer(instance, basis, item) if basis.checked else basis.at < state.put_at
+            older = self._holds_newer(instance, basis, item) if basis.checked else state.put and basis.at < state.put[0]
             if older and state.reads is basis.reads and state.last is not basis.base:
                 if basis.checked and self._is_undecided(state, basis):
                     self._leave_undecided(instance, basis)
                 return
             if not basis.checked:
                 field = schema.version_field.attribute
-                state.put_at, state.put_from = basis.at, ((basis.base or {}).get(field), item.get(field))
+                state.put = basis.at, (basis.base or {}).get(field), item.get(field)
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
         if view is not None and basis is not None and state is not None:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
