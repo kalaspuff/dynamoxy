@@ -399,29 +399,81 @@ async def test_a_field_whose_alias_names_another_field_reads_its_own_value(confi
 
 
 @pytest.mark.parametrize("by_name", [False, True])
-def test_two_fields_that_pydantic_reads_from_one_key_are_refused(by_name: bool) -> None:
-    class Entry(dynamoxy.PydanticModel, table="shared-aliases"):
-        model_config = pydantic.ConfigDict(populate_by_name=by_name)
+async def test_an_absent_field_does_not_read_the_field_its_alias_names(by_name: bool) -> None:
+    class Entry(dynamoxy.PydanticModel, table="absent-aliases"):
+        model_config = pydantic.ConfigDict(populate_by_name=by_name, extra="allow")
 
         entry_id: Annotated[str, dynamoxy.PartitionKey()]
-        author: str = pydantic.Field(default="", alias="name")
-        name: str = ""
+        name: str = pydantic.Field(alias="title")
+        author: str = pydantic.Field(alias="name")
+        slug: str = pydantic.Field(alias="author", default_factory=lambda: "made")
+        label: str = pydantic.Field(alias="slug", default_factory=lambda data: f"by {data['author']}")
+        _seen: list[str] = pydantic.PrivateAttr(default_factory=list)
 
-    with pytest.raises(TypeError, match=r"Entry: pydantic reads the fields author and name both from 'name'"):
-        schema_of(Entry)
+    async with dynamoxy.testing.memory_client(tables=(Entry,)) as client:
+        entries = client.model(Entry)
+        await entries.table.put({"entry_id": "e1", "author": "Ada", "name": "notes"})
+        entry = await entries.get_or_raise(dynamoxy.attr(Entry.entry_id).eq("e1"))
+        assert (entry.author, entry.name, entry.slug, entry.label) == ("Ada", "notes", "made", "by Ada")
+        [part] = await entries.scan().project("entry_id", "author", as_model=True).all()
+        assert (part.author, part.slug, part._seen) == ("Ada", "made", [])
+        assert not hasattr(part, "name")
+        assert "name" not in part.model_fields_set
+        assert part.model_extra == {}
+        await entries.table.put({"entry_id": "e1", "author": "Ada"})
+        with pytest.raises(dynamoxy.ItemDecodeError, match="name: the stored item has no 'name'"):
+            await entries.get(dynamoxy.attr(Entry.entry_id).eq("e1"))
 
-    class Shared(pydantic.BaseModel):
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_two_fields_that_pydantic_reads_from_one_key_read_their_own_values(by_name: bool) -> None:
+    class Entry(pydantic.BaseModel):
         model_config = pydantic.ConfigDict(populate_by_name=by_name)
 
-        raw: str = pydantic.Field(alias="body")
-        text: str = pydantic.Field(alias="body")
+        author: str = pydantic.Field(alias="name")
+        name: str = "none"
+        raw: str = pydantic.Field(default="", alias="body")
+        text: str = pydantic.Field(default="", alias="body")
 
-    if by_name:  # each is read by its name
-        read = build_plain_schema(Shared).decode({"raw": "a", "text": "b"})
-        assert (read.raw, read.text) == ("a", "b")
-    else:
-        with pytest.raises(TypeError, match="both from 'body'"):
-            build_plain_schema(Shared)
+    schema = build_plain_schema(Entry)
+    read = schema.decode({"author": "Ada", "name": "notes", "raw": "a", "text": "b"})
+    assert (read.author, read.name, read.raw, read.text) == ("Ada", "notes", "a", "b")
+    read = schema.decode({"author": "Ada"})
+    assert (read.author, read.name) == ("Ada", "none")
+
+
+async def test_a_field_whose_alias_is_a_path_into_another_field_reads_its_own_value() -> None:
+    class Entry(dynamoxy.PydanticModel, table="path-aliases"):
+        model_config = pydantic.ConfigDict(populate_by_name=True)
+
+        entry_id: Annotated[str, dynamoxy.PartitionKey()]
+        first: str = pydantic.Field(default="none", validation_alias=pydantic.AliasPath("tags", 0))
+        tags: list[str]
+
+    async with dynamoxy.testing.memory_client(tables=(Entry,)) as client:
+        entries = client.model(Entry)
+        await entries.save(Entry.model_validate({"entry_id": "e1", "tags": ["a", "b"]}))
+        entry = await entries.update(dynamoxy.attr(Entry.entry_id).eq("e1"), dynamoxy.attr(Entry.first).set("own"))
+        assert (entry.first, entry.tags) == ("own", ["a", "b"])
+        [part] = await entries.scan().project("entry_id", "first", "tags", as_model=True).all()
+        assert (part.first, part.tags) == ("own", ["a", "b"])
+        await entries.table.put({"entry_id": "e1", "tags": ["a"]})
+        assert (await entries.get_or_raise(dynamoxy.attr(Entry.entry_id).eq("e1"))).first == "none"
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_aliases_that_name_other_fields_need_a_pydantic_that_validates_by_name(
+    monkeypatch: pytest.MonkeyPatch, by_name: bool
+) -> None:
+    class Entry(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(populate_by_name=by_name)
+
+        author: str = pydantic.Field(alias="name")
+        name: str = ""
+
+    monkeypatch.setattr(dynamoxy._pydantic, "_VALIDATES_BY_NAME", False)
+    with pytest.raises(TypeError, match=r"Entry\.author: .* the stored value of name, .* use pydantic 2\.11 or later"):
+        build_plain_schema(Entry)
 
 
 def test_fields_named_by_an_alias_generator_read_back_their_stored_values() -> None:
