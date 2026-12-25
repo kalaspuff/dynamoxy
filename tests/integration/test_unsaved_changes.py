@@ -1036,3 +1036,100 @@ async def test_what_an_update_stored_whose_item_did_not_load_is_the_instances_ow
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.logins) == ("Grace", 1)
+
+
+class Ticket(Model, table="unsaved-tickets"):
+    ticket_id: Attr[str] = partition_key()
+    note: Attr[str] = field(default="", attribute_name="n")
+    status: Attr[str] = field(default="open", attribute_name="note")  # which is the name of another field
+    labels: Attr[set[str]] = field(default_factory=set, attribute_name="l")
+    seen: Attr[int] = field(default=0)
+
+
+class PydanticTicket(PydanticModel, table="unsaved-pydantic-tickets"):
+    ticket_id: Annotated[str, dynamoxy.PartitionKey()]
+    note: Annotated[str, dynamoxy.AttributeName("n")] = ""
+    status: Annotated[str, dynamoxy.AttributeName("s")] = "open"
+    labels: Annotated[set[str], dynamoxy.AttributeName("l")] = set()  # noqa: RUF012
+    seen: int = 0
+
+
+async def conflicting(client: dynamoxy.Client, model: Any) -> tuple[Any, Any]:
+    """A ticket whose note and labels another writer changed too, beside a status that nobody else touched."""
+    await client.create_tables(model)
+    tickets = client.model(model)
+    await tickets.create(model(ticket_id="t1"))
+    ticket = await tickets.get_or_raise(model.ticket_id.eq("t1"))
+    ticket.note, ticket.status = "mine", "paused"
+    ticket.labels.add("mine")
+    await tickets.update(model.ticket_id.eq("t1"), model.note.set("theirs"), model.labels.set({"theirs"}))
+    await tickets.update(ticket, model.seen.add(1))
+    assert (ticket.note, ticket.status, ticket.labels) == ("mine", "paused", {"mine"})
+    return tickets, ticket
+
+
+@pytest.mark.parametrize("model", [Ticket, PydanticTicket])
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("way", ["update", "token", "transaction", "patch", "by hand", "refresh"])
+async def test_each_way_out_of_a_conflict_ends_it_for_its_field(
+    client: dynamoxy.Client, model: Any, way: str, *, copied: bool
+) -> None:
+    """The refusal stayed as long as any change was left, and named a field that nobody else had changed."""
+    tickets, ticket = await conflicting(client, model)
+    if copied:
+        ticket = pickle.loads(pickle.dumps(ticket))
+
+    async def settle(name: str, mine: Any, theirs: Any) -> Any:
+        """Ends the conflict of one field, and returns what is to be stored."""
+        action = getattr(model, name).set(mine)
+        if way == "update":
+            await tickets.update(ticket, action)
+        elif way == "token":
+            await tickets.update(ticket, action, token=uuid.uuid4().hex)
+        elif way == "transaction":
+            async with client.transaction() as tx:
+                tx.update(ticket, action)
+        elif way == "patch":
+            await tickets.patch(ticket, {name: mine}, fields=[getattr(model, name)])
+        elif way == "by hand":
+            setattr(ticket, name, theirs)
+            return theirs
+        else:
+            await tickets.refresh(ticket)
+            ticket.status = "paused"
+            return theirs
+        return mine
+
+    for write in (tickets.save, tickets.put, lambda one: tickets.batch_put([one])):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=r": labels, note was changed .* set it with an"):
+            await write(ticket)
+    labels = await settle("labels", {"mine", "again"}, {"theirs"})
+    if way != "refresh":  # which ends both
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=": note was changed"):
+            await tickets.save(ticket)
+    note = await settle("note", "mine, again", "theirs")
+    assert ticket.status == "paused"
+    await tickets.save(ticket)
+    now = await tickets.get_or_raise(model.ticket_id.eq("t1"), consistent=True)
+    assert (now.note, now.status, now.labels, now.seen) == (note, "paused", labels, 1)
+
+
+@pytest.mark.parametrize("model", [Ticket, PydanticTicket])
+async def test_a_field_that_was_given_the_stored_value_may_be_assigned_again(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    tickets, ticket = await conflicting(client, model)
+    ticket.note, ticket.labels = "theirs", {"theirs"}
+    await tickets.update(ticket, model.seen.add(1))
+    ticket.note = "mine, from theirs"
+    await tickets.save(ticket)
+    now = await tickets.get_or_raise(model.ticket_id.eq("t1"), consistent=True)
+    assert (now.note, now.labels) == ("mine, from theirs", {"theirs"})
+
+
+async def test_another_value_than_the_stored_one_ends_no_conflict(client: dynamoxy.Client) -> None:
+    tickets, ticket = await conflicting(client, Ticket)
+    ticket.note, ticket.labels = "mine, without a look", {"theirs"}
+    await tickets.update(ticket, Ticket.status.set("closed"))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=": note was changed"):
+        await tickets.save(ticket)

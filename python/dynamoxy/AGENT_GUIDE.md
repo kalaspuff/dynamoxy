@@ -718,7 +718,7 @@ with the stored result. What was assigned to other fields and not saved stays on
 `users.update(user, User.visits.add(1))`: the item gets the visit, and the next `users.save(user)` the name). Of a field that was assigned
 too, `set()`, `remove()` and `patch()` win, and `add()`, `append()` or a nested path raise `ConditionalCheckFailedError`
 (`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. When another writer changed the assigned field meanwhile, the next `save()` or `put()` raises the same error rather than undo it:
-`refresh()`, change again, save. Updates re-render templated attributes whose fields change, `updated_at` and
+`update()` the field with `.set()`, or `refresh()`, change again, save. Updates re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
 fields a key template uses. Keys can be stored keys or field values
 (`devices.update({"device_id": uuid}, ...)`).
@@ -1637,7 +1637,7 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   `save()`, `update()` or `patch()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) before
   it is sent: `refresh()` the instance. A `delete()` and batch puts are sent.
 - Tasks that write one instance at once: when several of their cut `update()` calls were applied, only the last one is recognized when
-  made again. Write by key with a `token=`, or make one `update()`.
+  made again, and none that another task's answer or `refresh()` brought into the instance meanwhile. Write by key with a `token=`, or make one `update()`.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
   writes made since, and a cut `update()` can count beside the same one made again with a `token=`, without an error.
   `put()` never checks the version. `delete(token=)` made again deletes what is stored now if the first
@@ -1696,7 +1696,7 @@ DynamoxyError
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
-| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, or two `update()` calls at once that changed the same attribute through one instance without a `version()`, and takes a consistent read, so `GetItem` permission), or an unsaved change of the instance would undo what another writer stored in that field (`refresh()`, change again) | Business rule violated |
+| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, or two `update()` calls at once that changed the same attribute through one instance without a `version()`, and takes a consistent read, so `GetItem` permission), or an unsaved change of the instance would undo what another writer stored in that field (the message names it: set it with an `update()`, or `refresh()`, change again) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons. When those that `.failed` have the code `ConditionalCheckFailed` (of a condition on what you read) or `TransactionConflict`, another writer was first: read again and decide again. `.retryable` is true only without failed conditions |
 | `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later (503). Bursts on one item: `RetryPolicy(max_attempts=8, total_timeout=...)`; more writes than one item takes: a conditional `update()` instead of a transaction, or split the item |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |

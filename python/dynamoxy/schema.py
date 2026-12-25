@@ -17,6 +17,7 @@ import enum
 import functools
 import itertools
 import operator
+import pickle
 import re
 import string
 import sys
@@ -828,8 +829,28 @@ class IndexSpec:
     throughput: Throughput | None = None
 
 
-#: Of ``ModelState.behind``, and in pickles: an earlier version, which knows ``True`` only, takes it for that.
-ASTRAY = 2
+#: ``ModelState.astray`` of most instances.
+_NO_NAMES: frozenset[str] = frozenset()
+
+#: The form of a pickled ``ModelState``: raise it when what :func:`_unpickled_state` is given changes.
+_PICKLED = 1
+
+
+class _Encoded(dict[str, Any]):
+    """``ModelState.given`` as 0.10.0 and earlier pickled it: stored forms, by attribute (:meth:`ModelSchema.gave`)."""
+
+    __slots__ = ()
+
+
+def _unpickled_state(form: int, *values: Any) -> ModelState:
+    """The state that :meth:`ModelState.__reduce__` pickled. 0.10.0 and earlier have no such function, and say so."""
+    if form != _PICKLED:
+        raise pickle.UnpicklingError(
+            f"this instance was pickled by a later version of dynamoxy (form {form}, and this version reads "
+            f"{_PICKLED}): update dynamoxy here, or read the item again"
+        )
+    stored, partial, given, unread, astray = values
+    return ModelState(stored, None, partial, given=given, unread=unread, astray=frozenset(astray))
 
 
 @dataclass(slots=True)
@@ -863,10 +884,13 @@ class ModelState:
         calls: How many writes of the instance were called, which tells their order.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
-        behind: Whether a write of the instance is known to have been applied, and its item could not
+        unread: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
-            or a write answers with its item (ADR 0066). ``ASTRAY``: the item is known, but a change on top was not made
-            from it, and would undo what another writer stored. No write ends that as long as such changes are left.
+            or a write answers with its item (ADR 0066).
+        astray: The fields with a change that was not made from the item, and would undo what another writer stored:
+            the same writes are refused as long as one of them is a change. An update that sets the field ends that,
+            as does the stored value, or a read (``Repository._astray``).
+        made: What an instance pickled by 0.10.0 or earlier had in place of ``given``: stored forms, by attribute.
         fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0066).
@@ -884,8 +908,11 @@ class ModelState:
     repository: Repository[Any] | None = None
     partial: dict[str, Any] | None = None
     pending: list[Any] | None = None  # copies and pickles leave it out
+    # Pickles of 0.10.0 and earlier give the first six by position: no other may take their places.
+    made: tuple[dict[str, Any], dict[str, Any]] | None = None
+    unread: bool = False
     given: tuple[dict[str, Any], dict[str, Any]] | None = None
-    behind: bool | int = False
+    astray: frozenset[str] = _NO_NAMES
     reads: object = None  # copies and pickles start over
     sets: dict[str, object] | None = None  # as reads
     puts: int = 0  # as reads, and so are the two below
@@ -904,9 +931,13 @@ class ModelState:
         return self.stored is not None
 
     @property
-    def is_astray(self) -> bool:
-        """Whether the instance is :attr:`behind` as its changes were not made from its item."""
-        return self.behind == ASTRAY
+    def behind(self) -> bool:
+        """Whether the instance is not its item with changes made from it on top: :attr:`unread` or :attr:`astray`."""
+        return self.unread or bool(self.astray)
+
+    def caught_up(self) -> None:
+        """The instance holds its item."""
+        self.unread, self.astray = False, _NO_NAMES
 
     def forget(self) -> None:
         """The stored item is no longer the one that was read last, and what it is now is not known."""
@@ -924,7 +955,9 @@ class ModelState:
 
     def gave(self) -> dict[str, Any]:
         """The values, by field, that came with the item the instance holds beside it (:attr:`given`)."""
-        return self.given[1] if self.given is not None and self.given[0] is self.last else {}
+        if self.given is not None and self.given[0] is self.last:
+            return self.given[1]
+        return _Encoded(self.made[1]) if self.made is not None and self.made[0] is self.stored else {}
 
     def note_write(self, item: dict[str, Any], puts: int) -> None:
         """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""
@@ -932,8 +965,8 @@ class ModelState:
             self.newest = (puts, item)
 
     def __copy__(self) -> ModelState:
-        copied = ModelState(self.stored, self.repository, self.partial, given=self.given, behind=self.behind)
-        copied.forgotten, copied.read = self._left_out(), self.read
+        copied = ModelState(self.stored, self.repository, self.partial, None, self.made, self.unread, self.given)
+        copied.forgotten, copied.read, copied.astray = self._left_out(), self.read, self.astray
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any]] | None:
@@ -945,17 +978,19 @@ class ModelState:
             copy.deepcopy(self.stored, memo),
             self.repository,
             copy.deepcopy(self.partial, memo),
-            given=copy.deepcopy(self.given, memo),  # the memo keeps the stored item the same object
-            behind=self.behind,
+            made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+            given=copy.deepcopy(self.given, memo),
+            unread=self.unread,
+            astray=self.astray,
             forgotten=copy.deepcopy(self._left_out(), memo),
             read=self.read,
         )
 
-    def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
-        # dynamoxy 0.9 and later read it. Without a stored item, `given` names the last one (`last`).
-        last = self.last
-        given = self.given if self.stored is not None or last is None else (last, self.gave())
-        return ModelState, (self.stored, None, self.partial, None, given, self.behind)
+    def __reduce__(self) -> tuple[Callable[..., ModelState], tuple[Any, ...]]:
+        # Without a stored item, `given` names the last one (`last`).
+        last, gave = self.last, self.gave()
+        given = (last, gave) if last is not None and (gave or self.stored is None) else None
+        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray))
 
 
 class ModelAdapter(Protocol):
@@ -2256,6 +2291,8 @@ class ModelSchema:
             get = instance.__dict__.get
         else:
             get = lambda name, _=None: self.adapter.get(instance, name)  # noqa: E731
+        if given and type(given) is _Encoded:
+            given = self._decoded(given)
         stored = item if item is not None else {}
         unsaved: set[str] = set()
         fields: Iterable[tuple[str, str, Callable[[Any], Any], bool]]
@@ -2319,7 +2356,23 @@ class ModelSchema:
         state = self.adapter.state(instance)
         if state is not None and state.last is not None:
             values = {name: _copied(self.adapter.get(instance, name)) for name in names}
-            state.given = (state.last, {**state.gave(), **values}) if values else state.given
+            state.given = (state.last, {**self.gave(state), **values}) if values else state.given
+
+    def gave(self, state: ModelState) -> dict[str, Any]:
+        """:meth:`ModelState.gave`, with the values themselves also when an earlier version pickled them."""
+        given = state.gave()
+        return self._decoded(given) if type(given) is _Encoded else given
+
+    def _decoded(self, encoded: Mapping[str, Any]) -> dict[str, Any]:
+        """The values, by field, of the stored forms ``encoded`` (``None``: there is no such attribute)."""
+        values: dict[str, Any] = {}
+        for attribute, value in encoded.items():
+            spec = self.attributes.get(attribute)
+            if spec is not None:
+                read = self._read(spec.name, attribute, {} if value is None else encoded)
+                if read is not MISSING:
+                    values[spec.name] = read
+        return values
 
     def decode_partial(
         self, item: Mapping[str, Any], read: frozenset[str], repository: Repository[Any] | None = None

@@ -129,7 +129,6 @@ from dynamoxy.query import (
 )
 from dynamoxy.schema import (
     _EMPTY_FACTORIES,
-    ASTRAY,
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
     FieldSpec,
@@ -1179,7 +1178,7 @@ class Repository[M]:
         instance since this write was called: then it is the newer item. Otherwise the instance takes over what this
         update set, and keeps the rest. When both changed one attribute, nothing tells which value is the later one:
         the instance is behind its item until it is read again.
-        So it is when a change would undo what another writer stored in its field (:meth:`_contradicted`).
+        A change that would undo what another writer stored in its field (:meth:`_contradicted`) is noted as astray.
         """
         schema = self.schema
         state = schema.state(instance)
@@ -1189,7 +1188,7 @@ class Repository[M]:
         now, base = state.last, basis.base
         kept = self._kept(instance, basis)
         #: Changes that are not of this item: another writer changed the same fields, for one.
-        behind = state.is_astray and bool(kept)
+        astray = {name for name in state.astray if name in kept} if state.astray else set[str]()
         if schema.version_field is not None:
             if self._holds_newer(instance, basis, item):
                 self._end_changes(instance, basis)
@@ -1200,12 +1199,18 @@ class Repository[M]:
             its_own = basis.stores is None or (basis.checked and basis.left in (None, version))
             follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
-                changed = {schema.fields[name].attribute for name in kept}
-                if state.partial and state.read is not None:
-                    changed &= state.read  # nothing is known of the others, which no answer can contradict
-                behind = behind or any(not _same_stored(now, item, attribute) for attribute in changed)
-            elif now is None and kept:  # assigned since a cut put, which need not have made this item
-                behind = not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
+                for name in kept:
+                    attribute = schema.fields[name].attribute
+                    # Of a projection, nothing is known of the fields that it left out: no answer can contradict them.
+                    known = not state.partial or state.read is None or attribute in state.read
+                    if known and not _same_stored(now, item, attribute):
+                        astray.add(name)
+            elif (
+                now is None
+                and kept
+                and not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
+            ):  # assigned since a cut put, which need not have made this item
+                astray |= kept.keys()
         else:
             mine: Collection[str] = basis.stores or ()
             if basis.settled:
@@ -1243,12 +1248,15 @@ class Repository[M]:
                 if changed:
                     others = {name: value for name, value in now.items() if name not in mine}
                     item = others | {name: value for name, value in item.items() if name in mine}
-            behind = behind or bool(kept and self._contradicted(instance, kept, item, (basis, *basis.settled)))
+            if kept:
+                astray |= self._contradicted(instance, kept, item, (basis, *basis.settled))
         self._assign_written(instance, item, operation, applied=applied)
         for name, value in kept.items():
             schema.adapter.set(instance, name, value)
-        if behind and not kept.keys().isdisjoint(schema.unsaved(instance, item, state.gave())):
-            self._fall_behind(instance, astray=True)
+        if astray:
+            astray &= schema.unsaved(instance, item, state.gave())
+        if astray and not state.partial:  # that refuses the same writes already
+            state.astray, state.fell = frozenset(astray), object()
 
     def _holds_newer(self, instance: M, basis: _Basis, item: Mapping[str, Any]) -> bool:
         """Whether ``instance`` was given an item since that is newer than the ``item`` that a write of it left.
@@ -1423,7 +1431,8 @@ class Repository[M]:
             state.stored = dict(item)
             state.reads = object()
             state.repository = self
-            state.partial, state.behind = None, False
+            state.partial = None
+            state.caught_up()
             read = self.schema.state(source)
             state.given = (state.stored, read.given[1]) if read is not None and read.given is not None else None
 
@@ -1912,10 +1921,7 @@ class Repository[M]:
                 "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
                 "with update(...), or read the whole item (refresh()) first"
             )
-        if state is not None and state.is_astray and operation != "create()":
-            names = self.schema.unsaved(instance, state.last, state.gave())
-            raise self._not_sent(instance, operation, self._why_astray(names))
-        if state is not None and state.behind and operation != "create()":  # which replaces nothing
+        if state is not None and state.unread and operation != "create()":  # which replaces nothing
             raise self._not_sent(
                 instance,
                 operation,
@@ -1925,13 +1931,27 @@ class Repository[M]:
                 "may not hold what is stored, or what was assigned to it: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
+        if state is not None and state.astray and operation != "create()":
+            names = self._astray(instance, state)
+            if names:
+                raise self._not_sent(instance, operation, self._why_astray(names))
+
+    def _astray(self, instance: M, state: ModelState) -> frozenset[str]:
+        """The changes of ``instance`` that would undo another writer's (``ModelState.astray``).
+
+        One that was given the stored value is no change: assigned again from now on, it was made from that.
+        """
+        if state.astray:
+            state.astray &= self.schema.unsaved(instance, state.last, state.gave())
+        return state.astray
 
     @staticmethod
     def _why_astray(names: Iterable[str]) -> str:
         return (
             f"{', '.join(sorted(names))} was changed in the instance and is not saved, and the change was not made "
-            "from the stored item: another writer changed it since, and this would undo that write: refresh() the "
-            "instance, change it again and repeat this"
+            "from the stored item: another writer changed it since, and this would undo that write: set it with an "
+            "update(), which stores it whatever the item holds, or refresh() the instance, which drops every change "
+            "that is not saved, change it again and repeat this"
         )
 
     def _refuse_forgetting(self, instance: M, operation: str, write_seed: str | None = None) -> None:
@@ -2099,7 +2119,7 @@ class Repository[M]:
             if state.loose is not None:
                 state.loose = None
             if basis is None or (not overtaken and state.fell is basis.fell):
-                state.behind = False
+                state.caught_up()
 
     def _take_changes(self, instance: M, basis: _Basis, item: dict[str, Any]) -> None:
         """Gives ``instance`` what an unversioned put changed, whose answer comes after that of another write.
@@ -2118,10 +2138,13 @@ class Repository[M]:
         behind = any(not _same_stored(now, item, name) and not _same_stored(now, base, name) for name in changed)
         merged = {name: value for name, value in now.items() if name not in changed}
         merged |= {name: item[name] for name in changed if name in item}
-        kept, behind = self._kept(instance, basis), behind or state.behind
+        kept, behind = self._kept(instance, basis), behind or state.unread
+        astray = state.astray & kept.keys()
         self._assign_written(instance, merged, "save")
         for name, value in kept.items():
             schema.adapter.set(instance, name, value)
+        if astray:
+            state.astray, state.fell = frozenset(astray), object()
         if behind:
             self._fall_behind(instance)
 
@@ -2958,17 +2981,17 @@ class Repository[M]:
         item = state.stored if write.mode == "update" and write.call is not None and not write.call[0] else None
         _end_pending(state, write.known or (), item, deleted=write.mode == "delete")  # patch() of nothing: it read
 
-    def _fall_behind(self, instance: M, *, astray: bool = False) -> None:
+    def _fall_behind(self, instance: M) -> None:
         """Notes that a write of ``instance`` was applied, and that its item could not be read back.
 
         Its caller knows that it was applied: one that was cut stays pending, and settles by that.
         Until the instance is read again or a write answers with its item, it refuses the writes of
         the whole of it (:meth:`_refuse_partial`), which would take that write back; one that
-        holds only the fields a projection read refuses them already. ``astray``: ``ASTRAY`` of ``ModelState.behind``.
+        holds only the fields a projection read refuses them already.
         """
         state = self.schema.state(instance)
         if state is not None and not state.partial:
-            state.behind, state.fell = ASTRAY if astray or state.is_astray else True, object()
+            state.unread, state.fell = True, object()
 
     def _leave_unread(self, instance: M, basis: _Basis) -> None:
         """Notes that the write of ``basis`` was answered, and that its item could not be read or did not load.
@@ -3708,7 +3731,7 @@ class Repository[M]:
             return {}
         read = schema.decode(self._evaluate(stored, actions))
         state = schema.state(source) if source is not None else None
-        given = state.gave() if state is not None else {}
+        given = schema.gave(state) if state is not None else {}
         storing: dict[str, UpdateAction] = {}
         for spec in missing:
             if spec is created_at:
@@ -4728,7 +4751,8 @@ class Repository[M]:
                 state = schema.state(instance)
                 if state is not None:
                     write.note()
-                    state.stored, state.forgotten, state.given, state.behind = None, None, None, False
+                    state.stored, state.forgotten, state.given = None, None, None
+                    state.caught_up()
                     state.repository = self  # stays bound
 
         async def after() -> None:

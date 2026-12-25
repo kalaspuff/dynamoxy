@@ -29,7 +29,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
     `save()` first, or `refresh()`. An action that replaces the value (`set()`, `remove()`, every field of a `patch()`) wins over the assignment, as before.
   - A `save()` or `put()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`) when it would undo what another writer changed in a field that
     you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
-    without your name before. `refresh()` it, change it again and repeat the `save()`, or set the field with an `update()`.
+    without your name before. The error names the fields. Set each with an `update()`, or `refresh()` the instance, change it again and repeat the `save()`.
+- **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
+  queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
 ### Ambiguous key templates
 
@@ -94,7 +96,8 @@ under the old ones, which only scans return. Stop the writers while you move the
   `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
   holds after a write is one rule now, in place of one for each case.
 - With a `version()`, an `update()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
-  answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted.
+  answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. One case is
+  left: a `save()` or `put()` that was cut and is made again can still take the instance back, when another task's `update()` was answered while it was made again.
 - With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
   item had been deleted and created again since the first attempt. The item is read back now.
 - An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again.
@@ -135,7 +138,8 @@ It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 
 These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
 No migration is needed, but for the keys that the next list names last: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
-were read by each other, and both can work on one table while you deploy, or roll back.
+were read by each other, and both can work on one table while you deploy, or roll back. Later versions read these pickled instances, and pickle
+their own in a form that neither of the two reads.
 
 #### What changes in 0.10.0 without an error
 

@@ -138,7 +138,7 @@ async def test_an_update_that_was_applied_is_found_though_it_would_break_the_key
     elif start == "behind":
         state = dynamoxy.schema_of(model).state(score)
         assert state is not None
-        state.behind = True
+        state.unread = True
     if start != "never loaded":
         score.note = "mine"
     cut, token = Cut(client), uuid.uuid4().hex

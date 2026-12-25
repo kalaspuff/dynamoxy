@@ -369,7 +369,9 @@ cancelled call leaves depends on when it was cut:
   a `save()`/`put()` writes that item with [your other changes](writing-data.md#unsaved-changes-and-updates) on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `save()`/`put()` whose values were not made from the item that a cut update left
   (the instance was never read, or its item was deleted since) is refused with `ConditionalCheckFailedError` until a `refresh()`,
-  if it would undo a part of that update. A `delete()` that finds the item gone after a cut
+  if it would undo a part of that update. So it is after two different `update()`
+  calls were cut in a row, when the second one set a field that you had assigned before it and the item shows the first one only: the second may have come before it, and nothing tells
+  which value is the later one. A `delete()` that finds the item gone after a cut
   delete returns as deleted. A call that is refused or cut again leaves the instance as it was, and its next write settles
   again. An instance keeps its last 20 pending writes. When that many were cut in a row, and the oldest is an
   `update()` or a `patch()`, the next `create()`, `put()`, `save()`, `update()` or `patch()` is refused before it is
@@ -431,7 +433,8 @@ it will, so three things can happen without an error. A `version()` prevents the
 
 **Two tasks that write one instance at once** are two writers. Each write that was cut stays pending, but only the one
 that was stored last can be recognized: when both of two `update()` calls were cut and applied, the earlier one counts twice
-when it is made again. Give each a `token=`, write by key, or put both into one `update()`. The answer of one task's write gives the instance
+when it is made again. So does a cut `update()` that is made again after the answer of another task's write, or its `refresh()`, showed the
+instance what the first attempt had stored: nothing tells the repeat from a second update. Give each a `token=`, write by key, or put both into one `update()`. The answer of one task's write gives the instance
 its item, and what another task assigned stays on top, as after a write of its own. A `refresh()` of one task drops what another assigned and did not save yet.
 A `save()`, `put()` or `create()` that was called already, alone or in a transaction, and still waits for a `before_save` hook or for
 the steps before it, is refused then, as it would store nothing of what was replaced: `ConditionalCheckFailedError`, or
@@ -613,6 +616,9 @@ make the change again and save.
   instance still holds the version from before the update that it is behind.
 - A role without `dynamodb:GetItem` can neither read back nor refresh: these updates leave each
   instance so. Allow `GetItem`, or change the items with `update()` only.
+
+A `save()` or `put()` raises the same errors for a field that you had assigned and another writer changed. That refusal ends
+[field by field](writing-data.md#unsaved-changes-and-updates), also by an `update()` that sets the field.
 
 ## Writes with unknown outcome
 

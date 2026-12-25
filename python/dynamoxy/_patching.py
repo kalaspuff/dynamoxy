@@ -591,7 +591,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             f"{name}: the key of this instance changed since it was loaded, and DynamoDB cannot change keys: write "
             "the new item from a copy (create(instance.copy())) and delete the old one"
         )
-    given = state.gave()  # such as a default that each read makes anew (uuid4)
+    given = schema.gave(state)  # such as a default that each read makes anew (uuid4)
     reassigned = repository._reassigned(instance)  # since a cut write, which the item may hold
     as_read: dict[str, _Held] | None = None
     actions: list[UpdateAction[M]] = []

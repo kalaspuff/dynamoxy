@@ -28,6 +28,7 @@ python/dynamoxy/AGENT_GUIDE.md   Usage guide shipped in the wheel (`dynamoxy gui
 tests/unit|integration|e2e       pytest suites (integration runs on the memory backend AND MiniStack)
 tests/models.py                  Shared test models (plain, single-table, pydantic)
 tests/stored_items.py, stored/   Items as each release stored them (tests/stored/<release>.json), read by tests/integration/test_stored_items.py
+tests/pickled_instances.py       Instances as a release pickled them (tests/stored/pickles/<release>.json), read by tests/integration/test_pickles.py
 fuzz/                            cargo-fuzz targets (expr, partiql, number), seeds and dictionaries; not a workspace member
 tests/typecheck/                 Typing suite: what pyright, mypy, pyrefly and ty infer and refuse (scripts/check_typing.py)
 examples/                        Runnable examples (executed by tests/integration/test_examples.py)

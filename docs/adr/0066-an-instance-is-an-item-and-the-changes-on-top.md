@@ -58,14 +58,16 @@ What tells that values belong together, when tasks share an instance:
   on. It does when it holds the version that this very write stored: a token used before checks nothing, and a transaction's item may be read after another writer's.
   Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
   So it is with what was assigned after a `create()` that was cut, when an update finds an item which is not that one's.
-  It stays behind through later updates until none of these changes is left, or it is read again.
+  These fields are noted (`ModelState.astray`). Each stays so through later updates until it is no change any more, or the instance is read again.
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
 * With a `version()`, an answer that comes late does not take the instance back (`_holds_newer()`). A write that checked its version made the item that came right after the one it was made on,
   so any other item that the instance holds by then is a newer one: that of a `put()`, or of a read. The older item in the instance would be refused by a `save()`, but the next `put()`, which checks nothing,
-  would store it over an answered write. Of two answered `put()` calls, the one that was called later counts (`ModelState.put_at`).
+  would store it over an answered write. Of two answered `put()` calls, the one that was called later counts (`ModelState.put_at`). A `save()` or `put()` made again that finds its cut first attempt
+  goes by the version of the last attempt, and still takes the instance back when another task's update was answered meanwhile.
 * Without one, nothing checks that no other writer came between. A change goes on top of the item unless it would undo what another writer stored in the same field
   (`_contradicted()`): the item's value is then neither the one that the instance was given last, nor one that its own cut writes may have left, nor the change itself. The change stays in the
-  instance, `dynamoxy.changes()` shows it, and the instance is behind its item: a `save()` or `put()` is refused until the change is replaced by an update, or the instance read again.
+  instance, `dynamoxy.changes()` shows it, and the field is noted as astray: a `save()` or `put()` is refused and names it. That ends, field by field, once an update
+  sets the field, whose action says what is to be stored whatever the item holds, once the instance is given the stored value, or once it is read again. Other changes do not matter to it.
   Before this ADR such an update dropped the change without an error, and the `save()` kept the other writer's value by that. A `save()` with no write of the
   instance since its read replaces what others stored, as ever: only a `version()` or a condition prevents that.
 * The answers of two updates without a version come in any order: the one that holds what the other set is the newer item. If neither
@@ -84,6 +86,9 @@ What tells that values belong together, when tasks share an instance:
 `tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, those of five that follow cut calls and longer ones drawn at random with a plain model of this rule,
 and tries those of three with another writer's change between them,
 `tests/invariants.py` predicts by it, and `run_shared()` in `tests/hostile_workload.py` judges tasks that share instances by their journal.
+
+Pickled instances name the values that came with the item by field, as Python values. Up to 0.10.0 they named their stored forms, by attribute. Those are still read
+(`ModelState.made`). The new form is made by a function of its own (`_unpickled_state`), which an earlier version does not have, so that it fails rather than takes one form for the other.
 
 ## Alternatives
 
@@ -104,8 +109,8 @@ and tries those of three with another writer's change between them,
   update stores the allowed ones, and a field masked for display. A later `save()` of the instance stores them. The upgrade notes name both.
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
   maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, an `update()`
-  takes 9 to 20% longer than before (58 instead of 49 µs, with a `version()` and times 70 instead of 64), up to 22% beside an unsaved change, and a
-  `patch()` 10 to 19%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before, and a transaction up to 7% less.
+  takes 16 to 19% longer than before (57 instead of 48 µs, with a `version()` and times 72 instead of 62), 20 to 25% beside an unsaved change, 4% with a list and a map of
+  1,000 values each, and a `patch()` 13 to 16%. A request to AWS takes milliseconds. `put()`, `save()` and reads take as long as before within 4%, and a transaction up to 5% less.
 * A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
   follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
