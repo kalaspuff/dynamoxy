@@ -419,6 +419,88 @@ async def test_a_failed_put_takes_nothing_from_an_answered_one(
     assert (await cards.stored())["marks"] == ["first"]
 
 
+@pytest.mark.parametrize("model", [Card, PydanticCard])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["the first fails first", "the second fails first"])
+@pytest.mark.parametrize("within", ["the request", "the hooks"])
+async def test_two_puts_at_once_that_fail_leave_nothing_of_their_hooks(
+    client: dynamoxy.Client, model: type[Any], order: tuple[int, int], within: str
+) -> None:
+    """The second seals nothing, as the first did: once both had failed, the next one undid the cut ``patch()``."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    await cards.cut_call(cards.repository.patch(card, {"number": "5678"}, fields=["number"]))
+    tasks: list[asyncio.Task[Any]] = []
+    goes_on, waits = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+    fails = True
+
+    async def wait() -> None:
+        task = asyncio.current_task()
+        if fails and task in tasks:
+            waits[tasks.index(task)].set()
+            await goes_on[tasks.index(task)].wait()
+
+    async def slow(one: Any, _: HookContext) -> None:
+        if within == "the hooks":
+            await wait()
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if fails and request.operation == "PutItem":
+            if within == "the request":
+                await wait()
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", slow, model=model)
+    client.use(fail)
+    for each in waits:
+        tasks.append(asyncio.create_task(cards.repository.put(card)))
+        await each.wait()
+    for each in order:
+        goes_on[each].set()
+        with pytest.raises(dynamoxy.ThrottlingError):
+            await tasks[each]
+    assert card.number == "1234"
+    fails = False
+    card.marks.append("mine")
+    await cards.repository.save(card)
+    item = await cards.stored()
+    assert (item["number"], item["marks"]) == ("#8765", ["mine"])
+
+
+async def test_a_put_that_waits_in_its_hooks_keeps_what_those_of_a_failed_one_made(client: dynamoxy.Client) -> None:
+    """The first one's failure opened the number again, behind the hook of the second one that had seen it sealed."""
+    cards = Cards(client, Card)
+    card = await cards.loaded(Card)
+    card.number = "5678"
+    waits, goes_on, arrived, fail = (asyncio.Event() for _ in range(4))
+
+    async def slow(one: Any, _: HookContext) -> None:
+        if arrived.is_set():
+            waits.set()
+            await goes_on.wait()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "PutItem" and not arrived.is_set():
+            arrived.set()
+            await fail.wait()
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", slow, model=Card)
+    client.use(middleware)
+    first = asyncio.create_task(cards.repository.put(card))
+    await arrived.wait()
+    second = asyncio.create_task(cards.repository.put(card))
+    await waits.wait()
+    fail.set()
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await first
+    goes_on.set()
+    await second
+    assert (await cards.stored())["number"] == "#8765"
+    assert card.number == "5678"
+
+
 class Numbered(Model, table="numbered-cards"):
     id: Attr[str] = partition_key()
     number: Attr[str] = field(default="")

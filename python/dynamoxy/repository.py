@@ -149,7 +149,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
     from collections.abc import Set as AbstractSet
 
     from dynamoxy._rewriting import Place
@@ -413,32 +413,100 @@ class _Beside(NamedTuple):
     private: dict[str, Any]  # pydantic's private attributes
 
 
-class _Hooked(NamedTuple):
+class _Hooked:
     """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
 
-    called: dict[str, Any]  # copies of the fields' values, of those that the hooks changed: a hook changes in place
-    left: dict[str, Any]  # copies of what the hooks made of them
-    beside: _Beside
-    beside_left: _Beside
-    reads: object  # ``ModelState.reads`` then
-    stored: dict[str, Any] | None  # and ``ModelState.stored``
-    put: object  # ``ModelState.hooked`` since
-    before: object  # and until then
+    __slots__ = ("before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "stored")
+
+    def __init__(self, schema: ModelSchema, instance: Any) -> None:
+        """Before the hooks run, which change values in place."""
+        state = schema.state(instance)
+        self.held: dict[str, Any] = {name: _copied(value) for name, value in schema.values(instance).items()}
+        self.beside = self.beside_left = _beside(schema, instance)
+        self.reads, self.stored = (state.reads, state.stored) if state is not None else (None, None)
+        #: The values before and after of the fields that the hooks changed.
+        self.before: dict[str, Any] = {}
+        #: The values that the application gave these, and the ones that hooks of other puts under way had changed.
+        self.called: dict[str, Any] = {}
+        self.left: dict[str, Any] = {}
+        self.failed = False
+        if state is not None:
+            state.hooked = [*(state.hooked or ()), self][-_LOOSE_WRITES:]
+
+    def ran(self, schema: ModelSchema, instance: Any) -> None:
+        """The hooks have run."""
+        get = functools.partial(schema.adapter.get, instance)
+        state = schema.state(instance)
+        if self._is_current(state):  # else another task's answer or read replaced the values meanwhile
+            self.before = {name: value for name, value in self.held.items() if schema.differs(name, value, get(name))}
+            self.called = dict(self.before)
+            earlier = state.hooked or () if state is not None else ()
+            for one in itertools.takewhile(lambda one: one is not self, earlier):
+                if one._is_current(state):
+                    for name, value in one.called.items():
+                        if not schema.differs(name, self.held[name], one.left[name]):
+                            self.called[name] = value
+        self.left = {name: _copied(get(name)) for name in self.called}
+        self.beside_left = _beside(schema, instance)
+
+    def _is_current(self, state: ModelState | None) -> bool:
+        """Whether the instance took no other item since, by a read or the answer of another write."""
+        return state is None or (state.reads is self.reads and state.stored is self.stored)
 
     def undo(self, schema: ModelSchema, instance: Any) -> None:
         """Puts back what the hooks changed, but for what was assigned since.
 
         The put was not made: made again, its hooks start from what the application gave the instance, and what they had
         made of an older value is no change that would undo another write.
+
+        A later put of the instance sends what these hooks made, or is about to: they are put back once it failed too.
         """
+        self.failed = True
         state = schema.state(instance)
-        if state is not None:
-            if state.hooked is not self.put:
-                return  # another put is sending these values
-            state.hooked = self.before
-        # Not once it took another item, by a read or the answer of another write: these values may be newer.
-        same = state is None or (state.reads is self.reads and state.stored is self.stored)
-        for name, value in self.called.items() if same else ():
+        if state is None:
+            self._put_back(schema, instance)
+            return
+        while state.hooked and state.hooked[-1].failed:
+            state.hooked.pop()._put_back(schema, instance)
+
+    @contextlib.contextmanager
+    def as_called(self, schema: ModelSchema, instance: Any) -> Generator[_Beside]:
+        """``instance`` as the application had it, and what it held beside its fields, also if :meth:`undo` waits."""
+        state = schema.state(instance)
+        if state is None or not state.hooked or self not in state.hooked or not self._is_current(state):
+            yield _beside(schema, instance)
+            return
+        get = functools.partial(schema.adapter.get, instance)
+        made = {name: get(name) for name in self.called if not schema.differs(name, get(name), self.left[name])}
+        for name in made:
+            schema.adapter.set(instance, name, self.called[name])
+        try:
+            yield self.beside
+        finally:
+            for name, value in made.items():
+                schema.adapter.set(instance, name, value)
+
+    def opened(self, schema: ModelSchema, values: dict[str, Any]) -> dict[str, Any]:
+        """``values`` that the instance held since, as the application had given them."""
+        return {
+            name: self.called[name]
+            if name in self.called and not schema.differs(name, value, self.left[name])
+            else value
+            for name, value in values.items()
+        }
+
+    def end(self, state: ModelState | None) -> None:
+        """The put was answered or cut, and stored what the hooks of the earlier ones made as well, or may have.
+
+        Cut, it leaves what the hooks made: a value that they made once only, such as a token, may be stored.
+        """
+        if state is not None and state.hooked and self in state.hooked:
+            state.hooked = state.hooked[state.hooked.index(self) + 1 :] or None
+
+    def _put_back(self, schema: ModelSchema, instance: Any) -> None:
+        if not self._is_current(schema.state(instance)):
+            return  # its values may be newer
+        for name, value in self.before.items():
             if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
         for place, then, left in zip((None, *_PYDANTIC_BESIDE), self.beside, self.beside_left, strict=True):
@@ -2270,6 +2338,8 @@ class Repository[M]:
         """
         schema = self.schema
         state = schema.state(instance)
+        if basis is not None and basis.hooked is not None and state is not None:
+            basis.hooked.end(state)
         if basis is not None and state is not None and item is not None:
             # When another put gave the instance its item meanwhile, one that was called earlier does not take it back:
             # the later one stored what the instance held, and so what this one did.
@@ -2807,40 +2877,58 @@ class Repository[M]:
                 instance, state, await self._plan_put(instance, mode, condition, standalone=True)
             )
         view: _View | None = None
-        first: _WritePlan | None = None
-        while True:
-            sent: list[_WritePlan] = []
-            try:
-                await self._put_once(instance, mode, condition, sent, view)
-            except Exception as error:
-                found = self._found_by(error, instance, sent, view)
-                basis = sent[-1].basis if sent else None
-                if found is None or state is None or basis is None:
+        sent: list[_WritePlan] = []
+        hooked: _Hooked | None = None  # what the hooks changed, which stays while the call goes on
+        made = False
+        try:
+            while True:
+                sent = []
+                try:
+                    await self._put_once(instance, mode, condition, sent, view)
+                except Exception as error:
+                    made = bool(sent) and sent[-1].written
+                    found = self._found_by(error, instance, sent, view)
+                    basis = sent[-1].basis if sent else None
+                    if found is None or state is None or basis is None:
+                        if sent:
+                            self._keep_pending(state, sent[-1], error)
+                        raise
+                    earlier, item = found
+                    hooked = hooked or basis.hooked
+                    if state.behind and state.fell is not basis.fell:
+                        raise  # it fell behind meanwhile: what the earlier write left is not its item any more
+                    if self._is_stored_by(sent[-1], earlier, condition):
+                        made = True
+                        self._emit_settled(mode)
+                        self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False)
+                        await self._end_same(instance, state, earlier, sent[0].puts)
+                        return instance
+                    with (
+                        contextlib.nullcontext() if hooked is None else hooked.as_called(self.schema, instance)
+                    ) as beside:
+                        self._check_values(instance, basis, earlier, item, f"{mode}()")
+                        view = self._view(instance, earlier, item, mode, view, address=False, beside=beside)
+                    held = {name: _copied(value) for name, value in self.schema.values(instance).items()}
+                    view = view._replace(values=held)
+                except BaseException as error:
+                    made = bool(sent) and sent[-1].written
                     if sent:
                         self._keep_pending(state, sent[-1], error)
                     raise
-                earlier, item = found
-                first = first or sent[0]
-                if state.behind and state.fell is not basis.fell:
-                    self._keep_pending(state, sent[-1], error)
-                    raise  # it fell behind meanwhile: what the earlier write left is not its item any more
-                if self._is_stored_by(sent[-1], earlier, condition):
-                    self._emit_settled(mode)
-                    self._take(instance, self._basis_of_same(basis, earlier), item, mode, applied=False)
-                    await self._end_same(instance, state, earlier, sent[0].puts)
+                else:
+                    made = True
+                    if state is not None:
+                        self._answered(state, sent[-1])
                     return instance
-                hooked = first.basis is not None and first.basis.hooked is not None
-                self._keep_pending(state, sent[-1], error)  # not this one, which was refused
-                self._check_values(instance, basis, earlier, item, f"{mode}()")
-                view = self._view(instance, earlier, item, mode, view, address=False, hooked=hooked)
-            except BaseException as error:
-                if sent:
-                    self._keep_pending(state, sent[-1], error)
-                raise
-            else:
-                if state is not None:
-                    self._answered(state, sent[-1])
-                return instance
+        finally:
+            if hooked is not None and state is not None:
+                if made:
+                    hooked.end(state)
+                else:
+                    hooked.undo(self.schema, instance)
+                    if sent and (basis := sent[-1].basis) is not None and basis.values is not None:
+                        # One that was cut stays pending: made with these values, not with what the hooks had left.
+                        basis.values = hooked.opened(self.schema, basis.values)
 
     async def _put_once(
         self, instance: M, mode: WriteMode, condition: Condition | None, sent: list[_WritePlan], view: _View | None
@@ -3033,28 +3121,15 @@ class Repository[M]:
 
     async def _run_before_save(self, instance: M, operation: str) -> _Hooked:
         """Runs the ``before_save`` hooks; what they changed. An error of one leaves the instance as it was."""
-        schema = self.schema
-        get = functools.partial(schema.adapter.get, instance)
-        held = {name: _copied(value) for name, value in schema.values(instance).items()}
-        beside, state = _beside(schema, instance), schema.state(instance)
-        reads, stored = (state.reads, state.stored) if state is not None else (None, None)
-
-        def changed() -> _Hooked:
-            put, before = object(), None
-            if state is not None:
-                before, state.hooked = state.hooked, put
-            called = {name: value for name, value in held.items() if schema.differs(name, value, get(name))}
-            if state is not None and (state.reads is not reads or state.stored is not stored):
-                called = {}  # another task's answer or read replaced its values meanwhile: these are no hook's
-            left = {name: _copied(get(name)) for name in called}
-            return _Hooked(called, left, beside, _beside(schema, instance), reads, stored, put, before)
-
+        hooked = _Hooked(self.schema, instance)
         try:
             await self.client.hooks.run("before_save", instance, self._context(operation))
         except BaseException:
-            changed().undo(schema, instance)
+            hooked.ran(self.schema, instance)
+            hooked.undo(self.schema, instance)
             raise
-        return changed()
+        hooked.ran(self.schema, instance)
+        return hooked
 
     def _as_assigned(self, state: ModelState, kept: dict[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
         """The changes ``kept`` as the application made them: not what a hook made of them for a put that was cut.
@@ -3082,12 +3157,13 @@ class Repository[M]:
         view: _View | None,
         *,
         address: bool = True,
-        hooked: bool = False,
+        beside: _Beside | None = None,
     ) -> _View:
         """The ``item`` that the ``earlier`` write of ``instance`` left, for the call that found it to write on.
 
         ``view``: of a write that the call found before. The request of the later one was still on its way then.
-        ``address``: as in :meth:`_kept`. ``hooked``: for a put with ``before_save`` hooks, which run again.
+        ``address``: as in :meth:`_kept`. ``beside``: what ``instance`` holds
+        beside its fields, for a put with ``before_save`` hooks, which run again.
         """
         schema = self.schema
         self._check_follows(instance, earlier, item)
@@ -3095,18 +3171,18 @@ class Repository[M]:
         assert basis is not None
         settled = (*basis.settled, *(self._bases(view.found) if view is not None else ()))
         kept = {
-            name: _copied(value) if hooked else value
+            name: _copied(value) if beside is not None else value
             for name, value in self._kept(instance, basis.on(settled), address=address).items()
         }
         self._emit_settled(operation)
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
-        if hooked:
+        if beside is not None:
             # The item of a cut put is all the instance's own, unless that put was made on what a cut update left.
             whole = all(one.stores is None for one in (basis, *settled))
             private = self.client.hooks.has("after_load", type(instance)) or schema.adapter.gives_private
-            unsure = _share_beside(_beside(schema, instance), seen, whole=whole, private=private)
+            unsure = _share_beside(beside, seen, whole=whole, private=private)
             if unsure:
                 raise self._not_sent(instance, f"{operation}()", _why_unsure(unsure))
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
@@ -3459,6 +3535,8 @@ class Repository[M]:
             if not kept and write.write_id is None:
                 return
         if (basis := write.basis) is not None:
+            if basis.hooked is not None:
+                basis.hooked.end(state)
             first = next((one.basis for one in state.pending or () if one is not write and one.is_same(write)), None)
             if (state.last or {}).get(WRITE_ID_ATTRIBUTE) == write.write_id is not None:
                 basis.taken()
@@ -5983,8 +6061,11 @@ class Repository[M]:
         except BaseException as error:
             for instance, _, _, basis, _ in prepared.values():
                 note_loose(self.schema.state(instance), basis)
-            if isinstance(error, Exception):  # one that was cut leaves what the hooks made, as a single put does
+            if isinstance(error, Exception):
                 self._undo_hooks(ran)
+            else:  # it leaves what the hooks made, as a single put that is cut does
+                for instance, hooked in ran:
+                    hooked.end(self.schema.state(instance))
             raise
         for identity in left:  # a request that failed may have been applied
             instance, _, _, basis, _ = prepared[identity]
@@ -6020,7 +6101,8 @@ class Repository[M]:
             prepared.pop(identity, None)
             state = self.schema.state(instance)
             basis = _Basis(state)
-            basis.item, basis.called = item, hooked.called if hooked is not None else None
+            basis.item, basis.hooked = item, hooked
+            basis.called = hooked.called if hooked is not None else None
             prepared[identity] = (instance, item, changes, basis, state.puts if state is not None else 0)
         return prepared
 

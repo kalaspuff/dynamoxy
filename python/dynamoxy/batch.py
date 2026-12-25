@@ -347,7 +347,7 @@ class BatchWriter:
             else:
                 _go_on(repository, item, given)
             if (state := repository.schema.state(item)) is not None:
-                hooked = hooked._replace(stored=state.stored)
+                hooked.stored = state.stored
         schema = repository.schema
         try:
             prepared, values, _ = repository._prepare(item, "batch")
@@ -360,6 +360,7 @@ class BatchWriter:
         write.held = {name: schema.adapter.get(item, name) for name in schema._assignable if name in values}
         write.of(repository, item, schema.state(item))
         if write.basis is not None:
+            write.basis.hooked = hooked
             write.basis.called = hooked.called if hooked is not None else None
         write.hooked = hooked
         await self._queue(write)
