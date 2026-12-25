@@ -376,7 +376,8 @@ template whose field is `None`, or a value its codec stores as no attribute, sto
 all (the item stays out of sparse indexes keyed on it).
 Text values (and lists and maps) of the fields a key template reads must not contain the template's separators (the
 non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
-another item, so it raises `ValidationError` before any request. Always put one between two values:
+another item, so it raises `ValidationError` before any request (in an update that computes the value, such as
+`.set(Order.note)` or `.append([...])`, before it writes). Always put one between two values:
 `"T{tenant}U{user}"` renders one key for different pairs, so as a table key, index key or `unique` value it raises `TypeError` when the model is
 first used. UUIDs, dates, ISO times, and values whose constraints or enum members keep them apart need none. Only for stored keys that have such a form:
 `KeyTemplate("T{tenant}U{user}", allow_ambiguous=True)`, and the application keeps them apart. An item must store the fields a

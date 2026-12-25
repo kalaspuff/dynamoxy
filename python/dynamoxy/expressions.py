@@ -1063,9 +1063,7 @@ class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
             return False
         if self.kind == "REMOVE" or isinstance(self.operand, Value):
             return True
-        read: set[str] = set()
-        _operand_roots(self.operand, read)
-        return str(self.path.elements[0]) not in read
+        return str(self.path.elements[0]) not in operand_roots(self.operand)
 
     def __repr__(self) -> str:
         builder = ExpressionBuilder(shows=True)
@@ -1077,6 +1075,13 @@ class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
 def path_of(value: Path[Any] | str) -> Path[Any]:
     """A path from a path or an attribute name."""
     return value if isinstance(value, Path) else F(value)
+
+
+def operand_roots(operand: Operand | None) -> set[str]:
+    """The attributes that the value of ``operand`` is read from."""
+    roots: set[str] = set()
+    _operand_roots(operand, roots)
+    return roots
 
 
 def _operand_roots(operand: Operand | None, roots: set[str]) -> None:

@@ -47,6 +47,8 @@ from it when the template has one field. Rendering would give positional values 
   the whole item refuse it. Values with a format spec are checked before
   formatting; other types (numbers, datetimes, UUIDs, enums) are not checked. (Since 0.10, lists, maps
   and sets of a field such as `Attr[Any]` are: they render as their text, with the text inside them.)
+  Since 0.11, an update also checks the values that DynamoDB computes, before it renders a key from them: a copied field, a changed list or map
+  ([#537](https://github.com/kalaspuff/dynamoxy/issues/537)). A value that the update leaves as it is stored is not checked.
 - A layout whose values must hold a separator names their fields in
   `KeyTemplate("FILE#{path}", allow_separators=["path"])`, passed as `template=`, and takes on
   telling its values apart.
