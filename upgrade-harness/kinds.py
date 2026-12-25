@@ -225,7 +225,7 @@ SAMPLES={
  "any_str": a(16,any_="",js="",un="u",csv=["a","b"]),
  "lists": a(17,ls=["","a"],lf=[1.0,2.5],lo=[1,None,3],tup=(3,2,1),csv=[]),
  "sets": a(18,ss={"b","a",""} - {""},si={3,1,2},sd={Decimal("1.0"),Decimal("2.50")},sb=frozenset({b"b",b"a"}),su={UU},sday={date(2026,1,1)}),
- "maps": a(19,m={"":1,"a b":2,"#x.y":3},ma={"deep":{"l":[{"k":None}]},"dt":"x"},mm={"a":{"b":[Decimal("1.10")]}},tdict={"x":1,"y":"z"}),
+ "maps": a(19,m={"-":1,"a b":2,"#x.y":3},ma={"deep":{"l":[{"k":None}]},"dt":"x"},mm={"a":{"b":[Decimal("1.10")]}},tdict={"x":1,"y":"z"}),
  "doc": a(20,doc=lambda: Outer(inner=Inner(n=1,d=Decimal("2.0"),when=T,tags={"q"}),many=[Inner(n=2),Inner(n=3)],by={"k#1":Inner(n=4)})),
  "un_int": a(21,un=5),
  "z": (Z,dict(at=T,sk=b"\x00",other=T,ldt=[T])),

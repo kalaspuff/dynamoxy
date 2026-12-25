@@ -15,8 +15,8 @@ if hasattr(dx.Repository,"rewrite"):  # models with a hook: patch() reads, runs 
         async def hook(self): await asyncio.sleep(random.random()*.01)
 K_=lambda m,k:{{"v":"vid","c":"cid","b":"bid"}[dx.schema_of(m.model_class).table_name if hasattr(dx.schema_of(m.model_class),"table_name") else m.model_class.__name__[0].lower()]:k}
 port,pre,log,secs,seed,excl=sys.argv[1:7]; faulthandler.dump_traceback_later(float(secs)+20,exit=True)
-NEW=hasattr(dx.Repository,"delete_many"); me=("new" if NEW else "old")+seed; rnd=random.Random(seed); fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
-L=lambda *a: os.write(fd,(json.dumps(a)+"\n").encode()); excl={x.split(":")[-1] for x in excl.split(",") if ":" not in x or x.startswith("new:" if NEW else "old:")}
+NEW=hasattr(dx.Repository,"delete_many"); SIDE="old" if os.path.basename(sys.prefix)=="old" else "new"; me=SIDE+seed; rnd=random.Random(seed); fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
+L=lambda *a: os.write(fd,(json.dumps(a)+"\n").encode()); excl={x.split(":")[-1] for x in excl.split(",") if ":" not in x or x.startswith(SIDE+":")}
 FAIL=(dx.VersionConflictError,dx.UniqueConstraintError,dx.TransactionCanceledError,dx.ConditionalCheckFailedError,dx.ItemNotFoundError,dx.ItemAlreadyExistsError,dx.TransportError,dx.TransactionConflictError)+((dx.ItemsNotDeletedError,) if NEW else ())
 vk=lambda: f"v{rnd.randrange(8)}"; ck=lambda: f"c{rnd.randrange(6)}"; mail=lambda: f"m{rnd.randrange(14)}"; tokf=log+".tok"
 async def main():

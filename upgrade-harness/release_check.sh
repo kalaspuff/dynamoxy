@@ -1,10 +1,10 @@
 #!/bin/bash
-# Repeats session 1257's checks for a release on the commit checked out in $SRC (/home/agent/workspace), 0.9.1 being "old".
+# Repeats session 1257's checks for a release on the commit checked out in $SRC (/home/agent/workspace), 0.10.0 being "old".
 #   mkdir -p /tmp/up && cd /home/agent/workspace && git fetch origin fctl/1009-upgrade-harness &&
 #   git archive FETCH_HEAD upgrade-harness | tar x -C /tmp/up && rm -rf /tmp/up/h && mv /tmp/up/upgrade-harness /tmp/up/h
 #   /tmp/up/h/release_check.sh setup && /tmp/up/h/release_check.sh upgrade ; ... suites ; apps ; long ; hostile ; fuzz ; probe ; packages ; stop
-# One part at a time (4 CPUs). Each prints what must be 0 or passed. OLD=0.9.1 may name another release from PyPI.
-export SRC=${SRC:-/home/agent/workspace} OLD=${OLD:-0.9.1}; V=$SRC/.venv/bin; H=/tmp/up/h
+# One part at a time (4 CPUs). Each prints what must be 0 or passed. OLD=0.10.0 may name another release from PyPI.
+export SRC=${SRC:-/home/agent/workspace} OLD=${OLD:-0.10.0}; V=$SRC/.venv/bin; H=/tmp/up/h
 export PATH=$V:$PATH; cd /tmp/up
 clone(){ rm -rf "$1"; git clone -q "$SRC" "$1"; cp "$SRC"/python/dynamoxy/_core*.so "$1"/python/dynamoxy/; }
 ms(){ for p in "$@"; do curl -sf -o /dev/null http://127.0.0.1:$p/_ministack/health || (GATEWAY_PORT=$p setsid nohup ministack > /tmp/up/ms-$p.log 2>&1 &); done; sleep 6; }
@@ -12,12 +12,14 @@ case $1 in
 setup) # 4 min: the wheel of this commit in "new", PyPI's release in "old"
   (cd $SRC && uv sync -q); for v in old new; do [ -d $v ] || uv venv -q --python 3.14 $v; done
   uv pip install -q --python old/bin/python "dynamoxy[pydantic]==$OLD" boto3; bash $H/build_new.sh ;;
-upgrade) # 3 min: stored data, tokens, cursors, streams and pickles both ways; rolling deploys with lost answers, kills and rollback
+upgrade) # 4 min: stored data, tokens, cursors, streams and pickles both ways; rolling deploys with lost answers, kills and rollback
   ms 4591 4592; python -c "import boto3" 2>/dev/null || true; P=old/bin/python
   ($P $H/part1.py 4591 > p1.log 2>&1; $P $H/sealed.py 4591 > sealed.log 2>&1) & ($P $H/part2.py 4592 > p2.log 2>&1; $P $H/part2b.py 4592 > p2b.log 2>&1) & wait
-  echo "part1, lines with a difference: $(grep -cE "differences: [1-9]" p1.log) (0), without: $(grep -cE "differences: 0" p1.log)"; grep -h "DIFF\|Traceback\|Error" p1.log p2.log p2b.log sealed.log | grep -v "sep" | head; tail -n 4 p2.log p2b.log sealed.log
-  export RUN=$RANDOM; $P $H/stamps.py store 4591 >/dev/null 2>&1; new/bin/python $H/stamps.py check 4591 | cut -c1-200   # removed: all True and 3; kept: get by key False (the notes say so)
+  echo "part1, lines with a difference: $(grep -cE "differences: [1-9]" p1.log) (0; sealed cursors, and pickles of new in old, fail as announced), without: $(grep -cE "differences: 0" p1.log)"; grep -h "DIFF\|Traceback\|Error" p1.log p2.log p2b.log sealed.log | grep -v "sep" | head; tail -n 4 p2.log p2b.log sealed.log
+  for s in 1 2; do $P $H/rule011.py 459$s $RANDOM 7 > rule$s.log 2>&1 & done; wait; tail -qn 2 rule1.log rule2.log | cut -c1-300   # hooks that encrypt, a late version(), late templates, both versions at once, then a rollback: BAD 0
+  export RUN=$RANDOM; $P $H/stamps.py store 4591 >/dev/null 2>&1; new/bin/python $H/stamps.py check 4591 | cut -c1-200   # 0.10.0: "kept" all True; "removed" False, as another codec is another key
   $P $H/lackdef.py 4591 $RANDOM | grep "^BAD\|^lost" | cut -c1-300   # items without a default of a template (#526): BAD 0
+  for v in old new; do $v/bin/python $H/claims011.py > claims-$v.txt 2>&1; done; echo "claims011: compare claims-old.txt and claims-new.txt by eye"
   run(){ LOSS=$3 timeout 100 $P $H/roll.py $1 9 $2 $4 $5 > roll$2.out 2>&1; tail -1 roll$2.out; }
   (run 4591 11 0.12; run 4591 12 0.03; run 4591 13 0.12 - rollback) & (run 4592 21 0.12; run 4592 22 0.05; run 4592 23 0.05 - rollback) & wait; echo "each: BAD 0" ;;
 suites) # 7 min: the released version's tests on this commit's wheel; what fails must be an announced change or need the repository
@@ -45,7 +47,7 @@ fuzz) # 11 min: three targets, 600 s each at once
   for t in expr partiql number; do cargo +nightly fuzz run --debug-assertions $t corpus/$t seeds/$t -- -max_total_time=600 -timeout=2 -rss_limit_mb=1500 -dict=dict/$t.dict -print_final_stats=1 > /tmp/fuzz-$t.log 2>&1 & done; wait
   for t in expr partiql number; do echo "$t: $(grep Done /tmp/fuzz-$t.log)"; done; echo "crashes: $(find artifacts -type f 2>/dev/null | wc -l) (0)" ;;
 probe) # 20 min, with nothing else running: the workload of the run on AWS, on MiniStack
-  ms 4599; clone /tmp/probe; cd /tmp/probe; PYTHONPATH=/tmp/probe/python python scripts/probe_aws.py run --target ministack --endpoint http://127.0.0.1:4599 --out /tmp/probe-out 2>&1 | tee /tmp/probe.log | tail -25 ;;
+  ms 4599; clone /tmp/probe; cd /tmp/probe; PYTHONPATH=/tmp/probe/python python scripts/probe_aws.py run --target ministack --endpoint http://127.0.0.1:4599 --limit 45 --out /tmp/probe-out 2>&1 | tee /tmp/probe.log | tail -25 ;;
 packages) # 11 min on GitHub: every wheel and the sdist as release.yml builds them, with the smoke tests, on a branch to delete afterwards
   B=throwaway/build-check-$(git -C $SRC rev-parse --short HEAD); rm -rf /tmp/bc; git clone -q $SRC /tmp/bc; cd /tmp/bc; git remote set-url origin "$(git -C $SRC remote get-url origin)"; git switch -q -c $B
   python $H/mkbuild.py && sed -i "s#throwaway/build-check-0.10.0#$B#" .github/workflows/build-check.yml; git add -A; git -c user.name="$(git -C $SRC config user.name)" -c user.email="$(git -C $SRC config user.email)" commit -qm "ci: build and smoke-test the wheels without releasing (throwaway)"

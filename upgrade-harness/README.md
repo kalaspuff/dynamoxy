@@ -11,3 +11,11 @@ CUTC=1 counts cut updates of an unversioned instance twice in both versions, as 
 release_check.sh repeats all checks of session 1257 on a commit (parts: setup upgrade suites apps long hostile fuzz probe packages stop); its first lines say how to start.
 apps/: the six applications that agents built from the guide alone, with their notes, and a fuzzer for each (fuzz_*.py SEED SECONDS: "bad 0").
 fuzz_import reports products as WRONG REPORT whose write was answered late, and fuzz_stock "NOT THE LAST" for a file that repeats a delivery id: both are decisions of those applications.
+
+0.11.0 (session 1257): 0.10.0 is "old" now. rollw.py takes its side from the environment it runs in; lackdef.py expects no damage from 0.10.0 (OLD=0.9.1 still does).
+rule011.py PORT SEED SECONDS: both versions at once on models with an encrypting hook pair, a version() and templates declared after the items were stored, then rewrite(), then 0.10.0 alone.
+claims011.py: statements of the 0.11.0 changelog, for both. slow_restores.py LISTEN TARGET MINUTES: a proxy that restores one table at a time from a backup and keeps it CREATING,
+to try scripts/probe_aws.py with (its docstring). Pickles of "new" fail in "old" with `_unpickled_state`, as announced. suites: 173 tests of 0.10.0 fail on d975cf4, all of them
+for ADR 0066 and other announced changes, or as test_scripts.py needs the repository.
+Known limits, the same in both versions: a cut update() without a version() counts twice when it is made again after another writer wrote the item; processes
+whose model lacks a version() that others have declared change items unseen (their updates can be lost to a save()).

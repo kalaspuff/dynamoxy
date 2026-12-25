@@ -102,6 +102,7 @@ def check(what, ok, more=""):
     print(("ok  " if ok else "BAD ") + what, more); ok or bad.append(what)
 def lost(): return {k: v["lost"] for k, v in run("new", "look").items()}
 def every(pks): return {k: sorted(pks) for k in ("Plain", "Uniq", "Uver", "Made")}
+OLD_DAMAGES = tuple(map(int, os.environ.get("OLD", "0.10.0").split(".")[:2])) < (0, 10)  # #527 is in 0.10.0
 odd = [f"i{i}" for i in range(1, N, 2)]; allp = [f"i{i}" for i in range(N)]
 def sound(what, state, damaged_ok=False):
     for k, s in state.items():
@@ -113,11 +114,11 @@ run("new", "work", seed, 0, 1, 1); s = run("new", "look"); sound("NEW updated it
 prefix = f"m{uuid.uuid4().hex[:6]}-"; acked.clear(); run("old", "store")
 run("new", "work", seed + 1, 0, 2, 1); run("old", "work", seed + 2, 1, 2, 1); s = run("new", "look")
 print("lost after OLD updated the odd ones, NEW the even ones:", {k: len(v["lost"]) for k, v in s.items()})
-check("OLD's updates damage, NEW's do not", all(set(v["lost"]) <= set(odd) for v in s.values()) and s["Plain"]["lost"] == sorted(odd)); sound("after turns", s, True)
+check("OLD's updates damage (before 0.10.0), NEW's do not", all(set(v["lost"]) <= set(odd if OLD_DAMAGES else ()) for v in s.values()) and s["Plain"]["lost"] == (sorted(odd) if OLD_DAMAGES else [])); sound("after turns", s, OLD_DAMAGES)
 run("new", "work", seed + 3, 0, 1, 1); s = run("new", "look"); sound("NEW's update of a field of the template mends them", s)
 for n in range(2):  # the rolling deploy: both at once on the same items
     for p in [start(v, "work", seed * 10 + n * 4 + i + 4, 0, 1, 2) for i, v in enumerate(("old", "new", "old", "new"))]: end(p)
-    s = run("new", "look"); print("lost during the deploy:", {k: len(v["lost"]) for k, v in s.items()}); sound("both at once", s, True)
+    s = run("new", "look"); print("lost during the deploy:", {k: len(v["lost"]) for k, v in s.items()}); sound("both at once", s, OLD_DAMAGES)
 run("old", "work", seed + 90, 0, 3, 1)
 s = run("new", "look"); damaged = {k: v["lost"] for k, v in s.items()}; r = run("new", "repair"); print("repair:", {k: {**v, "found": len(v["found"])} for k, v in r.items()})
 for k, v in r.items():
@@ -125,6 +126,6 @@ for k, v in r.items():
     check(f"{k}: rewrite() mends all but the one whose value was taken", v["left"] == ([v["clash"]] if v["clash"] else []) and v["failed"] == ([[v["clash"], "UniqueConstraintError"]] if v["clash"] else []) and v["again"] == 0 and not v["end"])
 sound("after the repair", run("new", "look"))
 prefix = f"d{uuid.uuid4().hex[:6]}-"; acked.clear(); run("old", "store"); run("old", "work", seed + 70, 0, 1, 1); r = run("new", "repair")  # damaged by OLD alone, defaults made anew included
-check("damaged by OLD alone: all found and mended", all(len(v["found"]) == N and not v["end"] for v in r.values())); sound("OLD's damage repaired", run("new", "look"))
+check("damaged by OLD alone: all found and mended", all(len(v["found"]) == (N if OLD_DAMAGES else 0) and not v["end"] for v in r.values())); sound("OLD's damage repaired", run("new", "look"))
 run("old", "work", seed + 99, 0, 1, 1); s = run("new", "look"); check("OLD harms none that were repaired (a rollback)", not any(v["lost"] or v["wrong"] or any(v["verify"] or []) for v in s.values()))
 print("BAD", len(bad), bad[:5])
