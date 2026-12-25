@@ -906,6 +906,7 @@ class ModelState:
             that the delete left in the instance.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
+        hooked: What the ``before_save`` hooks of its last puts changed, until one of these or a later one is answered.
         unread: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
@@ -947,6 +948,7 @@ class ModelState:
     loose: list[Any] | None = None  # as reads
     put: tuple[int, Any, Any] | None = None  # as reads
     ended: int = 0  # as reads
+    hooked: list[Any] | None = None  # as reads
 
     @property
     def loaded(self) -> bool:
@@ -1028,6 +1030,11 @@ class ModelState:
 
 class ModelAdapter(Protocol):
     """How the schema reads, writes and creates instances of one kind of model class."""
+
+    @property
+    def gives_private(self) -> bool:
+        """Whether making an instance may set its private attributes to more than their defaults."""
+        ...
 
     def get(self, instance: Any, name: str) -> Any:
         """The value of a field (``None`` when unset)."""

@@ -213,7 +213,7 @@ async def test_a_value_that_a_hook_made_and_python_cannot_compare_is_no_change(
 async def test_a_patch_replaces_what_its_hook_sets_too(
     client: dynamoxy.Client, accounts: dynamoxy.Repository[Account]
 ) -> None:
-    """It was stored, and an AssertionError raised: a refused save() had left the hook's value in the instance."""
+    """It was stored, and an AssertionError raised: the instance held an older value of the hook's."""
     account = await accounts.create(Account(account_id="a1", balance=Money(10)))
     await accounts.update(Account.account_id.eq("a1"), Account.note.set("theirs"))
 
@@ -224,7 +224,8 @@ async def test_a_patch_replaces_what_its_hook_sets_too(
     account.note = "draft"
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await accounts.save(account, condition=Account.note == "nothing")
-    assert account.changed_by == "hook of draft"
+    assert account.changed_by == ""
+    account.changed_by = "hook of draft"
     await accounts.patch(account, {"note": "mine"}, fields=[Account.note])
     assert (account.note, account.changed_by) == ("mine", "hook of mine")
     assert dynamoxy.changes(account) == []
