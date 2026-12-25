@@ -255,6 +255,7 @@ def test_a_json_codec_uses_the_functions_given() -> None:
         (list[int], [1, "2"], r"\[1\]: expected int"),
         (dict[str, int], {"a": "b"}, r"\.<key 0>: expected int"),
         (dict[str, int], {1: 1}, "map keys must be str"),
+        (dict[str, int], {"": 1}, "a map key must not be empty"),
         (set[str], ["a"], "expected set"),
         (list[str], "abc", "expected list"),  # not its letters
         (list[bytes], b"abc", "expected list"),
@@ -507,6 +508,8 @@ def test_json_values_are_stored_as_dynamodb_types_and_read_as_json() -> None:
         ([1, b"x"], r"\[1\]: a value of type bytes is not a JSON value"),
         ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"^\.<key 0>: a value of type datetime is not a JSON value"),
         ({1: "x"}, r"map keys must be str, got int"),
+        ({"": "x"}, r"^a map key must not be empty"),
+        ({"rows": [{"a": 1, "": 2}]}, r"^\.<key 0>\[0\]: a map key must not be empty"),
         ([float("nan")], r"\[0\]: DynamoDB numbers cannot be NaN or infinite"),
     ):
         with pytest.raises(ValueError, match=problem):
