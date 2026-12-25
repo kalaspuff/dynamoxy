@@ -7,12 +7,15 @@ left. Its hooks run on that item with the application's changes: they encrypt it
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import datetime as dt
+import enum
 import threading
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
+import pydantic
 import pytest
 from pydantic import Field
 
@@ -477,12 +480,51 @@ class Holder:
     parsed: Parsed
 
 
+class Pair(NamedTuple):
+    parsed: Parsed
+    text: str
+
+
+class Tree(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+    parsed: Parsed
+
+
+class Marker:
+    pass
+
+
+class Choice(enum.Enum):
+    """Its members are what they are, whatever they hold."""
+
+    KEEP = object()
+    CLEAR = object()  # noqa: PIE796 - another one
+
+
+class Picky:
+    """Says that two are never equal, and holds nothing else that tells them apart."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    __hash__ = None  # type: ignore[assignment]
+
+
 class FailedError(Exception):
     kind = "failed"
 
 
 class Rows(list[Any]):
     pass
+
+
+def test_a_marker_is_itself_only() -> None:
+    assert _is_given("name", Choice.KEEP, {"name": Choice.KEEP})
+    assert not _is_given("name", Choice.CLEAR, {"name": Choice.KEEP})
+    assert not _is_given("name", 1, {})
 
 
 @pytest.mark.parametrize(
@@ -496,6 +538,16 @@ class Rows(list[Any]):
         (set, True),
         (FailedError, True),
         (Decimal, True),
+        (lambda text: Pair(Parsed(text), "x"), True),
+        (lambda text: Pair(Parsed("x"), text), True),
+        (lambda text: collections.defaultdict(list, parsed=[Parsed(text)]), True),
+        (lambda text: collections.deque([Parsed(text)]), True),
+        (lambda text: Rows([Parsed(text)]), True),
+        (lambda text: Tree(parsed=Parsed(text)), True),
+        (lambda _: object(), False),
+        (lambda _: Marker(), False),
+        (lambda _: [Marker()], False),
+        (Picky, False),
         (lambda _: threading.Lock(), False),
         (lambda _: lambda: None, False),
     ],

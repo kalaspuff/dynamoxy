@@ -430,47 +430,63 @@ def _share_beside(
                 into[name] = value
 
 
-def _is_alike(one: Any, other: Any, seen: dict[tuple[int, int], tuple[Any, Any]] | None = None) -> bool:
-    """Whether two values are equal, or hold the same where their class does not say when they are (no ``__eq__``).
+class _Alike:
+    """Whether two values are equal, or differ only in objects whose class does not say when they are equal.
 
-    What an object holds is what ``pickle`` would store of it.
-
-    Raises:
-        Exception: Of the class of a value, or as it cannot be pickled.
+    Those (without an ``__eq__`` of their own) are compared by what ``pickle`` would store of them, and so is what may
+    hold them. One that holds nothing is a marker, equal to itself only. What cannot be pickled raises an exception.
     """
-    if one is other:
-        return True
-    if type(one) is not type(other):
-        return False
-    seen = {} if seen is None else seen
-    pair = id(one), id(other)
-    if pair in seen:  # a cycle: what is beside it decides
-        return True
-    seen[pair] = one, other  # which keeps them, and so their ids
-    if type(one) is dict:
-        return one.keys() == other.keys() and all(_is_alike(one[key], other[key], seen) for key in one)
-    if type(one) in (list, tuple):
-        return len(one) == len(other) and all(_is_alike(a, b, seen) for a, b in zip(one, other, strict=True))
-    generated = "__eq__" in vars(type(one)) and getattr(type(one), "__dataclass_params__", None) is not None
-    if type(one).__eq__ is not object.__eq__:
-        if one == other:
+
+    def __init__(self) -> None:
+        #: The pairs that were compared, by their ids, which stay theirs as long as they are kept.
+        self.pairs: dict[tuple[int, int], tuple[Any, Any]] = {}
+        #: How many of them were two objects that hold the same, and that nothing else calls equal.
+        self.untold = 0
+
+    def __call__(self, one: Any, other: Any) -> bool:
+        kind = type(one)
+        if one is other:
             return True
-        if not generated:  # a dataclass compares its fields, of which one may be such an object
+        if kind is not type(other):
             return False
-    states = []
-    for each in (one, other):
-        reduced = each.__reduce_ex__(2)
-        # The last two of a class of lists or dicts are iterators.
-        states.append(
-            reduced if isinstance(reduced, str) else [*reduced[:3], *(list(more or ()) for more in reduced[3:5])]
-        )
-    return _is_alike(states[0], states[1], seen)
+        if kind in (str, bytes, int, float, complex, bool) or isinstance(one, type):
+            return bool(one == other)
+        pair = id(one), id(other)
+        if pair in self.pairs:  # a cycle: what is beside it decides
+            return True
+        self.pairs[pair] = one, other
+        if kind is dict:
+            return one.keys() == other.keys() and all(self(one[key], other[key]) for key in one)
+        if kind in (list, tuple):
+            return len(one) == len(other) and all(map(self, one, other))
+        says = kind.__eq__ is not object.__eq__
+        if says and one == other:
+            return True
+        untold, held = self.untold, _held_by(one)
+        if held is None or not self(held, _held_by(other)):
+            return False
+        if says:  # its answer stands, unless it is for such an object that it holds
+            return self.untold > untold
+        self.untold += 1
+        return True
+
+
+def _held_by(one: Any) -> list[Any] | None:
+    """What ``pickle`` would store of an object, if that is anything but its class."""
+    reduced = one.__reduce_ex__(2)
+    if isinstance(reduced, str):  # the name of a global
+        return None
+    make, args, state, *more = (*reduced, None, None, None)[:5]
+    args = list(args or ())
+    items = [list(each or ()) for each in more]  # iterators, of a class of lists or dicts
+    holds = any(arg is not type(one) for arg in args) or state or any(items)
+    return [make, args, state, items] if holds else None
 
 
 def _is_given(name: str, value: Any, then: Mapping[str, Any]) -> bool:
     """Whether the ``value`` of an attribute is what a read of the item gave: it may be of any kind."""
     try:
-        return name in then and _is_alike(value, then[name])
+        return name in then and _Alike()(value, then[name])
     except Exception:  # noqa: BLE001 - objects of any kind
         return False
 
