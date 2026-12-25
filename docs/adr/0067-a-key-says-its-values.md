@@ -20,7 +20,9 @@ number, or `"{day:%Y%m%d}{user_id}"` give no two items one key, and are stored i
 * **What a value can be counts, not only its type**: a UUID, a date and an ISO time have a fixed form; members of an `Enum` or `Literal` are compared one by one; `ge`/`le`,
   `min_length`/`max_length` and `pattern` are used. `{n:03d}` alone has no fixed width, as 1000 has four digits: with `ge=0, le=999` it has. Constraints
   followed by a validator that may change the value are not used, nor pydantic's where the model does not validate assignments. Where a template is safe only by pydantic's
-  constraints, writes check them again, as pydantic does not check what `model_copy(update=...)` and `model_construct()` put into an instance.
+  lengths and bounds, writes run pydantic's own validators of those fields, as pydantic does not check what `model_copy(update=...)` and `model_construct()` put into an instance.
+* **Pydantic's `pattern` does not count.** It is of the syntax of Rust's regular expressions, which differs from Python's, so a second reading of it could accept a key that is not safe, or run
+  a user's value through a pattern in exponential time that pydantic matches in linear time. Such a template needs a separator, a fixed length or `allow_ambiguous=True`.
 * **What is compared is the text of each value.** `{created_at:%Y-%m}` gives all times of a month one text, which is its purpose, and is no fault of the template.
 * **Table keys, keys of indexes and `unique` values are checked**, each by itself. In an index, a query for one tenant would return items of another; two unique values with one text would share a guard, so that
   one item keeps the other out. A partition key is checked although a sort key may tell the items apart: a query reads the partition.

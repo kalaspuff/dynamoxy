@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
-from dynamoxy._ambiguity import collision
+from dynamoxy._ambiguity import Collision, collision
 from dynamoxy._declarations import check_effects
 from dynamoxy._keyparsing import KeyFormError, KeyParser, reader, refusal
 from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
@@ -1359,7 +1359,9 @@ class ModelSchema:
             if template is None or template.allow_ambiguous:
                 continue
             found = collision(template, self.fields)
-            if found is None or self._hold_to_limits(template):
+            if found is not None:
+                found = self._held_to_limits(template, found)
+            if found is None:
                 continue
             example = ""
             if found.text is not None:
@@ -1377,22 +1379,32 @@ class ModelSchema:
                 f"keep it with template={keep!r}, and make sure in your code that no two items get one key"
             )
 
-    def _hold_to_limits(self, template: KeyTemplate) -> bool:
-        """Whether the constraints that pydantic checks tell the values of ``template`` apart: writes check them then.
+    def _held_to_limits(self, template: KeyTemplate, found: Collision) -> Collision | None:
+        """What is left of ``found`` with the constraints that pydantic checks (``None``: nothing).
 
-        Pydantic does not check what ``model_copy(update=...)`` and ``model_construct()`` put into an instance.
+        If they tell the values apart, writes run pydantic's validators of the fields that it takes: pydantic itself
+        does not check what ``model_copy(update=...)`` and ``model_construct()`` put into an instance.
         """
-        limits = {
-            name: limit()
-            for name in template.fields
-            if (limit := getattr(self.fields[name].outside_validator, "limits", None)) is not None
+        held = {
+            name: dataclasses.replace(self.fields[name], constraints=limits(), validators=())
+            for name in dict.fromkeys(template.fields)
+            if (limits := getattr(self.fields[name].outside_validator, "limits", None)) is not None
         }
-        held = {name: dataclasses.replace(self.fields[name], constraints=limit) for name, limit in limits.items()}
-        if not held or collision(template, {**self.fields, **held}) is not None:
-            return False
-        for name, limit in limits.items():
-            self.fields[name].constraints = limit
-        return True
+        if not held:
+            return found
+        left = collision(template, {**self.fields, **held})
+        if left is not None:
+            return left
+        for name in tuple(held):
+            fewer = {other: spec for other, spec in held.items() if other != name}
+            if collision(template, {**self.fields, **fewer}) is None:
+                held = fewer  # the key does not need this one
+        for name in held:
+            # Pydantic's own check, whole: these constraints are only what the text of a key depends on.
+            spec = self.fields[name]
+            if spec.outside_validator is not None and spec.outside_validator not in spec.validators:
+                spec.validators = (*spec.validators, spec.outside_validator)
+        return None
 
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""

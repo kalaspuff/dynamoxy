@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import re
 import types
 import typing
 import warnings
@@ -49,6 +48,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
 from pydantic_core import PydanticUndefined, SchemaValidator
 
+from dynamoxy._ambiguity import UNREAD
 from dynamoxy._declarations import check_pydantic_markers
 from dynamoxy._utils import MISSING
 from dynamoxy.attributes import (
@@ -590,7 +590,8 @@ class _FieldValidator:
     def limits(self) -> Constraints:
         """The constraints that pydantic checks of every value of the field, where they are all that it does.
 
-        None when a validator or a setting may change the value after them, or assignments are not validated.
+        None when a validator or a setting may change the value after them, or assignments are not validated. Not
+        the ``pattern``: it is of Rust's syntax, which nothing here reads.
         """
         none = Constraints()
         try:
@@ -607,23 +608,14 @@ class _FieldValidator:
         given = {key: value for key, value in schema.items() if key in _LIMITS and value is not None}
         if schema["type"] not in ("str", "int", "float", "decimal") or schema.keys() - given.keys() - _NO_CHANGE:
             return none
-        pattern = given.pop("pattern", None)
-        # Pydantic searches for the pattern, with the syntax of Rust's regex: nested classes differ from Python's.
-        if isinstance(pattern, str) and config.get("regex_engine", "rust-regex") == "rust-regex":
-            whole = _WHOLE_PATTERN.fullmatch(pattern)
-            if whole is not None and _REPEATED_TWICE.search(pattern) is None:
-                given["pattern"] = whole[1]
+        if "pattern" in given:
+            given["pattern"] = UNREAD
         return Constraints(**given)
 
 
 _LIMITS = frozenset({"min_length", "max_length", "pattern", "ge", "gt", "le", "lt"})
 #: Keys of a core schema that change no value.
 _NO_CHANGE = frozenset({"type", "strict", "metadata", "ref", "serialization", "max_digits", "decimal_places"})
-#: ``^...$`` of what Rust's syntax and Python's read alike: no alternatives, no class within a class, few escapes.
-#: Each character fits one branch, so that no pattern makes it backtrack.
-_WHOLE_PATTERN = re.compile(r"\^((?:\\[dDwW.\-+]|\[\^?(?:[^\]\[\\&~^-]|-(?!-)|\\[dDwW.\-])+\]|[^\\\[\]|^$])*)\$")
-#: ``a?+``: any number of ``a`` in Rust's syntax, at most one in Python's.
-_REPEATED_TWICE = re.compile(r"[*+?}]\+")
 
 
 def _unchanged(value: Any) -> Any:

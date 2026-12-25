@@ -46,8 +46,10 @@ if TYPE_CHECKING:
 
     from dynamoxy.schema import Constraints, FieldSpec, KeyTemplate
 
-__all__ = ["Collision", "collision", "punctuation"]
+__all__ = ["UNREAD", "Collision", "collision", "punctuation"]
 
+#: A pattern that counts as any text, and keeps examples out of messages, which might not match the real one.
+UNREAD = "(?i)"
 #: Characters an example is made of, the first ones first.
 _SHOWN = string.digits[1:] + "0" + string.ascii_letters + string.punctuation + " "
 #: Texts longer than this count as of any length, unless all have the same length.

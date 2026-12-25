@@ -21,6 +21,7 @@ from hypothesis import strategies as st
 import dynamoxy
 from dynamoxy import Attr, GlobalIndex, KeyTemplate, LocalIndex, Model, PydanticModel, field, partition_key, sort_key
 from dynamoxy._ambiguity import _Language, _of_pattern, _texts, collision
+from dynamoxy._patching import _checked
 from dynamoxy.codecs import Codec, DateTimeCodec, UseCodec
 from dynamoxy.schema import schema_of
 
@@ -263,58 +264,82 @@ def test_a_base_class_is_checked_once_it_has_a_table() -> None:
 # ---- pydantic ---------------------------------------------------------------------------------
 
 
-def test_pydantic_constraints_count_where_pydantic_holds_values_to_them() -> None:
-    class Dated(PydanticModel, table="ambiguous-keys"):
-        pk: Annotated[str, dynamoxy.PartitionKey(template="{year}{month:02d}{code}U{name}")] = ""
-        year: Annotated[int, pydantic.Field(ge=1000, le=9999)]
-        month: Annotated[int, pydantic.Field(ge=1, le=12)]
-        code: Annotated[str, pydantic.Field(pattern=r"^[a-z]{2}-(?:\d+)$")]
-        name: str
+def pydantic_model(template: str, **fields: Any) -> Any:  # a type[PydanticModel] whose fields no checker sees
+    config = pydantic.ConfigDict(**fields.pop("config", {}))
+    annotations = {"pk": Annotated[str, dynamoxy.PartitionKey(template=template)], **fields}
+    namespace = {"__module__": __name__, "__annotations__": annotations, "pk": "", "model_config": config}
+    model = type(PydanticModel)("Row", (PydanticModel,), namespace, table="ambiguous-keys")
+    schema_of(model)
+    return model
 
-    assert schema_of(Dated)
 
-    def refused(of: Any, **config: Any) -> None:
-        namespace = {
-            "__module__": __name__,
-            "__annotations__": {"pk": Annotated[str, dynamoxy.PartitionKey(template="{a}U{b}")], "a": of, "b": str},
-            "pk": "",
-            "model_config": pydantic.ConfigDict(**config),
-        }
+def test_lengths_and_bounds_count_where_pydantic_holds_values_to_them() -> None:
+    month = Annotated[int, pydantic.Field(ge=1, le=12)]
+    code = Annotated[str, pydantic.Field(min_length=2, max_length=2)]
+    assert pydantic_model("{year}{month:02d}{code}{name}", year=Literal[2025, 2026], month=month, code=code, name=str)
+    for of, config in (
+        (str, {}),
+        (code, {"validate_assignment": False}),
+        (code, {"str_to_upper": True}),  # "ß" becomes "SS"
+        (Annotated[code, pydantic.AfterValidator(lambda value: f"{value}{value}")], {}),
+    ):
         with pytest.raises(TypeError, match=r"Row\.pk: .* the same key"):
-            schema_of(type(PydanticModel)("Row", (PydanticModel,), namespace, table="ambiguous-keys"))
+            pydantic_model("{a}{b}", a=of, b=str, config=config)
 
+
+def test_a_pattern_of_pydantic_does_not_count() -> None:
+    """It is of Rust's syntax, and matches in linear time: Python's re never sees it, nor a value for it."""
     digits = Annotated[str, pydantic.Field(pattern="^[0-9]+$")]
-    refused(str)
-    refused(Annotated[str, pydantic.Field(pattern="[0-9]+")])  # found anywhere in the text
-    refused(Annotated[str, pydantic.Field(pattern="^[0-9]+|[a-z]+$")])
-    refused(Annotated[str, pydantic.Field(pattern="^(?:[0-9]{2}?+U?+)$")])  # two repeats are one in Python only
-    refused(digits, validate_assignment=False)
-    refused(digits, str_to_upper=True)
-    refused(digits, regex_engine="python-re")  # whose $ is before a line break too
-    refused(Annotated[digits, pydantic.AfterValidator(lambda value: f"U{value}")])
+    # No example, as the pattern may not match it.
+    with pytest.raises(TypeError, match=r"can give two items the same key\. Put"):
+        pydantic_model("T{a}U{b}", a=digits, b=str)
+
+    code = Annotated[str, pydantic.Field(pattern="^[0-9]+$", min_length=4, max_length=4)]
+    slug = Annotated[str, pydantic.Field(pattern=r"^(?<first>\w+-?)+$")]
+    row = pydantic_model("{code}{slug}", code=code, slug=slug)
+    for text in ("a", "हिन्दी", "e\u0301"):
+        schema_of(row).validate(row(code="1234", slug=text))
+        assert row.key(row.code.eq("1234"), row.slug.eq(text)) == {"pk": f"1234{text}"}
+    started = time.perf_counter()
+    with pytest.raises(dynamoxy.ValidationError, match="slug"):
+        row.key(row.code.eq("1234"), row.slug.eq("a" * 5_000 + "!"))
+    assert time.perf_counter() - started < 5
 
 
 def test_writes_hold_pydantic_models_to_the_constraints_that_a_key_relies_on() -> None:
-    class Member(PydanticModel, table="ambiguous-keys"):
-        pk: Annotated[str, dynamoxy.PartitionKey(template="T{tenant}U{user}")] = ""
-        tenant: Annotated[str, pydantic.Field(pattern="^[0-9]+$")]
-        user: str
+    code = Annotated[str, pydantic.Field(min_length=2, max_length=2)]
+    name = Annotated[str, pydantic.Field(max_length=5)]
+    row = pydantic_model("{code}{name}", code=code, name=name)
+    first = row(code="ab", name="c")
+    schema_of(row).validate(first)
+    for other in (first.model_copy(update={"code": "a", "name": "bc"}), row.model_construct(code="a", name="bc")):
+        with pytest.raises(dynamoxy.ValidationError, match="code: String should have at least 2 characters"):
+            schema_of(row).validate(other)
+    # What the key does not need is left to pydantic, which was told not to check it.
+    schema_of(row).validate(row.model_construct(code="ab", name="longer than 5"))
+    separated = pydantic_model("{code}#{name}", code=code, name=name)
+    schema_of(separated).validate(separated.model_construct(code="a", name="bc"))
 
-    class Separated(PydanticModel, table="ambiguous-keys"):
-        pk: Annotated[str, dynamoxy.PartitionKey(template="T#{tenant}#{user}")] = ""
-        tenant: Annotated[str, pydantic.Field(pattern="^[0-9]+$")]
-        user: str
 
-    first = Member(tenant="1", user="2U3")
-    schema_of(Member).validate(first)
-    for other in (
-        first.model_copy(update={"tenant": "1U2", "user": "3"}),
-        Member.model_construct(tenant="1U2", user="3"),
-    ):
-        with pytest.raises(dynamoxy.ValidationError, match=r"tenant.*must match the pattern"):
-            schema_of(Member).validate(other)
-    # The key does not need it here: what pydantic was told not to check stays unchecked.
-    schema_of(Separated).validate(Separated.model_construct(tenant="x", user="3"))
+def test_two_keys_may_rely_on_the_constraints_of_one_field() -> None:
+    class Day(PydanticModel, table="ambiguous-keys"):
+        pk: Annotated[str, dynamoxy.PartitionKey(template="{name}{month:02d}")] = ""
+        month: Annotated[int, pydantic.Field(ge=1, le=12)]
+        name: str
+        by_name: Annotated[str, dynamoxy.Template("M{month:02d}{name}")] = ""
+        names = GlobalIndex(partition_key="by_name")
+
+    schema = schema_of(Day)
+    schema.validate(Day(month=3, name="a"))
+    with pytest.raises(dynamoxy.ValidationError, match="month: Input should be less than or equal to 12"):
+        schema.validate(Day.model_construct(month=123, name="a"))
+    assert _checked(schema, schema.fields["month"], "4") == 4  # pydantic converts what a patch gives, as before
+
+
+def test_an_error_knows_the_constraints_of_pydantic() -> None:
+    code = Annotated[str, pydantic.Field(min_length=2, max_length=2)]
+    with pytest.raises(TypeError, match=r"a='11', b='11', c='1' and of a='11', b='1', c='11'\. .* between b and c"):
+        pydantic_model("{a}{b}{c}", a=code, b=str, c=str)
 
 
 def test_flags_write_no_sign_unless_a_member_has_one() -> None:
@@ -616,13 +641,3 @@ def test_a_declaration_is_checked_in_no_time() -> None:
         except TypeError:
             continue
     assert time.perf_counter() - started < 10
-
-
-def test_a_long_pattern_of_pydantic_is_read_in_no_time() -> None:
-    from dynamoxy._pydantic import _WHOLE_PATTERN
-
-    started = time.perf_counter()
-    for repeated in ("?:(", "(?:", "[a-", "a-", r"\d", "[a]"):
-        assert _WHOLE_PATTERN.fullmatch("^(" + repeated * 5_000) is None
-    assert _WHOLE_PATTERN.fullmatch("^(?:[a-z0-9_-]{2})+$") is not None
-    assert time.perf_counter() - started < 5

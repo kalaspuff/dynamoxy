@@ -42,7 +42,7 @@ pk: Attr[str] = partition_key(template=dynamoxy.KeyTemplate("T{tenant_id}U{user_
 ```
 
 0.10.0 does not know `allow_ambiguous`: the change ships with the new version. Then make sure that no two items get one key. Often a constraint is enough, and
-the option is not needed: `tenant_id: Attr[str] = field(pattern="[0-9]+")` keeps the `U` out of the tenant. Use it only if all stored values fit it, as writes of others are refused.
+the option is not needed: `tenant_id: Attr[str] = field(pattern="[0-9]+")` keeps the `U` out of the tenant (pydantic's lengths and bounds count too, but not its `pattern`). Use it only if all stored values fit it, as writes of others are refused.
 
 **3. Or add a separator, where people choose the values.** `"T#{tenant_id}#U#{user_id}"` renders **other keys**: reads by key and queries no longer find the items stored
 under the old ones, which only scans return. Stop the writers while you move the items, and deploy the new template with the move:
