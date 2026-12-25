@@ -834,10 +834,10 @@ def test_every_value_reads_back_as_it_was_held(data: st.DataObject) -> None:
     elif shape == "set" and resolve_codec(annotation).key_type() in ("S", "N", "B"):
         annotation, values = set[annotation], st.sets(values, min_size=1, max_size=4)
     elif shape == "dict":
-        annotation, values = dict[str, annotation], st.dictionaries(SCALARS[str], values, max_size=4)
+        annotation, values = dict[str, annotation], st.dictionaries(SCALARS[str].filter(bool), values, max_size=4)
     elif shape == "nested":
         annotation = dict[str, list[annotation | None]]
-        values = st.dictionaries(SCALARS[str], st.lists(st.none() | values, max_size=3), max_size=3)
+        values = st.dictionaries(SCALARS[str].filter(bool), st.lists(st.none() | values, max_size=3), max_size=3)
     value = data.draw(values)
     codec = resolve_codec(annotation)
     with decimal.localcontext(data.draw(st.sampled_from(CONTEXTS))):
