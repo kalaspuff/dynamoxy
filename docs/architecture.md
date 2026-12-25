@@ -290,7 +290,7 @@ These are relied upon across layers; tests cover each of them.
    such models are refused.
 7. **Optimistic locking is checked on every write of a loaded versioned instance** (`save`,
    `update`, `delete`, in repositories and transactions alike). One loaded from an item that has
-   no version yet requires that it still has none (`Repository._version_check()`).
+   no version yet requires that it still has none (`Repository._no_version_yet()`).
 8. **Both backends behave the same.** The in-memory backend models DynamoDB's semantics, limits,
    error codes and capacity; integration tests run every scenario on both it and MiniStack
    (Python) and the Rust parity scenarios run on both (`tests/emulator.rs`).
