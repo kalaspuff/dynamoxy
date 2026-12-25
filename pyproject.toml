@@ -76,6 +76,8 @@ lint = [
     "pyright[nodejs]>=1.1.414",
     "ty>=1.4",
 ]
+# What builds the wheels of a release: release.yml and CI's wheel job install these by the hashes in uv.lock.
+release = ["maturin>=1.15,<2", "ziglang>=0.17,<0.18; sys_platform == 'linux'"]
 dev = [{ include-group = "test" }, { include-group = "lint" }, "maturin>=1.15,<2"]
 
 [tool.uv]

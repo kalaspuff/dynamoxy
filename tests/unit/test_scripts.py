@@ -7,10 +7,13 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -159,6 +162,80 @@ def test_first_release_dates_the_placeholder(tmp_path: Path) -> None:
     text = changelog.read_text()
     assert "## [0.1.0] - 2026-10-13\n" in text
     assert load("release_notes").section(text, "0.1.0") == "First release."
+
+
+def release_artifacts(root: Path, version: str) -> Path:
+    """The artifacts of the build jobs, as they are downloaded."""
+    for artifact, name in load("release_files").expected(version).items():
+        (root / artifact).mkdir(parents=True)
+        if name.endswith(".whl"):
+            with zipfile.ZipFile(root / artifact / name, "w") as wheel:
+                wheel.writestr("dynamoxy/__init__.py", "")
+        else:
+            tarfile.open(root / artifact / name, "w:gz").close()
+    return root
+
+
+def test_a_release_has_exactly_the_files_of_its_build_jobs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    release_files = load("release_files")
+    artifacts = release_artifacts(tmp_path / "artifacts", "0.10.0")
+    dist = tmp_path / "dist"
+    assert release_files.main(["0.10.0", str(artifacts), str(dist)]) == 0
+    assert {path.name for path in dist.iterdir()} == {  # those of 0.10.0 on PyPI
+        "dynamoxy-0.10.0-cp312-abi3-macosx_11_0_arm64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-macosx_11_0_x86_64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-musllinux_1_2_aarch64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-musllinux_1_2_x86_64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-win_amd64.whl",
+        "dynamoxy-0.10.0-cp312-abi3-win_arm64.whl",
+        "dynamoxy-0.10.0.tar.gz",
+    }
+    shutil.copytree(dist, artifacts / release_files.CHECKED)  # the job runs again
+    shutil.rmtree(artifacts / "wheel-aarch64-pc-windows-msvc")  # best effort
+    assert release_files.main(["0.10.0", str(artifacts), str(tmp_path / "without")]) == 0
+    assert "::warning::wheel-aarch64-pc-windows-msvc is missing" in capsys.readouterr().out
+    assert len(list((tmp_path / "without").iterdir())) == 8
+
+
+def test_a_release_with_other_files_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    release_files = load("release_files")
+    artifacts = release_artifacts(tmp_path / "artifacts", "0.10.0")
+    linux = artifacts / "wheel-x86_64-unknown-linux-gnu"
+    (linux / "dynamoxy-0.10.1-py3-none-any.whl").write_bytes(b"")
+    (artifacts / "wheel-extra").mkdir()
+    (artifacts / "sdist" / "dynamoxy-0.10.0.tar.gz").write_bytes(b"no archive")
+    shutil.rmtree(artifacts / "wheel-aarch64-apple-darwin")
+    windows = artifacts / "wheel-x86_64-pc-windows-msvc"
+    next(windows.iterdir()).rename(windows / "dynamoxy-0.9.0-cp312-abi3-win_amd64.whl")
+    assert release_files.main(["0.10.0", str(artifacts), str(tmp_path / "dist")]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "::error::unexpected artifact wheel-extra",
+        "::error::unexpected file wheel-x86_64-unknown-linux-gnu/dynamoxy-0.10.1-py3-none-any.whl",
+        "::error::no artifact wheel-aarch64-apple-darwin",
+        "::error::unexpected file wheel-x86_64-pc-windows-msvc/dynamoxy-0.9.0-cp312-abi3-win_amd64.whl",
+        "::error::wheel-x86_64-pc-windows-msvc lacks dynamoxy-0.10.0-cp312-abi3-win_amd64.whl",
+        "::error::sdist/dynamoxy-0.10.0.tar.gz is no archive",
+    ]
+    assert not (tmp_path / "dist").exists()
+
+
+def test_the_release_workflow_builds_the_files_expected_with_pinned_tools() -> None:
+    workflow = (SCRIPTS.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    built = set(re.findall(r"\b(?:x86_64|aarch64)-(?:unknown-linux|apple|pc-windows)-[a-z]+\b", workflow))
+    assert {f"wheel-{target}" for target in built} == set(load("release_files").WHEELS)
+    assert re.search(r'^  RUSTUP_TOOLCHAIN: "1\.[0-9]+\.[0-9]+"$', workflow, re.MULTILINE)
+    assert workflow.count("dtolnay/rust-toolchain@") == workflow.count("toolchain: ${{ env.RUSTUP_TOOLCHAIN }}")
+    assert workflow.count("astral-sh/setup-uv@") == workflow.count("require-checksums: true")
+    assert "uvx" not in workflow
+    # A job that is run again replaces what it uploaded before.
+    assert f"name: {load('release_files').CHECKED}\n" in workflow
+    for artifact in ("sdist", load("release_files").CHECKED):
+        assert re.search(rf"name: {artifact}\n(?: {{10}}.*\n)*? {{10}}overwrite: true", workflow)
+    # No job may both sign and write, and those that do either run nothing that was built.
+    for job in re.split(r"^  (?=[a-z-]+:$)", workflow.partition("\njobs:\n")[2], flags=re.MULTILINE):
+        assert not ("id-token: write" in job and "contents: write" in job)
 
 
 def test_cargo_bump(tmp_path: Path) -> None:
