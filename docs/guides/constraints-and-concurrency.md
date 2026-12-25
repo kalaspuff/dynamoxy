@@ -75,7 +75,8 @@ If the owner holds the same value, change or delete the owner first: its writes 
 once its value is gone the other item's writes do too (until then they are refused the same way,
 since each of them would remove the owner's guard). If the owner is gone or
 holds another value (deleted by another tool, or expired by TTL, which leaves its guards), the
-guard is stale: `repair_unique()` deletes it (see below), and the write succeeds.
+guard is stale: `repair_unique()` deletes it, or gives it to the one item with the value (see below), and the write succeeds.
+When several items hold the value, delete the guard first, with `table.delete()` of its key.
 
 **Verifying and repairing guards.** `verify_unique()` compares a model's items with its guard
 items in one consistent scan of the table, and `repair_unique()` fixes what it can:
@@ -220,16 +221,16 @@ assert await users.scan(consistent=True).all() == []
   guard (see above). An error of your `before_delete` hook: the hook kept the item. `.error` of the report itself is set
   when the call stopped early, for a reason that all items share; the items it did not try have the error `None`.
 - **Making the same call again is safe**, also after an unknown outcome, a cancellation or a crash: keys whose item is gone
-  count as deleted, and so do the instances that the first call deleted. An instance with a `version()` that **another** call deleted is reported
-  with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
+  count as deleted, and so do the instances that a first call which raised had deleted. An instance with a `version()` that another call deleted, or a
+  first call that returned, is reported with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
   whose `.error` is a `ConditionalCheckFailedError` with `.item` `None`. An item whose outcome is unknown is
   reported with `WriteOutcomeUnknownError`, never as deleted; the same call again tells. `.retryable` says whether
   that can delete more.
 - `before_delete` and `after_delete` hooks run for each instance, as for `delete()`. An `after_delete` hook that fails does not stop
   the others: its error is raised at the end. Items are not decoded, and keys have no instance and run no hooks.
 - Up to 4 transactions run at once (`concurrency=`). Sustained throttling ends the call after at most 60 of the 500 tokens of
-  the client's retry budget, so that other calls can still retry.
-- It costs what one `delete()` each costs in write units, in fewer requests: 1,000 items with one unique value take 20 requests rather
+  the client's retry budget (more with a higher `concurrency=`), so that other calls can still retry.
+- It costs what one `delete()` each costs in write units (twice that without unique values), in fewer requests: 1,000 items with one unique value take 20 requests rather
   than 1,000, and 4,000 write units either way. Keys and instances that were not loaded are read first (100 in a request). A refused
   transaction uses its write units too, and costs one more request.
 
@@ -349,7 +350,7 @@ transaction planned again sends the same request (see [Transactions](transaction
 
 ## Conditions as business rules
 
-Any write takes `condition=`. Typical rules:
+Every write of one item takes `condition=`. Typical rules:
 
 <!-- example: setup
 class Account(dynamoxy.Model, table="accounts"):
@@ -404,7 +405,7 @@ another read.
 A `put()` of a new instance replaces the stored item whole, its immutable values included: use
 `create()` for an item that must not exist yet.
 Keys are always immutable, and so are the fields a key template uses: `update()` actions on
-them raise `ValueError`, and so does every write through a loaded instance whose key changed.
+them raise `ValueError`, and so does every write but `create()` through a loaded instance whose key changed.
 
 ## Idempotency
 
