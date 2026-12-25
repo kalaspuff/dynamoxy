@@ -277,6 +277,7 @@ class _Basis:
         "actions",
         "at",
         "base",
+        "beside",
         "called",
         "checked",
         "fell",
@@ -322,6 +323,8 @@ class _Basis:
         self.item: dict[str, Any] | None = None
         #: What the instance of a put held, in the fields that the ``before_save`` hooks of its call changed.
         self.called: dict[str, Any] | None = None
+        #: What it held beside its fields before those hooks ran (:func:`_beside`).
+        self.beside: tuple[dict[str, Any], dict[str, Any]] | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
@@ -396,15 +399,42 @@ class _View(NamedTuple):
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
 
 
-def _share_attributes(schema: ModelSchema, instance: Any, seen: Any) -> None:
-    """Gives ``seen`` the attributes of ``instance`` that are no fields, which a ``before_save`` hook may look for."""
-    model = type(instance)
-    for name, value in vars(instance).items():
-        if name not in schema.fields and not isinstance(getattr(model, name, None), functools.cached_property):
-            vars(seen).setdefault(name, value)
-    private = getattr(instance, "__pydantic_private__", None)
-    if private:
-        object.__setattr__(seen, "__pydantic_private__", dict(private))
+def _beside(schema: ModelSchema, instance: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What ``instance`` holds that is no field: its attributes, and pydantic's private ones. Hooks may use them."""
+    model, state = type(instance), schema.state(instance)
+    attributes = {
+        name: value
+        for name, value in vars(instance).items()
+        if name not in schema.fields
+        and (value is None or value is not state)
+        and not isinstance(getattr(model, name, None), functools.cached_property)
+    }
+    return attributes, dict(getattr(instance, "__pydantic_private__", None) or {})
+
+
+def _share_beside(
+    held: tuple[dict[str, Any], dict[str, Any]], read: tuple[dict[str, Any], dict[str, Any]] | None, seen: Any
+) -> None:
+    """Gives ``seen`` what an instance ``held`` beside its fields when it was called (:func:`_beside`).
+
+    Not what its item gives by itself (``read``): an ``after_load`` hook gave ``seen`` that of its own item.
+    """
+    private: dict[str, Any] | None = getattr(seen, "__pydantic_private__", None)
+    if private is None:
+        private = {}
+        if held[1]:
+            object.__setattr__(seen, "__pydantic_private__", private)
+    for now, then, into in zip(held, read or ({}, {}), (vars(seen), private), strict=True):
+        for name, value in now.items():
+            if name not in into or name not in then or not _is_equal(value, then[name]):
+                into[name] = value
+
+
+def _is_equal(one: Any, other: Any) -> bool:
+    try:
+        return one is other or bool(one == other)
+    except Exception:  # noqa: BLE001 - objects of any kind
+        return False
 
 
 def _repeat_guard(write_id: str) -> Condition:
@@ -2392,6 +2422,7 @@ class Repository[M]:
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
         called: dict[str, Any] = {}
+        beside: tuple[dict[str, Any], dict[str, Any]] | None = None
         # Before any await but that of the first hooks: with the values it stores. Planned again, it stores these all
         # the same.
         basis = planned.basis if planned is not None else None
@@ -2404,14 +2435,14 @@ class Repository[M]:
             if view is not None:
                 await hooks.run("before_save", source, self._context(operation or mode))
             elif hooks.has("before_save", type(instance)):
-                held = self._held(instance)
+                held, beside = self._held(instance), _beside(schema, instance)
                 called = await self._run_before_save(instance, mode)
                 self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
         if basis is None:
             basis = _Basis(state)
         if basis.item is None:
-            basis.item, basis.called = prepared[0], called
+            basis.item, basis.called, basis.beside = prepared[0], called, beside
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
@@ -2946,8 +2977,12 @@ class Repository[M]:
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
-        if first is not None and first.basis is not None and first.basis.called is not None:
-            _share_attributes(schema, instance, seen)
+        if first is not None and first.basis is not None and (beside := first.basis.beside) is not None:
+            state, read = schema.state(instance), None
+            if state is not None and state.last is not None and any(beside):
+                with contextlib.suppress(Exception):  # a hook of the application's
+                    read = _beside(schema, self._load(dict(state.last)))
+            _share_beside(beside, read, seen)
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
         return _View(seen, (earlier, *(view.found if view is not None else ())), held)
 

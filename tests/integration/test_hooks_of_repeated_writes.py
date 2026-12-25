@@ -346,3 +346,61 @@ async def test_a_value_that_cannot_be_stored_does_not_fail_the_update_of_another
     assert (row.count, row.times[-1]) == (1, "x")
     with pytest.raises(dynamoxy.ValidationError, match="times"):
         dynamoxy.changes(row)
+
+
+class Vault(dynamoxy.Model, table="vaults"):
+    """Its hooks open a stored value into an attribute that is no field, and seal that again."""
+
+    row_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    sealed: dynamoxy.Attr[str] = dynamoxy.field(default="")
+    count: dynamoxy.Attr[int] = dynamoxy.field(default=0)
+
+    @dynamoxy.after_load
+    def open(self) -> None:
+        vars(self)["secret"] = self.sealed.removeprefix("sealed:")
+
+    @dynamoxy.before_save
+    def seal(self) -> None:
+        self.sealed = f"sealed:{vars(self).pop('secret')}"
+
+
+class PydanticVault(dynamoxy.PydanticModel, table="pydantic-vaults"):
+    row_id: Annotated[str, dynamoxy.PartitionKey()]
+    sealed: str = ""
+    count: int = 0
+    _secret: str = ""
+
+    @dynamoxy.after_load
+    def open(self) -> None:
+        self._secret = self.sealed.removeprefix("sealed:")
+
+    @dynamoxy.before_save
+    def seal(self) -> None:
+        self.sealed, self._secret = f"sealed:{self._secret}", ""
+
+
+@pytest.mark.parametrize("model", [Vault, PydanticVault])
+@pytest.mark.parametrize("cut", ["of another field", "of the sealed value"])
+@pytest.mark.parametrize("assigned", [True, False])
+async def test_the_hooks_see_an_attribute_as_it_was_assigned(
+    client: dynamoxy.Client, model: Any, cut: str, assigned: bool
+) -> None:
+    """It was sealed as loaded, and the ``save()`` lost what was assigned: a hook made it part of a field."""
+    await client.create_tables(model)
+    rows = client.model(model)
+    name = "secret" if model is Vault else "_secret"
+    first = model(row_id="1")
+    (vars(first) if model is Vault else first.__pydantic_private__)[name] = "old"
+    await rows.create(first)
+    row = await rows.get_or_raise(model.row_id.eq("1"), consistent=True)
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await rows.update(row, model.count.add(1) if cut == "of another field" else model.sealed.set("sealed:cut"))
+    remove()
+    if assigned:
+        (vars(row) if model is Vault else row.__pydantic_private__)[name] = "new"
+    await rows.save(row)
+    stored = await rows.table.get({"row_id": "1"}, consistent=True)
+    assert stored is not None
+    expected = "new" if assigned else ("old" if cut == "of another field" else "cut")
+    assert (stored["sealed"], stored["count"]) == (f"sealed:{expected}", int(cut == "of another field"))
