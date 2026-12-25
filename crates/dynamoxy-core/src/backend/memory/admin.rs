@@ -835,6 +835,13 @@ fn restore(
     }
     if let Some(mode) = overrides.billing_mode {
         table.billing_mode = mode;
+        if mode == BillingMode::PayPerRequest {
+            // As for `update_table`: an on-demand table has no capacity, nor have its indexes.
+            table.provisioned_throughput = None;
+            for index in &mut table.indexes {
+                index.provisioned_throughput = None;
+            }
+        }
     }
     if overrides.provisioned_throughput.is_some() {
         table.provisioned_throughput = overrides.provisioned_throughput;

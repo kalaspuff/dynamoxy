@@ -121,6 +121,15 @@ under the old ones, which only scans return. Stop the writers while you move the
 - `client.collection(...).query(..., index=...)` and `.scan(index=...)` with an index that none of the models declares raise `ValueError` with the indexes there are. The scan was sent to DynamoDB, and the
   query failed with an error about the partition key.
 - `streams.changes(event, user)` with an instance instead of a model class says so. It raised `TypeError` about an unhashable dict key.
+- **The in-memory backend refuses PartiQL that DynamoDB refuses**, where a test passed and the statement failed in production: a reserved word in a path
+  without quotes (`m.date`, `m.count`, `m.value`; write `m."date"`), a comma with nothing after it (`[1,]`, `IN ('a',)`), `REMOVE a, b`, which needs a `REMOVE` for each
+  path, more than 100 values in an `IN`, `= MISSING`, a word of the statement as an operand (`WHERE pk = ORDER`), and an item's keys in double quotes or empty.
+- The in-memory backend takes `if_not_exists()` and `list_append()` as operands of each other and of `+` and `-` in PartiQL, as DynamoDB does: it refused `SET n = if_not_exists(n, 0) + 1`.
+- A PartiQL statement may end in a semicolon. The in-memory backend refused it, and on DynamoDB an `UPDATE` with one was not sent again after a lost
+  answer: it raised `WriteOutcomeUnknownError`, although it could be repeated.
+- `ExecuteTransaction` with an empty `client_request_token` is refused by the in-memory backend, as `TransactWriteItems` is. It took it for a token like any other.
+- A provisioned table that is restored as on-demand (`restore_backup()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
+- An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 ### Performance
 

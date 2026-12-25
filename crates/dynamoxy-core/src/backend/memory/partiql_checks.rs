@@ -111,8 +111,8 @@ pub(super) fn check_update_operands(update: &UpdateExpression) -> Result<()> {
                 "Incorrect operand type for operator or function; operator or function: {operator}, operand type: {}",
                 value.value_type().as_str()
             ))),
-            UpdateOperand::IfNotExists(_, fallback) => check(fallback, operator, takes),
             UpdateOperand::ListAppend(first, second) => {
+                check(&UpdateOperand::Value(AttributeValue::L(Vec::new())), operator, takes)?;
                 let list = |value: &AttributeValue| matches!(value, AttributeValue::L(_));
                 check(first, "list_append", list)?;
                 check(second, "list_append", list)

@@ -799,6 +799,16 @@ async def partiql_rules(probe: Probe) -> None:
     await ask("token_same_statement", f"SELECT * FROM {here} WHERE pk = 'a'", next_token=token)
     await ask("token_other_limit", f"SELECT * FROM {here} WHERE pk = 'a'", next_token=token, limit=2)
     await ask("token_other_statement", f"SELECT * FROM {here} WHERE pk = 'b'", next_token=token)
+    # Reserved words that are no component of a path (after a dot DynamoDB refuses each).
+    for word in ("size", "value", "group", "date", "count"):
+        await ask(f"reserved_{word}_selected", f"SELECT {word} FROM {here} WHERE pk = 'a'")
+        await ask(f"reserved_{word}_compared", f"SELECT * FROM {here} WHERE pk = 'a' AND {word} = 1")
+        await ask(f"reserved_{word}_set", f"UPDATE {here} SET {word} = 1 WHERE pk = 'a' AND sk = '1'")
+    await ask("in_none", f"SELECT * FROM {here} WHERE pk = 'a' AND n IN []")
+    many = ", ".join(f"'k{number}'" for number in range(51))
+    await ask("in_51_partitions", f"SELECT * FROM {here} WHERE pk IN [{many}]")
+    await ask("insert_key_twice", f"INSERT INTO {here} VALUE {{'pk': 'i2', 'sk': '1', 'n': 1, 'n': 2}}")
+    await ask("insert_key_twice_stored", f"SELECT * FROM {here} WHERE pk = 'i2' AND n = 2")
 
     # Item collections of deletes of missing items, of condition checks, and of several writes of one collection.
     def collections(output: Any) -> Any:

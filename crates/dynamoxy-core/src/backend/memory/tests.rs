@@ -1319,6 +1319,32 @@ async fn a_restored_table_becomes_active_with_its_indexes_when_reads_are_tried_u
 }
 
 #[tokio::test]
+async fn a_provisioned_table_restored_as_on_demand_has_no_capacity() {
+    let backend = MemoryBackend::default();
+    let capacity = Some(ProvisionedThroughput { read_capacity_units: 5, write_capacity_units: 5 });
+    let mut input = table_input("items");
+    input.billing_mode = BillingMode::Provisioned;
+    input.provisioned_throughput = capacity;
+    input.global_secondary_indexes[0].provisioned_throughput = capacity;
+    backend.create_table_active(input, None).unwrap();
+    let backup = backend.create_backup("items", "provisioned").await.unwrap();
+    let restore = |target: &str, billing_mode| RestoreTableFromBackupInput {
+        target_table_name: target.into(),
+        backup_arn: backup.backup_arn.clone(),
+        overrides: RestoreOverrides { billing_mode, ..RestoreOverrides::default() },
+    };
+    let of = |description: &TableDescription| {
+        let index = description.global_secondary_indexes[0].provisioned_throughput;
+        (description.billing_mode, description.provisioned_throughput, index)
+    };
+    let same = backend.restore_table_from_backup(restore("same", None)).await.unwrap();
+    assert_eq!(of(&same), (BillingMode::Provisioned, capacity, capacity));
+    let on_demand =
+        backend.restore_table_from_backup(restore("on-demand", Some(BillingMode::PayPerRequest))).await.unwrap();
+    assert_eq!(of(&on_demand), (BillingMode::PayPerRequest, None, None));
+}
+
+#[tokio::test]
 async fn global_indexes_have_capacity_on_provisioned_tables_only() {
     // Measured against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity).
     let backend = backend_with_table().await;
@@ -2385,9 +2411,9 @@ async fn queries_and_scans_match_a_reference_model() {
         };
         let statement = match named.as_slice() {
             [] => format!("SELECT * FROM {target}"),
-            [value] => format!("SELECT * FROM {target} WHERE {partition_name} = '{value}'"),
+            [value] => format!("SELECT * FROM {target} WHERE \"{partition_name}\" = '{value}'"),
             values => format!(
-                "SELECT * FROM {target} WHERE {partition_name} IN [{}]",
+                "SELECT * FROM {target} WHERE \"{partition_name}\" IN [{}]",
                 values.iter().map(|value| format!("'{value}'")).collect::<Vec<_>>().join(", ")
             ),
         };

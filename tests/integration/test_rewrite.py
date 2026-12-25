@@ -1182,27 +1182,28 @@ async def test_a_cursor_of_many_segments_and_long_keys_continues(notes: Reposito
     # A page's cursor is refused when it is longer than any key needs; a rewrite's holds one for each segment.
     keys = {f"{hashlib.sha256(str(number).encode()).hexdigest()}{'k' * 900}" for number in range(300)}
     await notes.batch_put([Note(note_id=key) for key in keys])
-    first = [await notes.scan(consistent=True).segment(index, 100).first() for index in range(100)]
-    first_keys = {note.note_id for note in first if note is not None}
-    enough = asyncio.Event()
     cursors: list[str] = []
+    begun: list[str] = []
+    together, stopped = asyncio.Event(), asyncio.Event()
 
-    async def hold(note: Note) -> Note | None:
-        # However the segments are scheduled: none goes past its first page until enough of them have a cursor.
-        if note.note_id not in first_keys:
-            async with asyncio.timeout(60):
-                await enough.wait()
+    async def transform(note: Note) -> Note | None:
+        # 80 segments have read their first item before any goes on, and none begins another: on a
+        # slow machine some would be done before others began, and the cursor would never be long.
+        begun.append(note.note_id)
+        if len(begun) == 80:
+            together.set()
+        await (together if len(begun) <= 80 else stopped).wait()
         return raise_level(note)
 
     def stop(progress: dynamoxy.RewriteResult) -> None:
         assert progress.cursor is not None
         if len(progress.cursor) > dynamoxy.query.MAX_CURSOR_LENGTH:  # enough segments are at a key of theirs
             cursors.append(progress.cursor)
-            enough.set()
+            stopped.set()  # the other segments finish their item
             raise RuntimeError("the deploy ends the run")
 
     with pytest.raises(RuntimeError, match="the deploy ends"):
-        await notes.rewrite(hold, segments=100, page_size=1, on_progress=stop)
+        await notes.rewrite(transform, segments=100, page_size=1, on_progress=stop)
     assert (await notes.rewrite(raise_level, after=cursors[0])).cursor is None
     assert {item["level"] for item in (await stored(notes)).values()} == {1}
 

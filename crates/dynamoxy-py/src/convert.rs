@@ -365,7 +365,8 @@ pub fn py_to_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Item> {
     if let Ok(dict) = value.cast::<PyDict>() {
         return dict_to_item(dict, &ValuePath::Item(""), 1);
     }
-    match to_av(value, &ValuePath::Item(what), 1)? {
+    // The item is no level of its own: its attributes are 1 level deep, as a dict's are above.
+    match to_av(value, &ValuePath::Item(what), 0)? {
         AttributeValue::M(item) => Ok(item),
         _ => Err(ValidationError::new_err(format!(
             "{what} must be a dict of attribute values, got {}",
@@ -1089,7 +1090,7 @@ pub fn py_item_to_wire<'py>(value: &Bound<'py, PyAny>, base64_binary: bool) -> P
     }
     // Other mappings in their order; members are named `item.<name>` in errors, as py_to_item names them.
     if let Some(dict) = convert.other_mapping(value)? {
-        return convert.python_dict(&dict, &ValuePath::Item("item"), 2);
+        return convert.python_dict(&dict, &ValuePath::Item("item"), 1);
     }
     convert.item(&py_to_item(value, "item")?)
 }
