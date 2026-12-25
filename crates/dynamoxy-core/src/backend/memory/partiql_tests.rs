@@ -1209,6 +1209,13 @@ async fn a_page_costs_the_reads_it_made() {
         // A key that is not there costs its read with the page that comes to it.
         ("WHERE pk = 'a' AND sk IN ['0', '1', '2', '9']", 1, vec![("a1", 1.0), ("a2", 0.5), ("", 0.5)]),
         ("WHERE pk = 'a' AND sk IN ['1', '2']  ORDER BY sk DESC", 1, vec![("a2", 0.5), ("a1", 0.5), ("", 0.5)]),
+        // The key a range starts after is read before the range, and after it in descending order.
+        ("WHERE pk = 'a' AND (sk > '1' OR sk = '1')", 1, vec![("a1", 0.5), ("a2", 0.5), ("a3", 0.5), ("", 0.5)]),
+        (
+            "WHERE pk = 'a' AND (sk = '1' OR sk > '1') ORDER BY pk, sk DESC",
+            1,
+            vec![("a3", 0.5), ("a2", 0.5), ("a1", 1.0), ("", 0.5)],
+        ),
         ("WHERE pk IN ['b', 'a']", 2, vec![("a1 a2", 0.5), ("a3 b1", 1.0), ("b2", 0.5)]),
         ("WHERE pk IN ['b', 'a'] ORDER BY pk DESC", 4, vec![("b2 b1 a3 a2", 1.0), ("a1", 0.5)]),
     ] {
@@ -1274,6 +1281,25 @@ async fn a_token_belongs_to_its_statement_and_parameters() {
     assert_eq!(select([s("b"), set(["x", "y"])], token).await, Err(mismatch.clone()));
     let token = select([s("a"), bytes(1)], None).await.unwrap().next_token;
     assert_eq!(select([s("a"), bytes(2)], token).await, Err(mismatch));
+}
+
+#[tokio::test]
+async fn partition_key_values_of_several_types_are_sorted() {
+    // Two conditions on the sort key leave the types unchecked, and a sort panics when it is given an
+    // order that contradicts itself (a text equal to every number).
+    let backend = backend_of_the_probe(BillingMode::PayPerRequest, None).await;
+    for seed in 0..100 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut values: Vec<AttributeValue> =
+            (0..25).flat_map(|index| [n(index), s(&format!("k{index}"))]).chain([s("a")]).skip(1).collect();
+        rng.shuffle(&mut values);
+        let either = vec!["pk = ?"; values.len()].join(" OR ");
+        let within = vec!["?"; values.len()].join(", ");
+        for named in [format!("({either})"), format!("pk IN [{within}]")] {
+            let statement = format!("SELECT sk FROM keys WHERE {named} AND sk > '1' AND sk < '3'");
+            assert_eq!(run(&backend, &statement, values.clone()).await.unwrap(), [item([("sk", s("2"))])]);
+        }
+    }
 }
 
 #[tokio::test]

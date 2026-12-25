@@ -254,6 +254,12 @@ impl Branch {
     }
 }
 
+/// The order of key values: those of one type as DynamoDB orders keys, and of several types (a
+/// clause may give a key any) by type, since a sort needs an order of all of them.
+fn by_value(left: &AttributeValue, right: &AttributeValue) -> Ordering {
+    left.cmp_scalar(right).unwrap_or_else(|| left.value_type().as_str().cmp(right.value_type().as_str()))
+}
+
 /// The key attribute `condition` (without `AND`, `OR` or `NOT`) asks something of. A test of whether
 /// it is there, of its type or of its size asks nothing that narrows a read.
 fn tested_key<'a>(key: &'a KeyInfo, condition: &Condition) -> Option<&'a str> {
@@ -320,7 +326,7 @@ pub(super) fn reads_by_key(key: &KeyInfo, condition: &Condition) -> bool {
                 None => return false,
             },
         };
-        values.sort_by(|left, right| left.cmp_scalar(right).unwrap_or(Ordering::Equal));
+        values.sort_by(by_value);
         if !lists.contains(&values) {
             lists.push(values);
         }
@@ -619,8 +625,6 @@ impl<'a> KeyRanges<'a> {
                 Some(SortTest::Prefix(_)) => false,
             });
         let directed = |ordering: Ordering, descending: bool| if descending { ordering.reverse() } else { ordering };
-        let by_value =
-            |left: &AttributeValue, right: &AttributeValue| left.cmp_scalar(right).unwrap_or(Ordering::Equal);
         values.sort_by(|left, right| directed(by_value(left, right), descending.0));
         values.dedup();
         let mut first = 0;
@@ -639,7 +643,9 @@ impl<'a> KeyRanges<'a> {
                     (Some(left), Some(right)) => by_value(left, right),
                     (left, right) => left.is_some().cmp(&right.is_some()),
                 };
-                directed(ordering, descending.1)
+                // From one value on, the key itself comes before a range without it.
+                let without = |test: &Option<SortTest>| matches!(test, Some(SortTest::Range(Some((_, false)), _)));
+                directed(ordering.then_with(|| without(left).cmp(&without(right))), descending.1)
             });
             let reads = PartitionReads { partition, first, sort };
             first += reads.sort.len();

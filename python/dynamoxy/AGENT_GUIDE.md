@@ -1197,7 +1197,9 @@ their positions in a batch of over 25 writes, looked up with one `DescribeTable`
 `put_item()` the item's `key=` where the last write is to win.
 
 Values are plain Python values (`str`, `int`, `Decimal`, `bytes`, `bool`, `None`, `list`,
-`dict`, `set`). PartiQL statements take physical table names. `dynamoxy.to_wire()` and
+`dict`, `set`). PartiQL statements take physical table names. In a statement, put double
+quotes around attribute names, since DynamoDB refuses some 250 words without them (`SELECT "size"`, `SET "count" = ?`),
+and give `SET` a list or map as one parameter (`SET tags = ?`, not `[?]`). `dynamoxy.to_wire()` and
 `dynamoxy.from_wire()` convert items to and from DynamoDB's typed JSON (boto3, Streams, exports).
 
 ### Streams and Lambda
