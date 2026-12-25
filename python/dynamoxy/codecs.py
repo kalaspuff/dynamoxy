@@ -1266,6 +1266,8 @@ class DictCodec[T](Codec[dict[str, T]]):
 
     @override
     def encode(self, value: dict[str, T]) -> dict[str, Any]:
+        if "" in value:  # put there after validation, or in a pydantic model, whose maps only pydantic validates
+            raise validation_error(_EMPTY_KEY)
         inner = self.inner
         if _encodes_unchanged(inner):
             return dict(_members_of(value))

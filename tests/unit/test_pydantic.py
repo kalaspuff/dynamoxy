@@ -956,3 +956,23 @@ def test_indexes_annotated_as_class_variables() -> None:
         assert "by_author" not in model.model_fields
     assert Post.by_author.name == "by_author"
     assert Draft(post_id="p1", title="T", author="ada").title == "T"
+
+
+class Flags(pydantic.BaseModel):
+    flags: dict[str, int] = pydantic.Field(default_factory=dict)
+
+
+class FlagsHolder(dynamoxy.PydanticModel, table="flags"):
+    holder_id: Annotated[str, dynamoxy.PartitionKey()]
+    preferences: Flags = Flags()
+    counts: dict[str, int] = pydantic.Field(default_factory=dict)
+
+
+async def test_an_empty_map_key_that_pydantic_let_through_names_its_field() -> None:
+    holders = dynamoxy.testing.memory_client(tables=(FlagsHolder,)).model(FlagsHolder)
+    with pytest.raises(dynamoxy.ValidationError, match=r"preferences.*flags: a map key must not be empty"):
+        await holders.create(FlagsHolder(holder_id="h1", preferences=Flags(flags={"": 1})))
+    holder = FlagsHolder(holder_id="h1")
+    holder.counts[""] = 1  # in place: nothing validates it
+    with pytest.raises(dynamoxy.ValidationError, match=r"counts: a map key must not be empty"):
+        await holders.create(holder)

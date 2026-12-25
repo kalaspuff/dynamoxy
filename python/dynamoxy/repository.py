@@ -48,6 +48,7 @@ import hashlib
 import itertools
 import os
 import random
+import re
 import types
 import typing
 from collections.abc import AsyncIterable, Mapping
@@ -5909,6 +5910,20 @@ def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = 
     return cached
 
 
+#: Formats of a date or time that begin with the year and go on to smaller units, in order.
+_ORDERED_TIME = re.compile(r"%Y(-?%m(-?%d([T ]?%H(:?%M(:?%S)?)?)?)?)?")
+
+
+def _text_keeps_order(field: FieldSpec, form: str) -> bool:
+    """Whether the text that a key template renders of ``field`` with the format ``form`` sorts as its values do."""
+    kind = field.codec.key_type()
+    if form == "":
+        return kind == "S"
+    if kind == "N":  # whole numbers with leading zeros
+        return re.fullmatch(r"0\d+d?", form) is not None
+    return _ORDERED_TIME.fullmatch(form) is not None
+
+
 def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:
     partition = spec.partition_key if spec is not None else schema.partition_key
     sort = spec.sort_key if spec is not None else schema.sort_key
@@ -5933,7 +5948,9 @@ def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) 
         )
     leading = None
     if sort is not None and sort.template is not None and sort.template.fields:
-        leading = (schema.fields[sort.template.fields[0]].attribute, sort.template.template)
+        first, form = sort.template.placeholders[0]
+        if _text_keeps_order(schema.fields[first], form):
+            leading = (schema.fields[first].attribute, sort.template.template)
     return QueryKeys(
         owner=owner,
         target=f"index {spec.name!r}" if spec is not None else "the table",
