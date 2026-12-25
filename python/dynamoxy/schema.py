@@ -2080,12 +2080,16 @@ class ModelSchema:
 
         Raises:
             ValidationError: It would not read back (a nested object that was changed in place, whose
-                own validators refuse it): the caller's mistake, not the stored item's.
+                own validators refuse it, or a value of another type): the caller's mistake, not the
+                stored item's.
         """
         try:
             return spec.codec.decode(value)
         except ItemDecodeError as error:
             raise self._refused(spec, value, ValidationError(unreadable(error))) from None
+        except _DECODE_ERRORS:  # given through an untyped path, which does not check it
+            problem = _undecodable(spec, value).message.replace("a stored ", "a ")
+            raise self._refused(spec, value, ValidationError(problem)) from None
 
     def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
         """What is wrong with the attributes of ``item`` (and the key it lacks fields for), one error per field."""

@@ -181,6 +181,15 @@ async def test_if_not_exists_as_an_operand_is_held_to_the_field(client: dynamoxy
     assert (await tallies.update(key, Tally.count.set(Tally.count.if_not_exists(9) - 1))).count == 1
 
 
+async def test_an_untyped_path_to_a_field_is_held_to_it(client: dynamoxy.Client) -> None:
+    await client.create_tables(Tally)
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="1"))
+    for wrong in ("text", 1.5):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Tally\.count: cannot decode a (str|float) as int$"):
+            await tallies.update(tally, F("count").set(wrong))
+
+
 async def test_a_changed_key_says_how_to_copy_the_instance(client: dynamoxy.Client) -> None:
     await client.create_tables(*MODELS)
     for model, method in ((Job, "copy"), (PydanticJob, "model_copy")):
