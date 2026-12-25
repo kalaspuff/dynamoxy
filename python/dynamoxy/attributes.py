@@ -399,7 +399,8 @@ def field(
             With an ``X | None`` annotation the field stays optional: ``None`` is not stored.
         unique: No two items may have the same value (enforced with guard items in
             transactions; see the constraints guide). With ``template=``, the rendered value is
-            unique: ``template="EMAIL#{tenant_id}#{email}"`` makes emails unique per tenant.
+            unique: ``template=KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"])``
+            makes emails, which may hold a ``#``, unique per tenant.
         from_key: For tables whose items hold the value in their key only: read it from the key, whose
             ``template=`` has the field. ``True``: the field is no attribute of the item. Writes do
             not store it, and conditions, filters, projections and updates of it are refused, as DynamoDB
