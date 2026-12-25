@@ -1210,6 +1210,95 @@ async def test_a_restored_table_takes_the_billing_given(client: dynamoxy.Client,
     assert (await client.table("restore-point").wait_until_active()).active
 
 
+@pytest.mark.parametrize("before", ["on demand", "provisioned"])
+async def test_a_table_restored_as_provisioned_has_a_capacity_for_each_global_index(
+    client: dynamoxy.Client, target: str, before: str
+) -> None:
+    """DynamoDB refused an on-demand table's restore without one (docs/parity, run 6; #550)."""
+    if target == "localstack":
+        pytest.skip("LocalStack's free edition has no backups (UnknownOperationException)")
+    indexes = [
+        dynamoxy.IndexDefinition("by_kind", "global", ("kind", "S"), ("at", "N"), projection=Projection.keys_only()),
+        dynamoxy.IndexDefinition("by_note", "global", ("note", "S"), projection=Projection.include("size")),
+        dynamoxy.IndexDefinition("by_at", "local", ("pk", "S"), ("at", "N")),
+    ]
+    billing = dynamoxy.Billing.on_demand() if before == "on demand" else dynamoxy.Billing.provisioned(2, 1)
+    source = client.table("restore-indexed")
+    await source.create(partition_key=("pk", "S"), sort_key=("sk", "S"), indexes=indexes, billing=billing)
+    await source.put({"pk": "a", "sk": "1", "kind": "k", "at": 1, "note": "n", "size": 3})
+    backup = await source.create_backup("nightly")
+
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        sent.append((request.operation, dict(request.params)))
+        return await call_next(request)
+
+    client.use(record)
+    restored = client.table("restore-indexed-copy")
+    restore = restored.restore_backup(backup.arn, billing=dynamoxy.Billing.provisioned(7, 3))
+    if before == "on demand" and client.store is None:
+        # MiniStack takes the indexes' capacities, but reads no ProvisionedThroughputOverride for the table's.
+        with pytest.raises(dynamoxy.ValidationError, match="must be greater than zero"):
+            await restore
+    else:
+        made = await restore
+        assert made.billing_mode == "PROVISIONED"
+        described = await client.call("describe_table", "DescribeTable", table_name=restored.physical_name)
+        own = (7, 3) if before == "on demand" else (2, 1)
+        capacity = {
+            index["index_name"]: index["provisioned_throughput"] for index in described["global_secondary_indexes"]
+        }
+        assert capacity == {"by_kind": own, "by_note": own}
+        assert made.indexes["by_at"].kind == "local"
+        assert made.indexes["by_note"].projected_attributes == ("size",)
+        assert [row["pk"] for row in await restored.query(F("kind") == "k", index="by_kind").all()] == ["a"]
+    assert [operation for operation, _ in sent][:2] == ["DescribeBackup", "RestoreTableFromBackup"]
+    given = sent[1][1].get("global_secondary_indexes")
+    if before == "provisioned":
+        assert given is None  # the indexes keep the capacity they had
+        return
+    assert sorted(given or [], key=lambda index: index["index_name"]) == [
+        {
+            "index_name": "by_kind",
+            "key_schema": ("kind", "at"),
+            "projection": ("KEYS_ONLY", []),
+            "provisioned_throughput": (7, 3),
+        },
+        {
+            "index_name": "by_note",
+            "key_schema": ("note", None),
+            "projection": ("INCLUDE", ["size"]),
+            "provisioned_throughput": (7, 3),
+        },
+    ]
+    sent.clear()
+    await client.table("restore-indexed-as-is").restore_backup(backup.arn, wait=False)
+    assert [operation for operation, _ in sent] == ["RestoreTableFromBackup"]  # no other request without billing
+
+
+async def test_a_restore_leaves_out_the_global_indexes_it_does_not_name(client: dynamoxy.Client, target: str) -> None:
+    if target == "localstack":
+        pytest.skip("LocalStack's free edition has no backups (UnknownOperationException)")
+    indexes = [dynamoxy.IndexDefinition(f"by_{name}", "global", (name, "S")) for name in ("kind", "note")]
+    source = client.table("restore-some")
+    await source.create(partition_key=("pk", "S"), indexes=indexes)
+    backup = await source.create_backup("nightly")
+    described = await client.call("describe_backup", "DescribeBackup", backup_arn=backup.arn)
+    assert described["billing_mode"] == "PAY_PER_REQUEST"
+    by_name = {index["index_name"]: index for index in described["global_secondary_indexes"]}
+    assert set(by_name) == {"by_kind", "by_note"}
+    await client.call(
+        "restore_table_from_backup",
+        "RestoreTableFromBackup",
+        target_table_name=client.table_name("restored-some"),
+        backup_arn=backup.arn,
+        global_secondary_indexes=[by_name["by_note"]],
+    )
+    restored = await client.table("restored-some").wait_until_active()
+    assert set(restored.indexes) == {"by_note"}
+
+
 async def test_ensure_tables_creates_with_the_billing_given(client: dynamoxy.Client) -> None:
     billing = dynamoxy.Billing.provisioned(6, 4)
     assert await client.ensure_tables(Event, billing=billing) == [client.table_name("events")]

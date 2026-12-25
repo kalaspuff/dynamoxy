@@ -26,11 +26,11 @@ use super::{Backup, State, random_hex};
 use crate::error::{Error, Result, ServiceError};
 use crate::types::{
     AttributeDefinition, BackupDescription, BackupDetails, BackupStatus, BackupType, BackupTypeFilter, BillingMode,
-    ContinuousBackupsDescription, ContinuousBackupsStatus, CreateTableInput, GlobalSecondaryIndexUpdate, IndexStatus,
-    ListBackupsInput, ListBackupsOutput, ListTablesInput, ListTablesOutput, ListTagsOutput, OnDemandThroughput,
-    Projection, ProjectionType, RestoreOverrides, RestoreTableFromBackupInput, RestoreTableToPointInTimeInput,
-    SseDescription, SseSpecification, TableDescription, TableStatus, TimeToLiveDescription, TimeToLiveStatus,
-    UpdateTableInput, UpdateTimeToLiveInput,
+    ContinuousBackupsDescription, ContinuousBackupsStatus, CreateTableInput, GlobalSecondaryIndex,
+    GlobalSecondaryIndexUpdate, IndexStatus, ListBackupsInput, ListBackupsOutput, ListTablesInput, ListTablesOutput,
+    ListTagsOutput, OnDemandThroughput, Projection, ProjectionType, RestoreOverrides, RestoreTableFromBackupInput,
+    RestoreTableToPointInTimeInput, SseDescription, SseSpecification, TableDescription, TableStatus,
+    TimeToLiveDescription, TimeToLiveStatus, UpdateTableInput, UpdateTimeToLiveInput,
 };
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -739,6 +739,7 @@ pub fn update_continuous_backups(
 }
 
 fn backup_description(backup: &Backup) -> BackupDescription {
+    let source = backup.table.describe(TableStatus::Active);
     BackupDescription {
         details: backup.details.clone(),
         table_name: backup.table.name.clone(),
@@ -746,6 +747,18 @@ fn backup_description(backup: &Backup) -> BackupDescription {
         table_id: Some(backup.table.id.clone()),
         key_schema: Some(backup.table.key.schema()),
         item_count: Some(backup.table.items.len() as i64),
+        billing_mode: Some(source.billing_mode),
+        global_secondary_indexes: source
+            .global_secondary_indexes
+            .into_iter()
+            .map(|index| GlobalSecondaryIndex {
+                index_name: index.index_name,
+                key_schema: index.key_schema,
+                projection: index.projection,
+                provisioned_throughput: index.provisioned_throughput,
+                on_demand_throughput: index.on_demand_throughput,
+            })
+            .collect(),
     }
 }
 
@@ -833,7 +846,7 @@ pub fn list_backups(state: &State, input: &ListBackupsInput) -> Result<ListBacku
 fn check_restored_capacity(source: &Table, overrides: &RestoreOverrides) -> Result<()> {
     const MISSING: &str =
         "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED";
-    if overrides.billing_mode != Some(BillingMode::Provisioned) {
+    if overrides.billing_mode.unwrap_or(source.billing_mode) != BillingMode::Provisioned {
         return Ok(());
     }
     if overrides.provisioned_throughput.is_none() && source.provisioned_throughput.is_none() {
@@ -843,17 +856,52 @@ fn check_restored_capacity(source: &Table, overrides: &RestoreOverrides) -> Resu
     without.map_or(Ok(()), |index| Err(invalid(format!("{MISSING} for index {}", index.name))))
 }
 
+/// Leaves `table` with the global indexes that a restore names, and the capacity it gives them.
+///
+/// They must be the source's ("The indexes provided should match existing secondary indexes. You can
+/// choose to exclude some or all of the indexes at the time of restore", API reference); how DynamoDB
+/// words the refusal of another was not asked.
+fn override_indexes(table: &mut Table, named: Vec<GlobalSecondaryIndex>) -> Result<()> {
+    let same_projection = |one: &Projection, other: &Projection| {
+        let attributes =
+            |projection: &Projection| projection.non_key_attributes.iter().cloned().collect::<BTreeSet<_>>();
+        one.projection_type == other.projection_type && attributes(one) == attributes(other)
+    };
+    for given in &named {
+        let index = table.indexes.iter_mut().find(|index| {
+            index.global
+                && index.name == given.index_name
+                && index.key.schema() == given.key_schema
+                && same_projection(&index.projection, &given.projection)
+        });
+        let Some(index) = index else {
+            return Err(invalid(format!(
+                "GlobalSecondaryIndexOverride does not match an index of the source table: {}",
+                given.index_name
+            )));
+        };
+        index.provisioned_throughput = given.provisioned_throughput;
+        index.on_demand_throughput = given.on_demand_throughput;
+    }
+    table.indexes.retain(|index| !index.global || named.iter().any(|given| given.index_name == index.name));
+    table.retain_used_definitions();
+    Ok(())
+}
+
 fn restore(
     state: &mut State,
-    source: Table,
+    mut source: Table,
     target_name: &str,
-    overrides: RestoreOverrides,
+    mut overrides: RestoreOverrides,
 ) -> Result<TableDescription> {
     check_name(target_name, "targetTableName")?;
     if state.tables.contains_key(target_name) {
         return Err(
             ServiceError::new("TableAlreadyExistsException", format!("Table already exists: {target_name}")).into()
         );
+    }
+    if let Some(named) = overrides.global_secondary_indexes.take() {
+        override_indexes(&mut source, named)?;
     }
     check_restored_capacity(&source, &overrides)?;
     let mut table = source;
@@ -877,16 +925,16 @@ fn restore(
     }
     if let Some(mode) = overrides.billing_mode {
         table.billing_mode = mode;
-        if mode == BillingMode::PayPerRequest {
-            // As for `update_table`: an on-demand table has no capacity, nor have its indexes.
-            table.provisioned_throughput = None;
-            for index in &mut table.indexes {
-                index.provisioned_throughput = None;
-            }
-        }
     }
     if overrides.provisioned_throughput.is_some() {
         table.provisioned_throughput = overrides.provisioned_throughput;
+    }
+    if table.billing_mode == BillingMode::PayPerRequest {
+        // As for `update_table`: an on-demand table has no capacity, nor have its indexes.
+        table.provisioned_throughput = None;
+        for index in &mut table.indexes {
+            index.provisioned_throughput = None;
+        }
     }
     if let Some(sse) = overrides.sse_specification {
         table.sse = sse_description(Some(&sse));

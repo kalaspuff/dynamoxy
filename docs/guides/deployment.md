@@ -308,7 +308,7 @@ Grant the actions you use on the table ARNs and `arn:...:table/<name>/index/*`:
 | Transactions and unique attributes | `dynamodb:TransactWriteItems` is not a separate IAM action: grant the item actions above (and `ConditionCheckItem`) |
 | PartiQL | `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate`, `PartiQLDelete` |
 | `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource` |
-| Backups | `dynamodb:CreateBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, `UpdateContinuousBackups`, `DescribeContinuousBackups`, `RestoreTableToPointInTime` |
+| Backups | `dynamodb:CreateBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, `DescribeBackup` (`restore_backup()` with provisioned `billing=`), `UpdateContinuousBackups`, `DescribeContinuousBackups`, `RestoreTableToPointInTime` |
 
 Grant them on the service's own tables and indexes only, and keep the admin actions for deploy
 roles ([Security](security.md) lists what else an application must do).

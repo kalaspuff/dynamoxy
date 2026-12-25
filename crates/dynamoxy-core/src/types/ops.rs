@@ -699,6 +699,10 @@ pub struct RestoreOverrides {
     pub billing_mode: Option<BillingMode>,
     /// Capacity of the new table.
     pub provisioned_throughput: Option<ProvisionedThroughput>,
+    /// Global indexes of the new table, out of the source's: one that is not named is left out
+    /// (`None`: all of them, as they are). Restored as provisioned, an on-demand table needs a
+    /// capacity for each.
+    pub global_secondary_indexes: Option<Vec<GlobalSecondaryIndex>>,
     /// Encryption of the new table.
     pub sse_specification: Option<SseSpecification>,
 }

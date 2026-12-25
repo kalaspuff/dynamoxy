@@ -9,10 +9,11 @@ use crate::error::{Error, Result};
 use crate::expr::{Names, Values};
 use crate::types::{
     AttributeDefinition, BackupDescription, BackupDetails, BackupStatus, BackupSummary, BackupType, BillingMode,
-    Capacity, ConsumedCapacity, ContinuousBackupsDescription, ContinuousBackupsStatus, IndexDescription, IndexStatus,
-    ItemCollectionMetrics, KeySchema, OnDemandThroughput, Projection, ProjectionType, ProvisionedThroughput,
-    ReturnConsumedCapacity, ReturnValues, ReturnValuesOnConditionCheckFailure, ScalarType, Select, SseDescription,
-    SseSpecification, StreamSpecification, StreamViewType, TableClass, TableDescription, TableStatus,
+    Capacity, ConsumedCapacity, ContinuousBackupsDescription, ContinuousBackupsStatus, GlobalSecondaryIndex,
+    IndexDescription, IndexStatus, ItemCollectionMetrics, KeySchema, OnDemandThroughput, Projection, ProjectionType,
+    ProvisionedThroughput, ReturnConsumedCapacity, ReturnValues, ReturnValuesOnConditionCheckFailure, ScalarType,
+    Select, SseDescription, SseSpecification, StreamSpecification, StreamViewType, TableClass, TableDescription,
+    TableStatus,
 };
 use crate::value::{AttributeValue, Item, Number};
 
@@ -290,6 +291,18 @@ fn on_demand_from_sdk(value: Option<&sdk::OnDemandThroughput>) -> Option<OnDeman
     })
 }
 
+/// Converts a global index.
+pub fn global_index_to_sdk(index: &GlobalSecondaryIndex) -> Result<sdk::GlobalSecondaryIndex> {
+    sdk::GlobalSecondaryIndex::builder()
+        .index_name(&index.index_name)
+        .set_key_schema(Some(key_schema_to_sdk(&index.key_schema)?))
+        .projection(projection_to_sdk(&index.projection))
+        .set_provisioned_throughput(index.provisioned_throughput.as_ref().map(throughput_to_sdk).transpose()?)
+        .set_on_demand_throughput(index.on_demand_throughput.as_ref().map(on_demand_to_sdk))
+        .build()
+        .map_err(build_error)
+}
+
 /// Converts a stream specification.
 pub fn stream_to_sdk(stream: &StreamSpecification) -> Result<sdk::StreamSpecification> {
     sdk::StreamSpecification::builder()
@@ -416,6 +429,26 @@ pub fn backup_details(details: &sdk::BackupDetails) -> BackupDetails {
 pub fn backup_description(description: &sdk::BackupDescription) -> Result<BackupDescription> {
     let details = description.backup_details().ok_or_else(|| protocol_error("backup description without details"))?;
     let source = description.source_table_details();
+    let capacity = |throughput: Option<&sdk::ProvisionedThroughput>| {
+        // As in a table's description, 0/0 is on demand.
+        throughput
+            .filter(|throughput| throughput.read_capacity_units() > 0 || throughput.write_capacity_units() > 0)
+            .map(|throughput| ProvisionedThroughput {
+                read_capacity_units: throughput.read_capacity_units(),
+                write_capacity_units: throughput.write_capacity_units(),
+            })
+    };
+    let billing_mode = |source: &sdk::SourceTableDetails| {
+        let known = source.billing_mode().and_then(|mode| BillingMode::parse(mode.as_str()));
+        known.unwrap_or_else(|| match capacity(source.provisioned_throughput()) {
+            Some(_) => BillingMode::Provisioned,
+            None => BillingMode::PayPerRequest,
+        })
+    };
+    let globals = description
+        .source_table_feature_details()
+        .map(sdk::SourceTableFeatureDetails::global_secondary_indexes)
+        .unwrap_or_default();
     Ok(BackupDescription {
         details: backup_details(details),
         table_name: source.map(|source| source.table_name().to_owned()).unwrap_or_default(),
@@ -423,6 +456,17 @@ pub fn backup_description(description: &sdk::BackupDescription) -> Result<Backup
         table_id: source.map(|source| source.table_id().to_owned()),
         key_schema: source.map(|source| key_schema_from_sdk(source.key_schema())),
         item_count: source.and_then(sdk::SourceTableDetails::item_count),
+        billing_mode: source.map(billing_mode),
+        global_secondary_indexes: globals
+            .iter()
+            .map(|index| GlobalSecondaryIndex {
+                index_name: index.index_name().unwrap_or_default().to_owned(),
+                key_schema: key_schema_from_sdk(index.key_schema()),
+                projection: projection_from_sdk(index.projection()),
+                provisioned_throughput: capacity(index.provisioned_throughput()),
+                on_demand_throughput: on_demand_from_sdk(index.on_demand_throughput()),
+            })
+            .collect(),
     })
 }
 

@@ -852,6 +852,21 @@ pub fn backup_description<'py>(py: Python<'py>, backup: &BackupDescription) -> P
     dict.set_item("table_id", &backup.table_id)?;
     dict.set_item("key_schema", backup.key_schema.as_ref().map(key_schema_to_py))?;
     dict.set_item("item_count", backup.item_count)?;
+    dict.set_item("billing_mode", backup.billing_mode.map(|mode| mode.as_str()))?;
+    let globals = PyList::empty(py);
+    for index in &backup.global_secondary_indexes {
+        let global = PyDict::new(py);
+        global.set_item("index_name", &index.index_name)?;
+        global.set_item("key_schema", key_schema_to_py(&index.key_schema))?;
+        global.set_item("projection", projection_to_py(&index.projection))?;
+        global.set_item("provisioned_throughput", throughput_to_py(index.provisioned_throughput.as_ref()))?;
+        global.set_item(
+            "on_demand_throughput",
+            index.on_demand_throughput.map(|value| (value.max_read_request_units, value.max_write_request_units)),
+        )?;
+        globals.append(global)?;
+    }
+    dict.set_item("global_secondary_indexes", globals)?;
     Ok(dict)
 }
 
