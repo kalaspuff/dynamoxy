@@ -75,7 +75,7 @@ If the owner holds the same value, change or delete the owner first: its writes 
 once its value is gone the other item's writes do too (until then they are refused the same way,
 since each of them would remove the owner's guard). If the owner is gone or
 holds another value (deleted by another tool, or expired by TTL, which leaves its guards), the
-guard is stale: `repair_unique()` deletes it (see below), and the write succeeds.
+guard is stale: `repair_unique(skip_duplicates=True)` deletes it (see below), and the write succeeds.
 
 **Verifying and repairing guards.** `verify_unique()` compares a model's items with its guard
 items in one consistent scan of the table, and `repair_unique()` fixes what it can:
@@ -103,10 +103,11 @@ Each fix is a small transaction that holds only while the data is as the scan sa
 guard is created only if it is still missing (`attribute_not_exists`) and the item still holds
 the value, so a repair cannot take a value that a live writer just took. An orphaned guard,
 whose owner is gone or holds another value, is deleted, or given to the one item that holds its
-value, only while it and its owner are unchanged. Guards of attributes that are no longer unique
+value, only while it and its owner are unchanged. When several items hold the value, it is deleted
+and none of them gets a guard, as only you can say which one keeps the value. Guards of attributes that are no longer unique
 are deleted. A fix whose conditions fail is `skipped` (the data changed since the scan: verify
-again), and running a repair again changes nothing. Values that several items hold cannot be
-repaired: `repair_unique()` raises `ValueError` before writing anything, unless
+again), and running a repair again changes nothing. Values that several items hold need a change of
+the data (the steps are below): `repair_unique()` raises `ValueError` before writing anything, unless
 `skip_duplicates=True` (or `dry_run=True`, which lists the fixes and writes nothing). Reports
 hold values and keys, so do not log them. The scan reads the whole table (strong consistency,
 projected to the keys, the type and unique attributes and the guards' owners) and holds it in
@@ -118,12 +119,14 @@ run one after another, since DynamoDB cancels concurrent transactions on one ite
 so the constraint holds only for values written after the change:
 
 1. Deploy the model with `unique=True`: new writes claim their values from then on.
-2. Run `verify_unique()` and resolve its `duplicates` (change the values until one item holds
-   each).
-3. Run `repair_unique()` until its `skipped` and `duplicates` are empty and `verify_unique().ok`
+2. Run `repair_unique(skip_duplicates=True)`. It deletes the stale guards that would refuse the
+   next step.
+3. Run `verify_unique()` and resolve its `duplicates`: change the values until one item holds
+   each. Where a duplicate has an `.owner`, change or delete that item first.
+4. Run `repair_unique()` until its `skipped` and `duplicates` are empty and `verify_unique().ok`
    holds.
 
-Run the same steps after a rename of the entity type or of a unique field's stored name
+Run steps 2 to 4 after a rename of the entity type or of a unique field's stored name
 (`attribute_name=`), which changes every guard key, after imports and restores, and when other
 tools wrote the table.
 

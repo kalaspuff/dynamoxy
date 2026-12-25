@@ -84,6 +84,7 @@ from dynamoxy.constraints import (
     guard_item,
     guard_key,
     is_guard,
+    key_types,
 )
 from dynamoxy.errors import (
     ConditionalCheckFailedError,
@@ -5271,7 +5272,7 @@ class Repository[M]:
                 f"(see .value, and the owner's key in .item['_owner']), so this {write.mode} does not delete it; "
                 "the stored data breaks the unique constraint: if the owner holds the same value, change or delete "
                 "the owner first (this item's writes are refused until its guard is gone), and if it is gone or "
-                "holds another value, repair_unique() deletes the stale guard",
+                "holds another value, repair_unique(skip_duplicates=True) deletes the stale guard",
                 model=self.model_class,
                 field=spec.name,
                 value=spec.codec.decode(value),
@@ -5492,13 +5493,16 @@ class Repository[M]:
         orphaned guard is deleted (or given to the one item that holds its value) only while its
         owner and the owner's value are unchanged. Fixes whose conditions fail are ``skipped``:
         verify again. Repairs are idempotent. Values that several items hold cannot be repaired:
-        change the data so that one item holds each. Up to 16 fixes run at once, never two that
+        change the data so that one item holds each. While their guard names an owner that is gone
+        or holds another value, the writes of all of them are refused: ``skip_duplicates=True``
+        deletes that guard first. Up to 16 fixes run at once, never two that
         touch one item (DynamoDB would cancel one with ``TransactionConflict``).
 
         Args:
             report: A report of :meth:`verify_unique` (scans again when ``None``).
             dry_run: List the fixes without writing anything.
-            skip_duplicates: Repair the rest when values are held by several items.
+            skip_duplicates: Repair the rest when values are held by several items, orphaned guards of
+                those values included.
             segments: Parallel segments of the scan, when ``report`` is ``None``.
 
         Raises:
@@ -5519,7 +5523,7 @@ class Repository[M]:
             raise ValueError(
                 f"{name}: {len(report.duplicates)} unique values are held by several items (see .duplicates of "
                 "verify_unique()): change the data so that one item holds each value, or pass skip_duplicates=True "
-                "to repair the rest; nothing was written"
+                "to repair the rest, and to delete the stale guards that refuse such a change; nothing was written"
             )
         fixes: list[MissingGuard | OrphanedGuard] = [*report.missing, *report.orphaned]
         # A fix that did not run (cancelled, or after a failure) was not applied.
@@ -5623,7 +5627,10 @@ class Repository[M]:
             if fix.owner is not None:
                 unchanged = F(partition).exists() & and_(*(F("_owner", a) == v for a, v in fix.owner.items()))
             else:  # a guard with no complete owner key, which a guard dynamoxy writes always has
-                unchanged = F(partition).exists() & or_(*(F("_owner", a).not_exists() for a in schema._key_attributes))
+                types = key_types(schema)
+                incomplete = [~F("_owner", a).is_type(kind) for a, kind in types.items()]
+                incomplete += [F("_owner", a).size() == 0 for a, kind in types.items() if kind != "N"]
+                unchanged = F(partition).exists() & or_(*incomplete, F("_owner").size() != len(types))
             if fix.holder is None:
                 operations = [self._operation("delete", unchanged, key=fix.key)]
             else:
