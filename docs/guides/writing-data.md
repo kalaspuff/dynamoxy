@@ -12,7 +12,7 @@
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 | `delete_many(items_or_keys)` | removes each, as `delete()` | reports the items it could not delete (`ItemsNotDeletedError`) | many items of a model with unique fields |
 
-All writes validate first, run hooks (updates and deletes by key have no instance to run them on), maintain automatic and derived fields and unique guards,
+All writes run hooks (updates and deletes by key have no instance to run them on), validate, maintain automatic and derived fields and unique guards,
 and refresh the instance from DynamoDB's response. After a write, an instance shows the stored item, with the
 changes on top that the write did not store ([Unsaved changes and updates](#unsaved-changes-and-updates)).
 
