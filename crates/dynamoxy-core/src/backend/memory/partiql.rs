@@ -52,7 +52,7 @@ use crate::expr::{
 use crate::types::{
     BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchStatementError, BatchStatementResponse,
     ExecuteStatementInput, ExecuteStatementOutput, ExecuteTransactionInput, ExecuteTransactionOutput,
-    ReturnValuesOnConditionCheckFailure,
+    ParameterizedStatement, ReturnValuesOnConditionCheckFailure,
 };
 use crate::value::{AttributeValue, Item, Number, item_size};
 
@@ -2063,7 +2063,19 @@ fn batch_read(
 pub fn fingerprint(input: &ExecuteTransactionInput) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    format!("{:?}", input.transact_statements).hash(&mut hasher);
+    input.transact_statements.len().hash(&mut hasher);
+    for request in &input.transact_statements {
+        let ParameterizedStatement { statement, parameters, consistent_read, return_values_on_condition_check_failure } =
+            request;
+        statement.hash(&mut hasher);
+        parameters.len().hash(&mut hasher);
+        // The values themselves: the `Debug` text of a binary one says how long it is, not what it holds.
+        for parameter in parameters {
+            hash_value(parameter, &mut hasher);
+        }
+        consistent_read.hash(&mut hasher);
+        return_values_on_condition_check_failure.hash(&mut hasher);
+    }
     hasher.finish()
 }
 

@@ -885,6 +885,39 @@ async fn the_token_of_a_transaction_has_1_to_36_characters() {
 }
 
 #[tokio::test]
+async fn a_token_tells_transactions_apart_by_every_parameter() {
+    let backend = backend().await;
+    let input = |token: &str, value: &AttributeValue| ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement {
+            statement: "UPDATE items SET v = ? WHERE pk = 'a' AND sk = 1".into(),
+            parameters: vec![value.clone()],
+            ..Default::default()
+        }],
+        client_request_token: Some(token.into()),
+        ..Default::default()
+    };
+    let b = |bytes: &'static [u8]| AttributeValue::B(bytes.into());
+    let map = |value: AttributeValue| AttributeValue::M(item([("x", value)]));
+    for (number, (one, other)) in [
+        (b(b"one"), b(b"two")), // as long as each other
+        (AttributeValue::L(vec![b(b"one")]), AttributeValue::L(vec![b(b"two")])),
+        (map(b(b"one")), map(b(b"two"))),
+        (AttributeValue::Bs(vec![b"one"[..].into()]), AttributeValue::Bs(vec![b"two"[..].into()])),
+        (s("1"), n(1)),
+        (s("one"), b(b"one")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = format!("token-{number}");
+        backend.execute_transaction(input(&token, &one)).await.unwrap();
+        backend.execute_transaction(input(&token, &one)).await.unwrap();
+        let error = backend.execute_transaction(input(&token, &other)).await.unwrap_err();
+        assert_eq!(error.as_service().unwrap().code, "IdempotentParameterMismatchException", "{one:?} {other:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_failed_insert_costs_its_item_when_its_batch_wrote() {
     let backend = backend().await;
     let blob = "x".repeat(2500);
