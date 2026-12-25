@@ -1430,3 +1430,31 @@ async def test_a_model_writes_no_item_that_a_longer_sort_key_prefix_claims(clien
         with pytest.raises(dynamoxy.ValidationError, match=claimed):
             await write()
     assert await client.model(PurchaseLine).count() == 1
+
+
+async def test_an_item_of_a_model_with_another_type_attribute_is_that_models(client: dynamoxy.Client) -> None:
+    table = f"two-types-{uuid.uuid4().hex[:8]}"
+
+    class Named(Model, table=table, entity="Named"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        n: Attr[int] = field(default=0)
+
+    class Valued(Model, table=table, entity=dynamoxy.FieldValue("kind", "V")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        n: Attr[int] = field(default=0)
+        kind: Attr[str] = field(template="V")
+
+    await client.create_tables(Named, Valued)
+    named, valued = client.model(Named), client.model(Valued)
+    await named.create(Named(pk="p", sk="1"))
+    await valued.create(Valued(pk="p", sk="2"))
+    await valued.table.put({"pk": "p", "sk": "3"})  # stored before the entity was declared: no model claims it
+    for repository, own, other in ((named, "1", "2"), (valued, "2", "1")):
+        keys = [{"pk": "p", "sk": sk} for sk in ("1", "2", "3")]
+        assert [item.sk for item in await repository.batch_get(keys)] == sorted((own, "3"))
+        assert await repository.get({"pk": "p", "sk": other}) is None
+        assert not await repository.exists({"pk": "p", "sk": other})
+        with pytest.raises(dynamoxy.ItemDecodeError, match="it stores another model"):
+            await repository.update({"pk": "p", "sk": other}, dynamoxy.F("n").set(1))

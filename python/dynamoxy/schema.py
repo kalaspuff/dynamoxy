@@ -804,7 +804,9 @@ class FieldSpec:
         Raises:
             ValueError: The message names the separator, never the value.
         """
-        if not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum):
+        codec = self.codec.inner if isinstance(self.codec, OptionalCodec) else self.codec
+        document = isinstance(codec, DocumentCodec) and value is not None  # renders as the text of its map
+        if not document and (not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum)):
             return
         # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
         rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
@@ -1756,12 +1758,16 @@ class ModelSchema:
             ``None`` when the other models claim nothing, and for a model with a type attribute or
             not stored in a table.
         """
+        return self._claims_of_others() if self.type_attribute is None else None
+
+    def _claims_of_others(self) -> EntityClaims | None:
+        """What the other models of the table claim, also for a model with a type attribute (of items that lack it)."""
         cached = self._claims
         generation = _registrations  # before computing: a model registered meanwhile computes again
         if cached[0] != generation:
             table = self.table
             claims = None
-            if table is not None and self.is_table and self.type_attribute is None:
+            if table is not None and self.is_table:
                 claims = table_claims(table, self.model)
                 if claims is not None and self.sort_key_prefix is not None:
                     claims = claims.nested(self.sort_key_prefix)
@@ -2236,7 +2242,8 @@ class ModelSchema:
         An item is another model's when its sort key does not start with this model's
         ``entity=SortKeyPrefix(...)`` or starts with a longer prefix of another model that starts
         with it, when its type attribute names another model of the table,
-        or when it has no type attribute and another model's sort key prefix claims it. Entity
+        or when it has no type attribute and another model claims it, by its sort key prefix or by
+        a type attribute of its own (``FieldValue`` of another field). Entity
         names that no model of the table declares (an entity renamed since) are this model's.
         A model without an entity reads the items no other model of its table claims (see
         :meth:`rest_claims`).
@@ -2258,15 +2265,12 @@ class ModelSchema:
                 return None
             return claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
         stored = item.get(self.type_attribute)
-        if stored is None and self.sort_key is not None:
-            # No type attribute: an item that another model's sort key prefix claims is that model's.
-            other = model_of_prefix(prefixed_models(self.table or ""), item.get(self.sort_key.attribute))
-            if other is not None and other is not self.model:
-                return other, (
-                    f"it has no {self.type_attribute!r} attribute, and its sort key starts with "
-                    f"{schema_of(other).sort_key_prefix!r}"
-                )
-            return None
+        if stored is None:
+            # No type attribute: an item that another model claims in another way is that model's.
+            claims = self._claims_of_others()
+            sort_attribute = self.sort_key.attribute if self.sort_key is not None else None
+            owner = claims.owner(item, sort_attribute) if claims is not None else None
+            return owner and (owner[0], f"it has no {self.type_attribute!r} attribute, and {owner[1]}")
         if stored == self.entity or not isinstance(stored, str):
             return None
         other = models_for_table(self.table or "").get(stored)

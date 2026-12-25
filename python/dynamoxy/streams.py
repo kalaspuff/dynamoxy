@@ -522,7 +522,7 @@ def _created_at(value: Any, error: _RecordError) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
     if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         try:
             return datetime.fromtimestamp(float(value), UTC)

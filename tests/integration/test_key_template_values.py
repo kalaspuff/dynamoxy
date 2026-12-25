@@ -367,3 +367,19 @@ async def test_an_upsert_by_key_creates_no_item_whose_key_holds_a_separator(clie
     await users.table.put({"tenant": "t#a", "user": "1", "n": 1})
     updated = await users.update(key, PerTenant.email.set("c"), upsert=True)
     assert updated.tenant_email == "EMAIL#t#a#c"
+
+
+class Place(dynamoxy.Document):
+    city: Attr[str]
+
+
+class Visit(Model, table="visits-301"):
+    pk: Attr[str] = partition_key(template="PLACE#{place}#{n}")
+    place: Attr[Place]
+    n: Attr[int]
+
+
+def test_the_text_of_a_document_in_a_key_holds_no_separator() -> None:
+    assert Visit(place=Place(city="Oslo"), n=1).primary_key() == {"pk": "PLACE#{'city': 'Oslo'}#1"}
+    with pytest.raises(dynamoxy.ValidationError, match="must not contain '#'"):
+        Visit(place=Place(city="a#b"), n=1)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import pickle
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -414,6 +414,17 @@ def test_the_records_after_one_that_does_not_decode_are_read_one_at_a_time() -> 
         with contextlib.suppress(dynamoxy.StreamRecordError):
             read += [change.sequence_number for change in streams.changes(one, User)]
     assert read == ["1", "3"]
+
+
+def test_the_time_of_a_change_is_in_utc_whatever_the_zone_of_the_record() -> None:
+    moment = datetime(2026, 1, 2, 3, 4, tzinfo=timezone(timedelta(hours=2)))
+    record = {
+        "eventName": "REMOVE",
+        "dynamodb": {"Keys": {"user_id": {"S": "u"}}, "ApproximateCreationDateTime": moment},
+    }
+    [change] = streams.changes([record], User)
+    assert change.created_at is not None
+    assert change.created_at.isoformat() == "2026-01-02T01:04:00+00:00"
 
 
 def test_records_from_boto3() -> None:
