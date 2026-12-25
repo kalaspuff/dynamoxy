@@ -201,6 +201,7 @@ class Collection[M]:
         named, owners = self._named_values(values, key_values, index)
         last_error: Exception | None = None
         refused: ValidationError | None = None
+        unexpected: ValueError | None = None
         repositories = (*self._repositories.values(), *self._prefixes.values())
         for repository in sorted(repositories, key=lambda one: one.model_class not in owners):
             schema = repository.schema
@@ -223,7 +224,11 @@ class Collection[M]:
                 continue
             leftover = set(remaining) - used
             if leftover:
-                raise ValueError(f"collection query: unexpected arguments {', '.join(sorted(leftover))}")
+                # Another model's key may need them all, whatever the order of the models.
+                unexpected = unexpected or ValueError(
+                    f"collection query: unexpected arguments {', '.join(sorted(leftover))}"
+                )
+                continue
             return CollectionQuery(
                 self.client,
                 self.table_name,
@@ -241,6 +246,8 @@ class Collection[M]:
             )
         if refused is not None:
             raise refused  # invalid input, as the models' own queries raise it, whatever their order
+        if unexpected is not None:
+            raise unexpected
         raise ValueError(f"collection query: cannot build the partition key from {sorted(named)}: {last_error}")
 
     def _named_values(

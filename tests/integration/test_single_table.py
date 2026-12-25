@@ -167,6 +167,30 @@ async def test_collections_raise_validation_errors_for_refused_values_whatever_t
         client.collection(Tenant, Org).query(dynamoxy.F("team").eq("x"))
 
 
+async def test_a_collection_takes_the_fields_of_two_models_in_any_order_of_the_models(client: dynamoxy.Client) -> None:
+    table = f"two-fields-{uuid.uuid4().hex[:8]}"
+
+    class Buyer(Model, table=table, entity="Buyer"):
+        pk: Attr[str] = partition_key(template="BUYER#{buyer}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        buyer: Attr[str]
+
+    class Invoice(Model, table=table, entity="Invoice"):
+        pk: Attr[str] = partition_key(template="INVOICE#{buyer}#{year}")
+        sk: Attr[str] = sort_key(template="TOTAL")
+        buyer: Attr[str]
+        year: Attr[int]
+
+    await client.create_tables(Buyer, Invoice)
+    await client.model(Buyer).create(Buyer(buyer="b1"))
+    invoice = await client.model(Invoice).create(Invoice(buyer="b1", year=2026))
+    for models in ((Buyer, Invoice), (Invoice, Buyer)):
+        view = client.collection(*models)
+        assert await view.query(Buyer.buyer.eq("b1"), Invoice.year.eq(2026)).all() == [invoice]
+        with pytest.raises(ValueError, match="unexpected arguments sk"):
+            view.query(Buyer.buyer.eq("b1"), Buyer.sk.eq("PROFILE"))
+
+
 async def test_a_collection_reads_the_partition_of_the_model_whose_field_is_given(client: dynamoxy.Client) -> None:
     """Models of one collection may have partitions of different forms, and fields of one name."""
     table = f"partitions-{uuid.uuid4().hex[:8]}"
@@ -1406,3 +1430,79 @@ async def test_a_model_writes_no_item_that_a_longer_sort_key_prefix_claims(clien
         with pytest.raises(dynamoxy.ValidationError, match=claimed):
             await write()
     assert await client.model(PurchaseLine).count() == 1
+
+
+async def test_an_item_of_a_model_with_another_type_attribute_is_that_models(client: dynamoxy.Client) -> None:
+    table = f"two-types-{uuid.uuid4().hex[:8]}"
+
+    class Named(Model, table=table, entity="Named"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        n: Attr[int] = field(default=0)
+
+    class Valued(Model, table=table, entity=dynamoxy.FieldValue("kind", "V")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        n: Attr[int] = field(default=0)
+        kind: Attr[str] = field(template="V")
+
+    await client.create_tables(Named, Valued)
+    named, valued = client.model(Named), client.model(Valued)
+    await named.create(Named(pk="p", sk="1"))
+    await valued.create(Valued(pk="p", sk="2"))
+    await valued.table.put({"pk": "p", "sk": "3"})  # stored before the entity was declared: no model claims it
+    for repository, own, other in ((named, "1", "2"), (valued, "2", "1")):
+        keys = [{"pk": "p", "sk": sk} for sk in ("1", "2", "3")]
+        assert [item.sk for item in await repository.batch_get(keys)] == sorted((own, "3"))
+        assert await repository.get({"pk": "p", "sk": other}) is None
+        assert not await repository.exists({"pk": "p", "sk": other})
+        with pytest.raises(dynamoxy.ItemDecodeError, match="it stores another model"):
+            await repository.update({"pk": "p", "sk": other}, dynamoxy.F("n").set(1))
+
+
+async def test_a_model_without_an_entity_leaves_out_the_guard_items_of_the_other_models(
+    client: dynamoxy.Client,
+) -> None:
+    table = f"guards-of-others-{uuid.uuid4().hex[:8]}"
+
+    class Login(Model, table=table, entity="Login"):
+        login_id: Attr[str] = partition_key()
+        email: Attr[str] = field(unique=True)
+
+    class Leftover(Model, table=table):
+        login_id: Attr[str] = partition_key()
+        seen: Attr[int] = field(default=0)
+
+    await client.create_tables(Login, Leftover)
+    await client.model(Login).create(Login(login_id="l1", email="ada@example.com"))
+    leftovers = client.model(Leftover)
+    await leftovers.create(Leftover(login_id="x1"))
+    assert [item.login_id for item in await leftovers.scan().all()] == ["x1"]
+    assert await leftovers.count() == 1
+
+    def seen(item: Leftover) -> Leftover:
+        item.seen = 1
+        return item
+
+    assert (await leftovers.rewrite(seen)).written == 1
+    assert await leftovers.delete_many(leftovers.scan()) == 1
+    assert len(await leftovers.table.scan().all()) == 2, "the login and its guard item"
+
+
+async def test_scans_leave_out_the_guard_items_of_another_model_without_an_entity(client: dynamoxy.Client) -> None:
+    class Member(Model, table="shared-members"):
+        member_id: Attr[str] = partition_key()
+        email: Attr[str] = field(unique=True)
+
+    class MemberName(Model, table="shared-members"):
+        """Another view of the same items."""
+
+        member_id: Attr[str] = partition_key()
+
+    await client.create_tables(Member)
+    await client.model(Member).create(Member(member_id="m1", email="ada@example.com"))
+    names = client.model(MemberName)
+    assert [name.member_id for name in await names.scan().all()] == ["m1"]
+    assert await names.scan().count() == 1
+    result = await names.rewrite(lambda name: None)
+    assert (result.read, result.failed) == (1, 0)

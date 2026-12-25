@@ -11,6 +11,7 @@ Schemas are built lazily, on first use, so models can refer to classes defined l
 from __future__ import annotations
 
 import builtins
+import contextlib
 import copy
 import dataclasses
 import enum
@@ -23,6 +24,7 @@ import string
 import sys
 import threading
 import typing
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -63,6 +65,7 @@ from dynamoxy.codecs import (
     _is_any,
     _optional,
     chosen_codecs,
+    map_member,
     resolve_codec,
 )
 from dynamoxy.constraints import GUARD_PREFIX
@@ -803,7 +806,9 @@ class FieldSpec:
         Raises:
             ValueError: The message names the separator, never the value.
         """
-        if not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum):
+        codec = self.codec.inner if isinstance(self.codec, OptionalCodec) else self.codec
+        document = isinstance(codec, DocumentCodec) and value is not None  # renders as the text of its map
+        if not document and (not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum)):
             return
         # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
         rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
@@ -1141,6 +1146,22 @@ def models_for_table(table: str) -> dict[str, type[Any]]:
     return {entity: model for (name, entity), model in registered if name == table}
 
 
+def models_of_table(table: str) -> tuple[type[Any], ...]:
+    """The models of a (logical) table: by entity name, by sort key prefix, and those of neither."""
+    with _REGISTRY_LOCK:
+        plain = tuple(_PLAIN.get(table, ()))
+    return tuple(dict.fromkeys((*models_for_table(table).values(), *prefixed_models(table).values(), *plain)))
+
+
+def stores_guards(table: str) -> bool:
+    """Whether a model of a (logical) table has unique fields, whose guard items are in the table too."""
+    for model in models_of_table(table):
+        with contextlib.suppress(Exception):  # its declaration is refused: it stores nothing
+            if schema_of(model).unique_fields:
+                return True
+    return False
+
+
 def register_entity(table: str | None, entity: str | None, model: type[Any], type_attribute: str = "_type") -> None:
     """Registers a model under its table and entity name (for decoding mixed collections)."""
     global _registrations
@@ -1202,6 +1223,19 @@ def register_model(options: ModelOptions, model: type[Any]) -> None:
         return
     register_entity(options.table, options.entity, model, options.type_attribute or "_type")
     register_prefix(options.table, options.sort_key_prefix, model)
+    if options.table is not None and options.entity is None and options.sort_key_prefix is None:
+        _register_plain(options.table, model)
+
+
+#: The models of each table that have neither an entity name nor a sort key prefix.
+_PLAIN: dict[str, weakref.WeakSet[type[Any]]] = {}
+
+
+def _register_plain(table: str, model: type[Any]) -> None:
+    global _registrations
+    with _REGISTRY_LOCK:
+        _PLAIN.setdefault(table, weakref.WeakSet()).add(model)
+        _registrations += 1
 
 
 _PREFIXES: dict[tuple[str, str], type[Any]] = {}
@@ -1593,6 +1627,12 @@ class ModelSchema:
         # name -> how `_checked_key` checks the key values callers give: like `validate` does
         # (constraints and validators), or with the codec alone for derived and automatic fields,
         # whose values writes compute.
+        self._read_validated = [
+            spec
+            for spec in fields
+            if spec.outside_validator is not None
+            and (spec.name in self._key_template_fields or (spec.role is not None and spec.template is None))
+        ]
         self._key_checks: dict[str, Callable[[Any], Any]] = {spec.name: spec.codec.validate for spec in fields}
         self._key_checks.update(
             (name, self.fields[name].validate if self.fields[name].outside_validator is not None else check)
@@ -1749,12 +1789,19 @@ class ModelSchema:
             ``None`` when the other models claim nothing, and for a model with a type attribute or
             not stored in a table.
         """
+        if self.type_attribute is not None:
+            return None
+        cached = self._claims  # read for every key: without a call where it is known
+        return cached[1] if cached[0] == _registrations else self._claims_of_others()
+
+    def _claims_of_others(self) -> EntityClaims | None:
+        """What the other models of the table claim, also for a model with a type attribute (of items that lack it)."""
         cached = self._claims
         generation = _registrations  # before computing: a model registered meanwhile computes again
         if cached[0] != generation:
             table = self.table
             claims = None
-            if table is not None and self.is_table and self.type_attribute is None:
+            if table is not None and self.is_table:
                 claims = table_claims(table, self.model)
                 if claims is not None and self.sort_key_prefix is not None:
                     claims = claims.nested(self.sort_key_prefix)
@@ -1773,7 +1820,7 @@ class ModelSchema:
             self._key_owners_cache = owners
         return owners
 
-    def check_key_values(self, item: Mapping[str, Any]) -> None:
+    def check_key_values(self, item: Mapping[str, Any], *, reading: bool = False) -> None:
         """Refuses empty text or binary in an attribute that keys the table or one of its indexes.
 
         DynamoDB refuses such a value in a key attribute (``The AttributeValue for a key attribute
@@ -1789,7 +1836,7 @@ class ModelSchema:
                 kind = "text" if isinstance(value, str) else "binary value"
                 hint = (
                     "give it a value"
-                    if keyed == "the table"
+                    if reading or keyed == "the table"
                     else "make the field optional: None stores no attribute, which leaves the item out of the index"
                 )
                 problem = (
@@ -2094,12 +2141,16 @@ class ModelSchema:
 
         Raises:
             ValidationError: It would not read back (a nested object that was changed in place, whose
-                own validators refuse it): the caller's mistake, not the stored item's.
+                own validators refuse it, or a value of another type): the caller's mistake, not the
+                stored item's.
         """
         try:
             return spec.codec.decode(value)
         except ItemDecodeError as error:
             raise self._refused(spec, value, ValidationError(unreadable(error))) from None
+        except _DECODE_ERRORS:  # given through an untyped path, which does not check it
+            problem = _undecodable(spec, value).message.replace("a stored ", "a ")
+            raise self._refused(spec, value, ValidationError(problem)) from None
 
     def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
         """What is wrong with the attributes of ``item`` (and the key it lacks fields for), one error per field."""
@@ -2225,7 +2276,8 @@ class ModelSchema:
         An item is another model's when its sort key does not start with this model's
         ``entity=SortKeyPrefix(...)`` or starts with a longer prefix of another model that starts
         with it, when its type attribute names another model of the table,
-        or when it has no type attribute and another model's sort key prefix claims it. Entity
+        or when it has no type attribute and another model claims it, by its sort key prefix or by
+        a type attribute of its own (``FieldValue`` of another field). Entity
         names that no model of the table declares (an entity renamed since) are this model's.
         A model without an entity reads the items no other model of its table claims (see
         :meth:`rest_claims`).
@@ -2247,15 +2299,12 @@ class ModelSchema:
                 return None
             return claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
         stored = item.get(self.type_attribute)
-        if stored is None and self.sort_key is not None:
-            # No type attribute: an item that another model's sort key prefix claims is that model's.
-            other = model_of_prefix(prefixed_models(self.table or ""), item.get(self.sort_key.attribute))
-            if other is not None and other is not self.model:
-                return other, (
-                    f"it has no {self.type_attribute!r} attribute, and its sort key starts with "
-                    f"{schema_of(other).sort_key_prefix!r}"
-                )
-            return None
+        if stored is None:
+            # No type attribute: an item that another model claims in another way is that model's.
+            claims = self._claims_of_others()
+            sort_attribute = self.sort_key.attribute if self.sort_key is not None else None
+            owner = claims.owner(item, sort_attribute) if claims is not None else None
+            return owner and (owner[0], f"it has no {self.type_attribute!r} attribute, and {owner[1]}")
         if stored == self.entity or not isinstance(stored, str):
             return None
         other = models_for_table(self.table or "").get(stored)
@@ -2637,8 +2686,8 @@ class ModelSchema:
                 raw = item[attribute]
                 try:
                     values[spec.name] = spec.codec.decode(raw)
-                except _DECODE_ERRORS:
-                    errors.append(_undecodable(spec, raw))
+                except (*_DECODE_ERRORS, ItemDecodeError):
+                    errors.extend(_decode_problems(spec.codec, raw, spec.name))
                 continue
             value = spec.empty()
             if value is MISSING:
@@ -2735,6 +2784,7 @@ class ModelSchema:
         """
         values: dict[str, Any] = {}
         errors: list[FieldError] = []
+        undecoded: set[str] = set()
         decoders = self._decoders
         for attribute, raw in item.items():
             entry = decoders.get(attribute)
@@ -2746,10 +2796,10 @@ class ModelSchema:
                 continue
             try:
                 values[name] = decode(raw)
-            except _DECODE_ERRORS:
-                errors.append(_undecodable(self.fields[name], raw))
+            except (*_DECODE_ERRORS, ItemDecodeError):
+                undecoded.add(name)
+                errors.extend(_decode_problems(self.fields[name].codec, raw, name))
         if len(values) < len(self.fields):
-            undecoded = {problem.path for problem in errors}
             missing_from_key = any(spec.from_key and name not in values for name, spec in self.fields.items())
             from_key = self._key_part(item, errors) if missing_from_key else {}
             for name, spec in self.fields.items():
@@ -2843,7 +2893,8 @@ class ModelSchema:
         Another writer may have stored a key in a form the field's codec reads but does not
         write: an upper-case UUID, a date as ``20260102``. Its instances render the canonical
         form, which addresses no item; what decodes to the same values is the same key, and
-        writes use it as stored.
+        writes use it as stored. So is what a pydantic validator, which runs on reads too, makes
+        the same (``AfterValidator(str.lower)``).
         """
         stored_key = self.key_values(stored)
         expected = self.key_values(key)
@@ -2853,7 +2904,12 @@ class ModelSchema:
         if stored_identity(stored_key) == stored_identity(expected):
             return stored_key
         try:
-            rendered = self._key_from_values(self.decode_values(stored))
+            values = self.decode_values(stored)
+            if self.adapter is not None:
+                for spec in self._read_validated:
+                    if values.get(spec.name) is not None:
+                        values[spec.name] = spec.outside_validator(values[spec.name])  # type: ignore[misc]  # ty: ignore[not-callable]
+            rendered = self._key_from_values(values)
         except (*_DECODE_ERRORS, ItemDecodeError):
             return None
         return stored_key if stored_identity(rendered) == stored_identity(expected) else None
@@ -2956,7 +3012,10 @@ class ModelSchema:
             if spec.template is not None and spec.template.fields:
                 needs += f" (or {', '.join(self.key_argument(name) for name in spec.template.fields)})"
             raise ValueError(f"{self.model.__name__}: the key needs {needs}")
-        return spec.codec.encode(self._checked_key(spec, value))
+        stored = spec.codec.encode(self._checked_key(spec, value))
+        if not stored:
+            self.check_key_values({spec.attribute: stored}, reading=True)
+        return stored
 
     def key_from(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, Any]:
         """The stored primary key from user arguments.
@@ -2988,6 +3047,8 @@ class ModelSchema:
             }
             if self._templated_keys:
                 self.check_templates(key)
+            if not all(key.values()):
+                self.check_key_values(key)
             self.check_prefix(key)
             return key
         positional = list(args)
@@ -3019,6 +3080,8 @@ class ModelSchema:
                     break
                 key[spec.attribute] = spec.codec.encode(self._checked_key(spec, value.value))
             else:
+                if not all(key.values()):
+                    self.check_key_values(key)
                 self.check_prefix(key)
                 return key
         return self.key_from((), self.named_values(args, method))
@@ -3429,9 +3492,36 @@ _DECODE_ERRORS = (ValueError, TypeError, ArithmeticError, ValidationError)
 
 
 def _undecodable(spec: FieldSpec, raw: Any) -> FieldError:
+    return _undecodable_at(spec.name, spec.codec, raw)
+
+
+def _undecodable_at(path: str, codec: Any, raw: Any) -> FieldError:
     # Not the codec error's text, which may quote the value (int("x"), Enum("x")): values may be
     # personal data, and messages end up in logs.
-    return FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {spec.codec.describe()}", raw)
+    return FieldError(path, f"cannot decode a stored {type(raw).__name__} as {codec.describe()}", raw)
+
+
+def _decode_problems(codec: Any, raw: Any, path: str) -> list[FieldError]:
+    """What is wrong with a stored value that ``codec`` does not decode, inside nested documents too.
+
+    With the path of each problem: ``address.zip``, ``lines[2].quantity`` (a map's member by its position).
+    """
+    inner: Any = codec.inner if isinstance(codec, OptionalCodec) else codec
+    try:
+        codec.decode(raw)
+    except ItemDecodeError as error:
+        members: Iterable[tuple[str, Any]] = ()
+        if isinstance(inner, ListCodec):
+            members = ((f"{path}[{index}]", member) for index, member in enumerate(raw))
+        elif isinstance(inner, DictCodec):
+            members = ((f"{path}{map_member(position)}", raw[key]) for position, key in enumerate(raw))
+        elif error.errors:
+            return [FieldError(f"{path}.{problem.path}", problem.message, problem.value) for problem in error.errors]
+        problems = [problem for at, member in members for problem in _decode_problems(inner.inner, member, at)]
+        return problems or [FieldError(path, _inside(error), raw)]
+    except _DECODE_ERRORS:
+        return [_undecodable_at(path, codec, raw)]
+    return []
 
 
 def _compile_decoder(
@@ -3464,7 +3554,7 @@ def _compile_decoder(
     ``parse_key`` reads the ``from_key`` fields from the item's key: once, and only for a model that has
     such fields, whose code alone calls it.
     """
-    namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": _DECODE_ERRORS}
+    namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": (*_DECODE_ERRORS, ItemDecodeError)}
     template: dict[str, Any] = {}
     lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
     fields = tuple(fields)
@@ -3702,6 +3792,12 @@ def resolve_annotations(model: type[Any]) -> dict[str, Any]:
         ) from None
 
 
+def _length(options: Mapping[str, Any], name: str, where: str) -> int | None:
+    """A length constraint of a field, which must be a count (``None``: not given)."""
+    value = options.get(name)
+    return None if value is None else count(value, f"{where}: {name}", minimum=0)
+
+
 def make_field(
     model: type[Any],
     name: str,
@@ -3762,8 +3858,8 @@ def make_field(
         unique=bool(options.get("unique", False)),
         auto=auto,
         constraints=Constraints(
-            min_length=options.get("min_length"),
-            max_length=options.get("max_length"),
+            min_length=_length(options, "min_length", where),
+            max_length=_length(options, "max_length", where),
             pattern=options.get("pattern"),
             ge=options.get("ge"),
             gt=options.get("gt"),
@@ -3890,6 +3986,37 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
 def _holds_documents(codec: object) -> bool:
     inner = getattr(codec, "inner", None)
     return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
+
+
+def member_field(codec: Any, steps: Iterable[str | int]) -> FieldSpec | None:
+    """The field of a nested document that ``steps`` lead to from a value of ``codec`` (``None``: to no field)."""
+    return at_steps(codec, steps)[1]
+
+
+def at_steps(codec: Any, steps: Iterable[str | int]) -> tuple[Any, FieldSpec | None]:
+    """The codec of what ``steps`` lead to from a value of ``codec`` (``None``: unknown), and :func:`member_field`."""
+    field: FieldSpec | None = None
+    for step in steps:
+        if codec is None:
+            return None, None
+        while isinstance(codec, (OptionalCodec, RootModelCodec)):
+            codec = codec.inner
+        document = isinstance(codec, DocumentCodec) and isinstance(step, str)
+        field = schema_of(codec.model).attributes.get(step) if document else None
+        codec = codec.element() if isinstance(step, int) else codec.member(step)
+    return codec, field
+
+
+def unreadable_value(codec: Any, value: Any, *, part: bool = False) -> str | None:
+    """Why ``codec`` could not read back a stored ``value`` (see :func:`unreadable_document`; ``None``: it can)."""
+    problem = unreadable_document(codec, value, part=part)
+    if problem is not None or _holds_documents(codec):
+        return problem
+    try:
+        codec.decode(value)
+    except (*_DECODE_ERRORS, ItemDecodeError):
+        return invalid_given(_undecodable_at("", codec, value).message)
+    return None
 
 
 def unreadable_document(codec: Any, encoded: Any, *, part: bool = False) -> str | None:
