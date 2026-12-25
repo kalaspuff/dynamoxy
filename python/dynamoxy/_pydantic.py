@@ -48,6 +48,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
 from pydantic_core import PydanticUndefined, SchemaValidator
 
+from dynamoxy._ambiguity import UNREAD
 from dynamoxy._declarations import check_pydantic_markers
 from dynamoxy._utils import MISSING
 from dynamoxy.attributes import (
@@ -68,6 +69,7 @@ from dynamoxy.errors import FieldError
 from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy, state_of
 from dynamoxy.schema import (
     LIBRARY_BASES,
+    Constraints,
     FieldValue,
     ModelOptions,
     ModelSchema,
@@ -584,6 +586,36 @@ class _FieldValidator:
                     for problem in error.errors(include_url=False)
                 )
             ) from None
+
+    def limits(self) -> Constraints:
+        """The constraints that pydantic checks of every value of the field, where they are all that it does.
+
+        None when a validator or a setting may change the value after them, or assignments are not validated. Not
+        the ``pattern``: it is of Rust's syntax, which nothing here reads.
+        """
+        none = Constraints()
+        try:
+            node, fields, _ = _model_node(self.model)
+            schema = fields["fields"][self.name]["schema"]
+        except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+            return none
+        config = {**self.model.model_config, **(node.get("config") or {})}
+        changes = ("str_to_lower", "str_to_upper", "str_strip_whitespace")
+        if not config.get("validate_assignment") or any(map(config.get, changes)):
+            return none
+        while schema["type"] in ("default", "nullable"):
+            schema = schema["schema"]
+        given = {key: value for key, value in schema.items() if key in _LIMITS and value is not None}
+        if schema["type"] not in ("str", "int", "float", "decimal") or schema.keys() - given.keys() - _NO_CHANGE:
+            return none
+        if "pattern" in given:
+            given["pattern"] = UNREAD
+        return Constraints(**given)
+
+
+_LIMITS = frozenset({"min_length", "max_length", "pattern", "ge", "gt", "le", "lt"})
+#: Keys of a core schema that change no value.
+_NO_CHANGE = frozenset({"type", "strict", "metadata", "ref", "serialization", "max_digits", "decimal_places"})
 
 
 def _unchanged(value: Any) -> Any:

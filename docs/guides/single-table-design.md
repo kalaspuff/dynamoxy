@@ -237,14 +237,40 @@ datetimes, UUIDs and enum members are not checked; characters the template does 
 `-`, `/`) are values like any other.
 
 **Put a separator between any two values.** Letters and digits separate nothing, as every text holds them:
-`"T{tenant_id}U{user_id}"` renders `T1U2U3` for tenant `1` with user `2U3` and for tenant `1U2` with user `3`, and
-`"{tenant_id}{user_id}"` renders `123` for tenant `1` with user `23` and for tenant `12` with user `3`.
-A user who chooses such an id reads and replaces the other tenant's item. dynamoxy checks no
-values for such a template, and does not refuse it: write `"T#{tenant_id}#{user_id}"`. A format that cuts text (`{user_id:.8}`), or pads
-it (`{user_id:>8}`), makes keys equal too.
+`"T{tenant_id}U{user_id}"` renders `T1U2U3` for tenant `1` with user `2U3` and for tenant `1U2` with user `3`. A user
+who chooses such an id would read and replace the other tenant's item. dynamoxy refuses such a template of a table key, an index
+key or a `unique` value with `TypeError` when the model is first used, and the message shows two sets of values with one key. Write
+`"T#{tenant_id}#U#{user_id}"`.
 
-A layout whose values must hold a separator names their fields in a `dynamoxy.KeyTemplate`, and
-takes on telling the values apart (here the path is the last value of its key):
+Values that cannot run into each other need no separator, and stay allowed: UUIDs, dates and ISO times, a number beside a
+letter (`"T{tenant_id}U{n}"`), members of an `Enum` of which none starts another, text with a `pattern=` or of a fixed length
+(`min_length=2, max_length=2`), and a padded number whose bounds fit its width (`{n:03d}` with `ge=0, le=999`; without
+them, 1000 has four digits). Constraints do not count if the field has validators too, which may change the value after them.
+Pydantic's lengths and bounds count as well, and writes then check them again, also of an instance from `model_copy(update=...)`. Its
+`pattern=` does not count: put a separator there, or use a fixed length. An `update()` whose arithmetic (`add()`) breaks a bound that an
+index key or unique value relies on raises `ValidationError` before anything is written.
+What a codec of your own writes is not known: put a separator beside it, and let it write none.
+
+A format that cuts text (`{user_id:.8}`) or pads it (`{user_id:>8}`) gives different values one text on its own. That is
+not refused, as it may be meant (`{created_at:%Y-%m}`, a partition for each month): don't use one where the key has to tell the values apart.
+
+Where a table's keys have such a form already, name the choice, and make sure in your code that no two items get one key
+(here, by issuing the ids yourself):
+
+```python
+class LegacyMember(dynamoxy.Model, table="legacy"):
+    pk: Attr[str] = partition_key(
+        template=dynamoxy.KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous=True)
+    )
+    tenant_id: Attr[str]
+    user_id: Attr[str]
+```
+
+A separator would change the keys of the stored items; [the upgrade notes](../../CHANGELOG.md#ambiguous-key-templates)
+say how to move them ([ADR 0067](../adr/0067-a-key-says-its-values.md)).
+
+A layout whose values must hold a separator names their fields in a `dynamoxy.KeyTemplate`. One field of a
+template can do so, as the separators of the others still tell the values apart; with two, the template needs `allow_ambiguous=True` as well:
 
 ```python
 class StoredFile(dynamoxy.Model, table="app", entity="StoredFile"):
@@ -315,7 +341,7 @@ assert set((await devices.scan().all())[1]) == {"pk", "sk", "celsius"}
   (`Reading.sk.begins_with(...)`, `between()`), or the instances in Python. A `unique` field, an index key and
   `Projection.include()` need an attribute, and are refused when the class is defined. For an index on such a value,
   add an attribute that is stored: `device: Attr[str] = field(template="{device_id}")`.
-- **Templates that leave doubt are refused** when the class is defined, with a `TypeError` that says why: a separator must stand
+- **Templates that leave doubt are refused** when the model is first used, with a `TypeError` that says why: a separator must always stand
   between any two values, at most one of a key's values may hold a separator (`allow_separators`, or the `:` of a
   datetime in `"{at}:{seq}"`), and a format must not lose a part of the value (`{at:%Y-%m}`).
 - **Keys must have the form that the model writes.** A key that does not match the template, or that holds a
