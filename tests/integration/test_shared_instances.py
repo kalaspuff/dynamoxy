@@ -2727,3 +2727,46 @@ async def test_a_save_answered_after_a_later_one_leaves_the_instance_as_it_is(cl
     await tallies.save(tally)
     now = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (now.views, now.clicks) == (2, 1)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("model", [Tally, VersionedTally])
+@pytest.mark.parametrize("between", ["put", "update"])
+async def test_an_update_made_again_after_another_cut_write_changes_what_that_one_stored(
+    client: dynamoxy.Client, model: Any, between: str
+) -> None:
+    """It is found below the other one, but is no repeat: it was answered, and the other's value stayed."""
+    tallies: Tallies = client.model(model)
+    tally = await tallies.create(model(tally_id="t1"))
+    await held_back_cut(client, tallies.update(tally, model.clicks.set(5)))
+    if between == "put":
+        tally.clicks = 9
+        await held_back_cut(client, tallies.put(tally))
+    else:
+        await held_back_cut(client, tallies.update(tally, model.clicks.set(9)))
+    tally.views = 7
+    await tallies.update(tally, model.clicks.set(5))
+    assert (tally.views, tally.clicks) == (7, 5)
+    await tallies.save(tally)
+    now = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
+    assert (now.views, now.clicks) == (7, 5)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_made_again_after_a_cut_put_does_not_take_back_a_write_answered_meanwhile(
+    client: dynamoxy.Client,
+) -> None:
+    """The next put() stored the item of the cut one over the answered update."""
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    await held_back_cut(client, click(client, tally, "update"))
+    await held_back_cut(client, tallies.put(tally))
+    again = await answers.hold("UpdateItem", click(client, tally, "update"), refused=True)
+    await tallies.update(tally, VersionedTally.views.add(7))
+    with contextlib.suppress(dynamoxy.VersionConflictError):
+        await again()
+    assert tally.views == 7
+    with contextlib.suppress(dynamoxy.VersionConflictError):
+        await tallies.put(tally)
+    now = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert now.views == 7

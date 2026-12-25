@@ -4607,10 +4607,13 @@ class Repository[M]:
             (earlier, item), found = found, None
             basis = basis or self._update_basis(own, actions, upsert=upsert)
             if (
-                same := self._first_attempt(unsettled, earlier, (tuple(actions), condition, upsert), token)
+                same := self._first_attempt(unsettled, earlier, basis, (tuple(actions), condition, upsert), token)
             ) is not None:
                 self._emit_settled("update")
-                self._take(own, self._basis_of_same(basis, earlier), item, applied=False)
+                answers = self._basis_of_same(basis, earlier)
+                if same is not earlier and earlier.basis is not None:
+                    answers.settled = (earlier.basis,)  # which holds another update than this one
+                self._take(own, answers, item, applied=False)
                 await self._end_same(own, state, same, puts)
                 return own
             view = self._view(own, earlier, item, "update", view)
@@ -4620,6 +4623,7 @@ class Repository[M]:
         self,
         pending: list[_WritePlan],
         found: _WritePlan,
+        basis: _Basis,
         call: tuple[tuple[UpdateAction, ...], Condition | None, bool],
         token: str | None,
     ) -> _WritePlan | None:
@@ -4628,10 +4632,16 @@ class Repository[M]:
         One that was ``pending`` at the call, though another task's read or answer ended it since, and that no other
         call was told of. Two tokens name two updates; one that is made again with a ``token`` for the first time, or
         without the one that it had, is the same.
+
+        Not one before a write that was called between it and this call (of ``basis``), nor before a put: this call
+        may be meant to change what that one stored.
         """
         chain = found.basis.chain() if found.basis is not None else []
         for one in pending:
-            stored = one is found or any(one.basis is basis for basis in chain)
+            stored = one is found
+            if not stored and one.basis is not None and any(one.basis is known for known in chain):
+                since = itertools.takewhile(lambda known, first=one.basis: known is not first, chain)
+                stored = all(known.stores is not None and not one.basis.at < known.at < basis.at for known in since)
             waits = stored and one.mode == "update" and not one.told and (token is None or one.token in (None, token))
             if waits and one.call is not None and self._same_update(one.call, call):
                 return one

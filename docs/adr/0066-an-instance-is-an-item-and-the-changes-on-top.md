@@ -52,7 +52,8 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
-  too when another one was made on its item meanwhile (`_first_attempt()`). Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to
+  too when another task's update was made on its item meanwhile (`_first_attempt()`). It is not when a write was called between the two attempts, or a put is on top of the first: after a
+  cut `set(5)` and a cut `set(9)`, another `set(5)` changes the value again. Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to
   the retry, or forgets it.
 
 What tells that values belong together, when tasks share an instance:
