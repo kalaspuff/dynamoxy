@@ -1871,6 +1871,28 @@ async def test_a_create_is_settled_after_it_failed_to_settle(client: dynamoxy.Cl
     assert await _hits(client) == counter.hits == 1
 
 
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize(
+    ("first", "second", "hits"),
+    [("one", "two", 2), ("one", "one", 1), (None, "two", 1), ("one", None, 1), (None, None, 1)],
+)
+async def test_two_updates_with_tokens_of_their_own_count_twice_though_the_first_was_cut(
+    client: dynamoxy.Client, first: str | None, second: str | None, hits: int
+) -> None:
+    """Two tokens name two updates (#507). One given to a call that is made again names none before it."""
+    counters = client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+
+    def hit(token: str | None) -> Awaitable[Counter]:
+        options: dict[str, Any] = {} if token is None else {"token": t(token)}
+        return counters.update(counter, Counter.hits.add(1), **options)
+
+    await cut(client, "UpdateItem" if first is None else "TransactWriteItems", hit(first))
+    await hit(second)
+    stored = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
+    assert (counter.hits, stored.hits) == (hits, hits)
+
+
 async def test_a_token_repeats_the_same_request_whatever_was_cut_before_or_since(client: dynamoxy.Client) -> None:
     late, counters = await _late(client, Counter), client.model(Counter)
     key = Counter.counter_id.eq("c1")

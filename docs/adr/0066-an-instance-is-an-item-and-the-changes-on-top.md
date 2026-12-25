@@ -51,7 +51,10 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   is a change, and an action that changes a part of such a value is refused.
 * **A call that finds an earlier write stored** is made on that write's item with the changes on top (`_View`), an object of its own. The instance itself
   takes both items when the call is answered. A call that is cut or refused therefore leaves the instance as it was, without anything to put back.
-* **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it.
+* **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
+  too when another task's update was made on its item meanwhile (`_first_attempt()`). It is not when a write was called between the two attempts, or a put is on top of the first: after a
+  cut `set(5)` and a cut `set(9)`, another `set(5)` changes the value again. Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to
+  the retry, or forgets it.
 
 What tells that values belong together, when tasks share an instance:
 
@@ -63,10 +66,11 @@ What tells that values belong together, when tasks share an instance:
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
 * With a `version()`, an answer that comes late does not take the instance back (`_holds_newer()`). A write that checked its version made the item that came right after the one it was made on,
   so any other item that the instance holds by then is a newer one: that of a `put()`, or of a read. The older item in the instance would be refused by a `save()`, but the next `put()`, which checks nothing,
-  would store it over an answered write. Of two answered `put()` calls, the one that was called later counts (`ModelState.put_at`). A `save()` or `put()` made again that finds its cut first attempt
-  goes by the version of the last attempt, and still takes the instance back when another task's update was answered meanwhile.
+  would store it over an answered write. Of two answered `put()` calls, the one that was called later counts (`ModelState.put`), also without a `version()`. A write made again that finds its cut
+  first attempt goes by the item which that one was made on. A `put()` checks nothing: when one is among the writes that the answered one was made on, only a later `put()`, called once that one was found
+  stored, is known to be newer (`_Basis.found`). In any other case nothing tells the order, and the instance is behind its item.
 * Without one, nothing checks that no other writer came between. A change goes on top of the item unless it would undo what another writer stored in the same field
-  (`_contradicted()`): the item's value is then neither the one that the instance was given last, nor one that its own cut writes may have left, nor the change itself. The change stays in the
+  (`_contradicted()`): the item's value is then neither the one that the instance was given last, nor one that its own cut writes may have left, nor the change itself. Items are compared by what they read as, so that a default which another writer stored is no change. The change stays in the
   instance, `dynamoxy.changes()` shows it, and the field is noted as astray: a `save()` or `put()` is refused and names it. That ends, field by field, once an update
   sets the field, whose action says what is to be stored whatever the item holds, once the instance is given the stored value, or once it is read again. Other changes do not matter to it.
   Before this ADR such an update dropped the change without an error, and the `save()` kept the other writer's value by that. A `save()` with no write of the
@@ -119,3 +123,13 @@ Pickled instances name the values that came with the item by field, as Python va
   An update without `token=` that was cut, and that another task's answer or read brought into the shared instance, counts again when it is made again: nothing tells it from a second one.
   Two `put()` calls that overlap may be applied in the other order than they were called, which no answer tells. The instance may then hold the older one of them.
   With a `version()`, an `update()` that was made on the one and is answered after the other shows that: `put()` and `save()` are refused until a `refresh()`.
+* These limits are known, and left ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): each would take a case of its own in the write path. The guide on retries says
+  [what avoids them](../guides/errors-and-retries.md#what-an-instance-cannot-see). All but the last are of models without a `version()`:
+  * An update without `token=` that was cut counts twice, when it is made again and another task's update with a token is answered while the repeat waits. The answer does not say that its item held the cut one.
+  * A cut `save()` that lands late, and is made again, leaves the instance without another task's answered update, which it had replaced in the table already.
+  * A copy or pickle made after a cut `save()` or `batch_put()` knows nothing of that write, so that a field set back on it is none of its changes.
+  * An update that is answered after another task refreshed and deleted the instance replaces what was assigned since.
+  * A `save()` is refused after three calls overlapped, or two that changed one attribute, also when the instance holds the stored item.
+  * The first use of a token ends in `IdempotentParameterMismatchError` after a cut `save()` of a model with guards: the first request was refused, and DynamoDB keeps its token.
+  * A value of a type without `__eq__` whose codec writes another text each time counts as changed by another writer whenever that writer stored the field. Comparing
+    what such values read as would take an `__eq__`.
