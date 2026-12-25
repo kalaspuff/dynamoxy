@@ -295,15 +295,20 @@ class _Basis:
         checked: bool = False,
     ) -> None:
         #: Which call of the instance it is: a later one has a higher number.
-        self.at: int = 0
+        self.at: int
         #: ``ModelState.reads``, ``fell``, ``last`` and ``sets`` then.
-        self.reads: object = None
-        self.fell: object = None
-        self.base: dict[str, Any] | None = None
-        self.sets: dict[str, object] | None = None
+        self.reads: object
+        self.fell: object
+        self.base: dict[str, Any] | None
+        self.sets: dict[str, object] | None
         if state is not None:
             state.calls = self.at = state.calls + 1
-            self.reads, self.fell, self.base, self.sets = state.reads, state.fell, state.last, state.sets
+            self.reads, self.fell, self.sets = state.reads, state.fell, state.sets
+            stored = state.stored
+            # (Without a call for most: a batch makes one of these for each item.)
+            self.base = state.last if stored is None and (state.forgotten or state.given) else stored
+        else:
+            self.at, self.reads, self.fell, self.base, self.sets = 0, None, None, None, None
         #: The attributes that an update sets, and whether it replaces them or changes a part. ``None``: it is a put.
         self.stores: dict[str, bool] | None = stores
         #: The actions of an update that the application gave, and those that say what a ``patch()`` of the item stores.
@@ -318,7 +323,7 @@ class _Basis:
         self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held.
         self.checked: bool = checked
-        #: The version that it stores, if any: a later attempt of an update stores another (:func:`_same_version`).
+        #: The version that it leaves, if any: a later attempt of an update stores another (:func:`_same_version`).
         self.left: Any = None
 
     def on(self, settled: tuple[_Basis, ...]) -> _Basis:
@@ -2150,7 +2155,7 @@ class Repository[M]:
             state.repository = self
             if state.loose is not None:
                 state.loose = None
-            if basis is None or (not overtaken and state.fell is basis.fell):
+            if (state.unread or state.astray) and (basis is None or (not overtaken and state.fell is basis.fell)):
                 state.caught_up()
 
     def _take_changes(self, instance: M, basis: _Basis, item: dict[str, Any]) -> None:
@@ -3704,6 +3709,8 @@ class Repository[M]:
             write.found = view.found if view is not None else ()
             assert basis is not None
             basis.checked, basis.left = expected is not None, stored_version
+            if not changing and expected is not None and schema.version_field is not None:
+                basis.left = schema.version_field.codec.encode(expected)  # the item stays as it is
         return write
 
     def _update_basis(self, instance: M, actions: Sequence[UpdateAction], *, upsert: bool) -> _Basis:
@@ -4337,7 +4344,10 @@ class Repository[M]:
         if edit.written:
             state.note_write(key, puts)
         try:
-            self._take(own, self._patched_basis(basis, found, edit), left, "patch", applied=edit.written)
+            basis = self._patched_basis(basis, found, edit)
+            if edit.left is None and version is not None:
+                basis.left = left.get(version.attribute)  # nothing was written: the item stays as it is
+            self._take(own, basis, left, "patch", applied=edit.written)
         except Exception:
             if edit.written:
                 self._fall_behind(own)

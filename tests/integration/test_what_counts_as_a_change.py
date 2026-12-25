@@ -504,6 +504,50 @@ async def test_a_patch_answered_after_a_later_put_does_not_take_the_instance_bac
     assert (stored.value, stored.note) == (7, "put")
 
 
+class Plain(Model, table="changes-plain-readings"):
+    reading_id: Attr[str] = partition_key()
+    value: Attr[int] = field(default=0)
+    note: Attr[str] = field(default="")
+    version: Attr[str] = dynamoxy.version()
+
+
+@pytest.mark.parametrize("model", [Reading, Plain])
+@pytest.mark.parametrize("values", [{"note": "as it is"}, {}])
+@pytest.mark.parametrize("operation", ["put", "save"])
+async def test_a_patch_that_writes_nothing_takes_back_no_write_answered_meanwhile(
+    client: dynamoxy.Client, model: Any, values: dict[str, Any], operation: str
+) -> None:
+    await client.create_tables(model)
+    readings = client.model(model)
+    reading = await readings.put(model(reading_id="r1", note="as it is"))
+    paused, go_on = asyncio.Event(), asyncio.Event()
+
+    async def wait(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation != "PutItem" and not paused.is_set():
+            paused.set()
+            await go_on.wait()
+        return response
+
+    client.use(wait)
+    patch = asyncio.create_task(readings.patch(reading, values, fields=[model.note]))
+    await paused.wait()
+    reading.value, reading.note = 7, "later"
+    if model is Plain and values and operation == "save":  # that patch is an update, and stored another version
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await readings.save(reading)
+        go_on.set()
+        await patch
+        return
+    await getattr(readings, operation)(reading)
+    go_on.set()
+    await patch
+    assert (reading.value, reading.note) == (7, "later")
+    await readings.put(reading)
+    stored = await readings.get_or_raise(model.reading_id.eq("r1"), consistent=True)
+    assert (stored.value, stored.note) == (7, "later")
+
+
 class Line(dynamoxy.Document):
     """Equal to any line with its number."""
 
