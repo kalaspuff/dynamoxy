@@ -157,6 +157,7 @@ assert await list_articles("a1", ["title"]) == []
   refuses such text values with `ValidationError` before any request, and refuses values of a key
   field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
   names the field in `KeyTemplate(..., allow_separators=[...])` ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
+  Ids that people choose freely, such as a tenant's name, need [an encoded form](patterns.md#multi-tenancy) there.
 - **A key says its values.** A template that can give two sets of values one key (`"T{tenant_id}U{user_id}"`) raises `TypeError` when the
   model is first used: put a `#` between the values ([single-table design](single-table-design.md#separators-in-values)). Search
   the code for `allow_ambiguous=True`, which accepts such a template: a user who chooses an id there may reach another tenant's item

@@ -131,7 +131,7 @@ needs `populate_by_name=True`: without it the model raises `TypeError` when it i
 | `SortKey(template=None)` | sort key |
 | `Unique()` | unique value with guard items |
 | `AttributeName("name")` | stored attribute name |
-| `Template("STATUS#{status}")` | derived field |
+| `Template("STATUS#{status}")` | derived field; takes a [`KeyTemplate`](single-table-design.md#separators-in-values) too, as the keys' `template=` does |
 | `FromKey()`, `FromKey("if_missing")` | read from the stored key, for items that hold the value in their key only ([guide](single-table-design.md#values-that-only-the-keys-hold)) |
 | `CreatedAt()`, `UpdatedAt()`, `Version()` | automatic fields (declare them optional with a `None` default); `CreatedAt("iso_z")` chooses a timestamp format |
 | `TTL()` | the Time to Live attribute (epoch seconds), set like any field: `Annotated[datetime \| None, TTL()] = None` for items that may never expire, `Annotated[datetime, TTL()]` when every item must |
@@ -144,8 +144,10 @@ alias, two that contradict each other, and a `dynamoxy.field()` as the default w
 Templated keys and derived fields are not the constructor's to set: declare them optional with a
 `None` default, and writes render them
 (`pk: Annotated[str | None, dynamoxy.PartitionKey(template="TENANT#{tenant_id}")] = None`,
-`email_key: Annotated[str | None, dynamoxy.Template("EMAIL#{tenant_id}#{email}"), dynamoxy.Unique()] = None`
-for an email unique per tenant).
+`email_key: Annotated[str | None, dynamoxy.Template(dynamoxy.KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"])), dynamoxy.Unique()] = None`
+for an email unique per tenant). Reads take the template's fields, of an index too:
+`query(attr(Order.tenant_id).eq("t1"), attr(Order.status).eq("paid"), index=Order.by_status)` for an index on
+`Template("{tenant_id}#{status}")`.
 
 Class keywords are the same as for native models, including `datetime_format`
 (`class Customer(dynamoxy.PydanticModel, table="customers", datetime_format="iso_z")` stores
@@ -217,7 +219,7 @@ namespace that has it.
   `[pydantic-mypy]` section: without them the plugin types constructor values as `Any` and takes
   any keyword, where pyright, pyrefly, ty and mypy without the plugin refuse wrong values and
   names.
-- Defaults for automatic fields must be `None`; dynamoxy fills them on write.
+- Defaults for automatic fields must be `None`; dynamoxy fills them on write (a `created_at` with another default would store that default).
 - `model_config = ConfigDict(use_enum_values=True)` works: instances hold the members' values,
   which are stored as for enum fields.
 - A `default_factory` that takes the validated data (`Field(default_factory=lambda data:

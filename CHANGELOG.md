@@ -58,8 +58,13 @@ def check(base: type) -> None:
 
 
 check(dynamoxy.Model)
-check(dynamoxy.PydanticModel)  # with pydantic installed
+try:
+    check(dynamoxy.PydanticModel)
+except ImportError:
+    pass  # without pydantic there are no such models
 ```
+
+A process starts with such a model all the same, and fails when it first uses it: keep the check as a test (`dynamoxy.schema_of(...)` of each of your models).
 
 **2. Keep the keys you have.** Stored items stay as they are, and are read as before, once the template names the choice. Nothing has to be moved:
 
@@ -67,7 +72,15 @@ check(dynamoxy.PydanticModel)  # with pydantic installed
 pk: Attr[str] = partition_key(template=dynamoxy.KeyTemplate("T{tenant_id}U{user_id}", allow_ambiguous=True))
 ```
 
-0.10.0 does not know `allow_ambiguous`: the change ships with the new version. Then make sure that no two items get one key. Often a constraint is enough, and
+0.10.0 does not know `allow_ambiguous` and raises `TypeError` when the model is defined: deploy the change together with the new version, and take both back in a rollback.
+What is left to you depends on the key:
+
+- **The table's key or a `unique` value**: make sure that no two items get one.
+- **The key of an index**: items may share it, and no item is lost. But a query for one pair of values returns those of the other pair too, so filter on the
+  fields: `entries.query(Entry.region.eq(region), Entry.branch.eq(branch), index=Entry.by_branch).filter((Entry.region == region) & (Entry.branch == branch))`.
+  Other programs that read the index have to do the same, and had to before.
+
+Often a constraint is enough, and
 the option is not needed: `tenant_id: Attr[str] = field(pattern="[0-9]+")` keeps the `U` out of the tenant (pydantic's lengths and bounds count too, but not its `pattern`). Use it only if all stored values fit it, as writes of others are refused.
 
 **3. Or add a separator, where people choose the values.** `"T#{tenant_id}#U#{user_id}"` renders **other keys**: reads by key and queries no longer find the items stored
