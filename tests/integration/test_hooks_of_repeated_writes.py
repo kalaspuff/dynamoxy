@@ -572,6 +572,47 @@ async def test_a_put_whose_hooks_ran_longer_than_those_of_a_cut_one_counts_once(
     assert (await cards.stored())["uses"] == card.uses == 2
 
 
+@pytest.mark.parametrize("failure", ["throttled", "hook"])
+@pytest.mark.parametrize("late", ["save", "put"])
+@PUTS
+async def test_a_put_that_fails_after_a_cut_one_keeps_what_the_hook_of_that_one_made(
+    client: dynamoxy.Client, late: str, put: str, failure: str
+) -> None:
+    """The cut one may have stored a token that its hook makes once: the next ``save()`` stored a second one."""
+    cards = Cards(client, Card)
+    card = await cards.loaded(Card)
+    tasks: list[asyncio.Task[Any]] = []
+    waits, goes_on = asyncio.Event(), asyncio.Event()
+    made: list[str] = []
+
+    async def token(one: Any, _: HookContext) -> None:
+        if tasks and asyncio.current_task() is tasks[0]:
+            waits.set()
+            await goes_on.wait()
+            if failure == "hook":
+                raise dynamoxy.ThrottlingError("the hook's")
+        if not one.marks:
+            made.append(f"token {len(made)}")
+            one.marks.append(made[-1])
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "PutItem" and asyncio.current_task() is tasks[0]:
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", token, model=Card)
+    client.use(fail)
+    tasks.append(asyncio.create_task(getattr(cards.repository, late)(card)))
+    await waits.wait()
+    await cards.cut_call(getattr(cards.repository, put)(card))
+    goes_on.set()
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await tasks[0]
+    assert (await cards.stored())["marks"] == card.marks == ["token 0"]
+    await getattr(cards.repository, put)(card)
+    assert (await cards.stored())["marks"] == card.marks == ["token 0"]
+
+
 async def test_many_puts_at_once_that_fail_leave_nothing_of_their_hooks(client: dynamoxy.Client) -> None:
     cards = Cards(client, Card)
     card = await cards.loaded(Card)

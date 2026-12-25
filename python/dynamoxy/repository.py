@@ -426,7 +426,19 @@ class _Beside(NamedTuple):
 class _Hooked:
     """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
 
-    __slots__ = ("before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "runs", "stored")
+    __slots__ = (
+        "before",
+        "beside",
+        "beside_left",
+        "called",
+        "failed",
+        "held",
+        "keeps",
+        "left",
+        "reads",
+        "runs",
+        "stored",
+    )
 
     def __init__(self, schema: ModelSchema, instance: Any) -> None:
         """Before the hooks run, which change values in place."""
@@ -443,6 +455,8 @@ class _Hooked:
         self.left: dict[str, Any] = {}
         self.failed: bool = False
         self.runs: bool = True
+        #: Whether a later put ended while its hooks ran: what it finds changed may be that one's, and stored.
+        self.keeps: bool = False
         if state is not None:
             state.hooked = [*(state.hooked or ()), self][-_UNDER_WAY:]
 
@@ -519,11 +533,13 @@ class _Hooked:
         if state is not None and state.hooked and self in state.hooked:
             at = state.hooked.index(self)
             running = [one for one in state.hooked[:at] if one.runs]  # it stored nothing of theirs
+            for one in running:
+                one.keeps = True
             state.hooked = [*running, *state.hooked[at + 1 :]] or None
 
     def _put_back(self, schema: ModelSchema, instance: Any) -> None:
-        if not self._is_current(schema.state(instance)):
-            return  # its values may be newer
+        if self.keeps or not self._is_current(schema.state(instance)):
+            return  # its values may be newer, or stored
         for name, value in self.before.items():
             if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
