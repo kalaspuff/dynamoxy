@@ -219,6 +219,10 @@ class NativeAdapter:
         instance.__dict__.update(values)
         return instance
 
+    def duplicate(self, instance: Any) -> Any:
+        """A shallow copy with a state of its own, whatever ``__copy__()`` its class has."""
+        return Model.__copy__(instance)
+
     def assign(self, instance: Any, source: Any, names: Iterable[str]) -> None:
         """Sets the fields ``names`` of ``instance`` to those of ``source`` (without validation)."""
         values = source.__dict__

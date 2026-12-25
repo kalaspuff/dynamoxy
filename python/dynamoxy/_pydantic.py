@@ -132,6 +132,10 @@ class PydanticAdapter:
         instance.__dict__[name] = value
         instance.__pydantic_fields_set__.add(name)
 
+    def duplicate(self, instance: Any) -> Any:
+        """A shallow copy with a state of its own, whatever ``__copy__()`` its class has."""
+        return PydanticModel.__copy__(instance)
+
     #: Pydantic computes defaults from data itself (``default_factory=lambda data: ...``).
     computes_value_defaults = True
 

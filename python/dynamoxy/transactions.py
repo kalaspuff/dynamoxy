@@ -440,7 +440,6 @@ class Transaction:
                 if self.token is None or not self._applied_before(error, owners):
                     if self.token is not None and self._outdated(error, owners):
                         self.client._used_up.used_up(self.token, sent)
-                    _undo_hooks(plans)
                     self._explain(error, owners)
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
@@ -472,7 +471,6 @@ class Transaction:
                     self._keep_pending(plans)
                     raise
             except DynamoxyError:  # an answer: nothing was applied
-                _undo_hooks(plans)
                 raise
             except BaseException:
                 # Cut once the request may have been sent (cancelled): each instance keeps its
@@ -548,11 +546,7 @@ class Transaction:
     async def _plan(self) -> tuple[list[dict[str, Any]], list[tuple[int, _WritePlan | None, Any]], list[_WritePlan]]:
         """Plans every step (running ``before_*`` hooks): the operations, their owners and the plans."""
         plans: list[_WritePlan] = []
-        try:
-            operations, owners = await self._plan_steps(plans)
-        except BaseException:
-            _undo_hooks(plans)
-            raise
+        operations, owners = await self._plan_steps(plans)
         return operations, owners, plans
 
     async def _plan_steps(
@@ -884,12 +878,6 @@ class Transaction:
     ) -> None:
         if exc_type is None:
             await self.commit()
-
-
-def _undo_hooks(plans: list[_WritePlan]) -> None:
-    """The transaction was not made: its puts leave nothing of their ``before_save`` hooks in the instances."""
-    for plan in plans:
-        plan.undo_hooks()
 
 
 def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type[Any]:

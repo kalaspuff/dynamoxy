@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
-from dynamoxy.repository import _Basis, _Hooked, note_loose
+from dynamoxy.repository import _Basis, _View, note_loose
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -61,7 +61,6 @@ class _Write:
     __slots__ = (
         "basis",
         "held",
-        "hooked",
         "identity",
         "instance",
         "item",
@@ -71,6 +70,7 @@ class _Write:
         "repository",
         "table",
         "values",
+        "view",
         "was",
     )
 
@@ -86,17 +86,19 @@ class _Write:
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
         self.basis: Any = None  # the _Basis of a put as it was queued
-        self.hooked: _Hooked | None = None  # what its before_save hooks changed in the instance
+        self.view: _View | None = None  # the copy of the instance that its before_save hooks ran on
         self.left: Any = None  # what the instance held as a delete was queued (ModelSchema.leaves)
         self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
-    def of(self, repository: Repository[Any], instance: Any, state: ModelState | None) -> Self:
+    def of(
+        self, repository: Repository[Any], instance: Any, state: ModelState | None, basis: _Basis | None = None
+    ) -> Self:
         """This write as one of ``instance``, whose ``state`` is as it was when the item was made from it."""
         self.repository, self.instance = repository, instance
         if state is not None:
             state.puts += self.kind == "put"
-            self.basis, self.number = _Basis(state), state.puts
+            self.basis, self.number = basis or _Basis(state), state.puts
             self.basis.item = self.item
             if self.kind == "delete":
                 self.left = repository.schema.leaves(instance, state)
@@ -109,21 +111,31 @@ class _Write:
     def is_of_its_instance(self) -> bool:
         """Whether the instance still has the key it was queued with: it may be reused for another item."""
         try:
-            return self.identity == stored_identity(self.repository._target_key(self.instance))
-        except Exception:  # noqa: BLE001 - no key, or not the one of the item it was loaded from
-            return self._makes_its_key()
+            if self.identity == stored_identity(self.repository._target_key(self.instance)):
+                return True
+        except Exception:  # noqa: BLE001, S110 - no key, or not the one of the item it was loaded from
+            pass
+        return self._makes_its_key()
 
     def _makes_its_key(self) -> bool:
-        """Whether the instance has no key yet, and gets it from this put: one made of ``created_at()``.
+        """Whether the instance has no key yet, and gets it from this put: of ``created_at()`` or a hook.
 
         Each put of such an instance is another item until then, and the instance is the last one's.
         """
         schema = self.repository.schema
         state = schema.state(self.instance)
-        if self.kind != "put" or state is None or state.stored is not None or state.puts != self.number:
+        if self.kind != "put" or state is None or state.puts != self.number:
             return False
         values = schema.values(self.instance)
-        given = {name: self.values[name] for name, held in self.held.items() if held is None and not values.get(name)}
+        if self.view is not None and state.stored is self.basis.base:
+            made, held = schema.values(self.view.instance), self.view.values
+            given = {name: value for name, value in made.items() if not schema.differs(name, values[name], held[name])}
+        elif state.stored is None:
+            given = {
+                name: self.values[name] for name, held in self.held.items() if held is None and not values.get(name)
+            }
+        else:
+            return False
         try:
             return bool(given) and self.identity == stored_identity(schema._key_from_values({**values, **given}))
         except Exception:  # noqa: BLE001 - no key all the same
@@ -153,14 +165,6 @@ class _Write:
         if self.kind == "put" and self.instance is not None and self.is_of_its_instance():
             note_loose(self.repository.schema.state(self.instance), self.basis)
 
-    def undo_hooks(self) -> None:
-        """Puts back what the hooks of a put that is given up changed in the instance, if it is still this item's."""
-        if self.hooked is None:
-            return
-        self.hooked.failed = True  # else, the instance is another item's now: with the last put of it that is given up
-        if self.is_of_its_instance():
-            self.hooked.undo(self.repository.schema, self.instance)
-
     def finish(self) -> None:
         """Makes the instance what the write left, if it is still this item's.
 
@@ -184,7 +188,7 @@ class _Write:
         if state is not None:
             state.note_write(self.item, self.number - (self.kind == "put"))  # the puts before it are older
         if self.kind == "put":
-            repository._apply(instance, values, self.item, self.basis)
+            repository._apply(instance, values, self.item, self.basis, self.view)
         else:
             repository._apply(instance, values, None, left=self.left)
         if state is not None:
@@ -308,9 +312,7 @@ class BatchWriter:
 
     async def _queue(self, write: _Write) -> None:
         slot = (write.table, write.identity)
-        replaced = self._pending.pop(slot, None)
-        if replaced is not None:
-            replaced.undo_hooks()  # once the newer put is given up too, if it is one of the same instance
+        self._pending.pop(slot, None)
         self._pending[slot] = write
         self._queued[slot] = next(self._numbers)
         if len(self._pending) >= self.flush_size and not self._aborted:
@@ -345,30 +347,24 @@ class BatchWriter:
         repository = self._repository(model, item)
         repository._refuse_partial(item, "put()")
         given = _start_over(repository, item)
-        hooked: _Hooked | None = None
-        if self.client.hooks.has("before_save", model):
-            hooked = await repository._run_before_save(item, "batch_put")
-            if given is None:  # a hook may make the key
-                _start_over(repository, item)
-            else:
-                _go_on(repository, item, given)
-            if (state := repository.schema.state(item)) is not None:
-                hooked.stored = state.stored
         schema = repository.schema
-        try:
-            prepared, values, _ = repository._prepare(item, "batch")
-        except BaseException:
-            if hooked is not None:
-                hooked.undo(schema, item)
-            raise
+        state, source, view, basis = schema.state(item), item, None, None
+        if self.client.hooks.has("before_save", model):
+            view, basis = await repository._run_before_save(item, "batch_put")
+            source = view.instance
+            copied = schema.state(source)
+            if copied is not None and state is not None:
+                copied.flushed = state.flushed
+            if given is None:  # a hook may make the key
+                _start_over(repository, source)
+            else:
+                _go_on(repository, source, given)
+        prepared, values, _ = repository._prepare(source, "batch")
         write = _Write(repository.table_name, "put", prepared, self._identity(schema.key_values(prepared)))
         write.values = values
         write.held = {name: schema.adapter.get(item, name) for name in schema._assignable if name in values}
-        write.of(repository, item, schema.state(item))
-        if write.basis is not None:
-            write.basis.hooked = hooked
-            write.basis.called = hooked.called if hooked is not None else None
-        write.hooked = hooked
+        write.view = view
+        write.of(repository, item, state, basis)
         await self._queue(write)
 
     @overload
@@ -455,8 +451,6 @@ class BatchWriter:
         except BaseException as error:
             # Nothing was sent: the writes stay queued, but for the one that the exception reports.
             self._requeue(pending, taken, without=failed if isinstance(error, Exception) else None)
-            if failed is not None and isinstance(error, Exception):
-                pending[failed].undo_hooks()
             raise
         if not writes:
             return
@@ -488,7 +482,6 @@ class BatchWriter:
             for write in of_instances:
                 if (write.table, write.kind, stored_identity(write.item)) in left:
                     write.doubt()  # a request that failed may have been applied
-                    write.undo_hooks()
                 else:
                     done.append(write)
         for write in done:
