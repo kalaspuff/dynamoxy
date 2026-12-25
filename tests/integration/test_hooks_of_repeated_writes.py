@@ -259,3 +259,28 @@ async def test_an_answer_does_not_leave_what_the_hooks_of_a_cut_put_made(
     assert card.number == "5678"
     item = await cards.stored()
     assert (item["number"], item["uses"]) == ("#8765", 1)
+
+
+class Trimmed(dynamoxy.Model, table="trimmed-names"):
+    """Its hook tidies the name after each update, also one that was assigned and not saved yet."""
+
+    user_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    name: dynamoxy.Attr[str] = dynamoxy.field(default="")
+    logins: dynamoxy.Attr[int] = dynamoxy.field(default=0)
+
+    @dynamoxy.after_update
+    def trim(self) -> None:
+        self.name = self.name.strip()
+
+
+async def test_a_hook_after_a_write_leaves_an_unsaved_value_a_change(client: dynamoxy.Client) -> None:
+    """The hook's value counted as read from the item: the next update took it back, and no ``save()`` stored it."""
+    await client.create_tables(Trimmed)
+    users = client.model(Trimmed)
+    user = await users.create(Trimmed(user_id="u1", name="ada"))
+    user.name = " Ada "
+    for logins in (1, 2):
+        await users.update(user, Trimmed.logins.add(1))
+        assert (user.name, user.logins) == ("Ada", logins)
+    await users.save(user)
+    assert (await users.get_or_raise(Trimmed.user_id.eq("u1"), consistent=True)).name == "Ada"
