@@ -62,6 +62,7 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   A put that waits in a batch writer keeps it too, until the writer gives it up (`UnprocessedItemsError`). Nothing is put back once the instance took another item, as another task's answer or `refresh()` is newer. While a later put of the instance is under way, or runs its hooks, an earlier one that failed waits: the later one
   sends what the earlier hooks made. If it fails as well, both are put back, the later one first (`ModelState.hooked`).
   While an `async` hook waits, what another task assigns to the instance cannot be told from the hook's own changes: such an assignment is put back with them if the put then fails.
+  While a put is under way (`ModelState.hooked`), what its hooks made is no change either: an answer of another call that comes first gives the instance the item's value, or the one that the application assigned.
   Attributes that no field declares have no stored value to compare with: the view gets those that the item's own load does not give. One that the load gives as well (an `after_load` hook made it)
   counts as the item's if both are equal (one plain `==`), and otherwise the put is refused before anything is sent, as nothing tells an object that was assigned from one that was made of the older item.
   If the item found is what a cut put of the instance wrote, on no cut update, all of them are the instance's, and nothing is compared. A pydantic private attribute counts as given only if an `after_load` hook,

@@ -416,7 +416,7 @@ class _Beside(NamedTuple):
 class _Hooked:
     """What an instance held before the ``before_save`` hooks of a put ran, and what they left."""
 
-    __slots__ = ("before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "stored")
+    __slots__ = ("assigned", "before", "beside", "beside_left", "called", "failed", "held", "left", "reads", "stored")
 
     def __init__(self, schema: ModelSchema, instance: Any) -> None:
         """Before the hooks run, which change values in place."""
@@ -431,6 +431,14 @@ class _Hooked:
         #: The values that the application gave these, and the ones that hooks of other puts under way had changed.
         self.called: dict[str, Any] = {}
         self.left: dict[str, Any] = {}
+        #: The fields that the application had changed.
+        self.assigned: AbstractSet[str] = self.held.keys()
+        if state is not None and (state.last is not None or state.emptied):
+            self.assigned = schema.unsaved(self.held, state.last, state.gave())
+            for one in state.hooked or ():
+                self.assigned -= {
+                    name for name in one.called.keys() - one.assigned if one.is_left(schema, name, self.held)
+                }
         self.failed: bool = False
         if state is not None:
             state.hooked = [*(state.hooked or ()), self][-_LOOSE_WRITES:]
@@ -450,6 +458,10 @@ class _Hooked:
                             self.called[name] = value
         self.left = {name: _copied(get(name)) for name in self.called}
         self.beside_left = _beside(schema, instance)
+
+    def is_left(self, schema: ModelSchema, name: str, values: Mapping[str, Any]) -> bool:
+        """Whether ``values`` hold what the hooks left in a field that they changed."""
+        return name in self.called and not schema.differs(name, values[name], self.left[name])
 
     def _is_current(self, state: ModelState | None) -> bool:
         """Whether the instance took no other item since, by a read or the answer of another write."""
@@ -1470,7 +1482,7 @@ class Repository[M]:
                     item = others | {name: value for name, value in item.items() if name in mine}
             if kept:
                 astray |= self._contradicted(instance, kept, item, (basis, *basis.settled))
-        if kept and (state.pending or state.loose):
+        if kept and (state.pending or state.loose or state.hooked):
             kept = self._as_assigned(state, kept, item)
         self._assign_written(instance, item, operation, applied=applied)
         for name, value in kept.items():
@@ -3148,6 +3160,12 @@ class Repository[M]:
                     del assigned[name]
                 else:
                     assigned[name] = (one.called or {})[name]
+        for hooked in state.hooked or ():  # of puts that are under way
+            for name in [name for name in assigned if hooked.is_left(self.schema, name, assigned)]:
+                if name in hooked.assigned and not self._is_stored_in(item, name, assigned[name]):
+                    assigned[name] = hooked.called[name]
+                else:  # it had made that value of the item's own
+                    del assigned[name]
         return assigned
 
     def _view(

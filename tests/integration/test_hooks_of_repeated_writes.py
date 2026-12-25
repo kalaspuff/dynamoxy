@@ -1044,3 +1044,52 @@ async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
     expected = {"nothing": loaded, "in place": f"c{loaded[1:]}", "another": "c"}[change]
     stored = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
     assert (stored.raw, stored.count) == (expected, int(cut == "update of another field"))
+
+
+@EACH_MODEL
+@pytest.mark.parametrize("call", ["save", "put", "batch_put", "transaction"])
+@pytest.mark.parametrize("assigned", [True, False])
+async def test_what_a_hook_makes_for_a_put_under_way_is_no_change(
+    client: dynamoxy.Client, model: type[Any], call: str, assigned: bool
+) -> None:
+    """Another writer's value was hidden by it once an ``update()`` was answered, and ``save()`` refused (#561)."""
+    cards = Cards(client, model)
+    repository = cards.repository
+    card = await cards.loaded(model)
+    arrived = asyncio.Event()
+
+    async def hold(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation in ("PutItem", "BatchWriteItem", "TransactWriteItems"):
+            arrived.set()
+            await asyncio.Event().wait()
+        return await call_next(request)
+
+    async def write() -> None:
+        if call == "batch_put":
+            await repository.batch_put([card])
+        elif call == "transaction":
+            async with client.transaction() as tx:
+                tx.put(card)
+        else:
+            await getattr(repository, call)(card)
+
+    if assigned:
+        card.number = "5678"
+    remove = client.use(hold)
+    late = asyncio.create_task(write())
+    await arrived.wait()
+    await repository.table.update(ID, F("number").set("#7777"))  # another writer's
+    await repository.update(card, F("uses").add(1))
+    assert (card.number, card.uses) == ("5678" if assigned else "7777", 1)
+    late.cancel()  # it never arrived
+    with pytest.raises(asyncio.CancelledError):
+        await late
+    remove()
+    if assigned:  # over a value that the application never saw
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await repository.save(card)
+        return
+    card.marks.append("mine")
+    await repository.save(card)
+    item = await cards.stored()
+    assert (item["number"], item["marks"], item["uses"]) == ("#7777", ["mine"], 1)

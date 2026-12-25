@@ -747,8 +747,6 @@ class DeletedSequence:
         model, sheets, sheet, now = self.model, self.sheets, self.sheet, self.item
         allowed = self.knows or self.unknown or model is not VersionedSheet
         changes, after = self.changes, None
-        if self.late is not None and not self.landable and sheet.note.startswith("sealed:"):
-            changes["note"] = self.held["note"]  # what the hook made for a put() under way counts as assigned (#561)
         match step:
             case "set":
                 call, field_ = sheets.update(sheet, model.clicks.set(value)), "clicks"
