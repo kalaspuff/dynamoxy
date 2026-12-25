@@ -287,14 +287,15 @@ These are relied upon across layers; tests cover each of them.
    and every delete, updates the item and its guard items in one transaction. Batch writes of
    such models are refused.
 7. **Optimistic locking is checked on every write of a loaded versioned instance** (`save`,
-   `update`, `delete`, in repositories and transactions alike).
+   `update`, `delete`, in repositories and transactions alike); of an instance loaded without a version, on `save` alone
+   (issue #559).
 8. **Both backends behave the same.** The in-memory backend models DynamoDB's semantics, limits,
    error codes and capacity; integration tests run every scenario on both it and MiniStack
    (Python) and the Rust parity scenarios run on both (`tests/emulator.rs`).
 9. **Events are cheap when unused.** A disabled kind costs one atomic load in Rust; Python
    builds an event only when logging or a hook wants it (`EventDispatcher.wants`).
 10. **Fork safety.** One Tokio runtime per process; a forked child gets a fresh runtime, and
-    clients created before the fork refuse to work in the child.
+    clients used before the fork refuse to work in the child.
 11. **Clean interpreter exit.** An `atexit` hook stops the runtime before finalization; later
     awaitables raise `ShutdownError` (`tests/unit/test_lifecycle.py`).
 12. **Instances know where they are stored.** Every read and write through a repository
