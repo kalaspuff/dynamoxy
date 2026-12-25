@@ -1170,9 +1170,11 @@ async def test_a_patch_settles_a_cut_write_that_lands_at_any_time(
     await repository.patch(memo, {"seen": 5}, fields={"seen"})
     stored = await repository.get({"memo_id": "m1"}, consistent=True)
     assert stored is not None
-    assert (stored.note, stored.seen, stored.version) == (memo.note, 5, memo.version)
-    if not late.on_their_way:
-        assert stored.note == "2"
+    assert (memo.note, stored.seen, stored.version) == ("2", 5, memo.version)
+    assert stored.note == ("1" if applied else "0") if late.on_their_way else stored.note == "2"
+    late.script = []
+    await repository.save(memo)
+    assert (await repository.get_or_raise({"memo_id": "m1"}, consistent=True)).note == "2"
 
 
 async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_them(client: dynamoxy.Client) -> None:
@@ -2272,7 +2274,7 @@ async def test_a_token_repeated_after_a_refresh_keeps_a_later_cut_update_pending
     with pytest.raises(asyncio.CancelledError):
         await repository.update(item, model.hits.add(10))
     if by == "transaction":  # which does not settle the later one, but finds it by a read
-        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="earlier update"):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="earlier write"):
             await first()
     else:
         fails = [hook]

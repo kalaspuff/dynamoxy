@@ -1,9 +1,12 @@
 """Every sequence of calls and assignments on one instance, compared with a plain model of the item.
 
-Each call is answered, cut after it was applied, or cut before it was sent, and a ``save()`` ends each sequence.
-A write may be refused, which loses nothing; what is stored must be what the calls and assignments make. The
-sequences of two are all tried, and with ``HYPOTHESIS_PROFILE=long`` those of three (50,000 for each case, about a
-minute). Seeded rounds with tasks at once are in ``test_hostile_network.py``.
+Each call is answered, cut after it was applied, or cut before it was sent, and may be made again then; a ``save()``
+ends each sequence.
+A write may be refused, which loses nothing; what is stored must be what the calls and assignments make.
+The sequences of two are all tried, and with ``HYPOTHESIS_PROFILE=long`` those of three (60,000 for each case, about a
+minute); of a few steps that follow cut calls, those of four and five. Longer ones are drawn, by a fixed seed
+(``tests/draws.py``), and by others in the Fuzz workflow every week.
+Seeded rounds with tasks at once are in ``test_hostile_network.py``.
 """
 
 from __future__ import annotations
@@ -14,14 +17,20 @@ import copy
 import itertools
 import os
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
+from tests.draws import drawn, replay
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 LENGTH = 3 if os.environ.get("HYPOTHESIS_PROFILE") == "long" else 2
+#: How many longer sequences are drawn for each case.
+DRAWN = int(os.environ.get("DYNAMOXY_SEQUENCES", "500" if LENGTH == 2 else "20000"))
 WRITES = {"PutItem", "UpdateItem", "TransactWriteItems"}
 FIELDS = ("clicks", "views", "note", "tags")
 
@@ -43,6 +52,14 @@ class VersionedSheet(Model, table="versioned-sheets"):
     note: Attr[str] = field(default="")
     tags: Attr[list[int]] = field(default_factory=list)
     version: Attr[str] = dynamoxy.version()
+
+
+class RuledSheet(Sheet, table="ruled-sheets"):
+    """Its patches read, change and save the whole item (ADR 0057)."""
+
+    @dynamoxy.validator
+    def check(self) -> None:
+        assert self.clicks >= 0
 
 
 class NamedSheet(Model, table="named-sheets"):
@@ -67,9 +84,31 @@ UPDATES = {
     "with token": ("views", False),
     "in transaction": ("views", False),
 }
-ASSIGNMENTS = ("assign", "assign note", "change in place")
+#: "set back": to the value that the instance began with, which is a change if it held another one since.
+ASSIGNMENTS = ("assign", "assign note", "change in place", "set back", "set back in place")
 #: With "+" the call is answered, with "!" it is cut once it was applied, with "-" before it is sent.
-STEPS = [*ASSIGNMENTS, *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
+#: "again": the last call, if it was cut, is made once more, and answered.
+STEPS = [*ASSIGNMENTS, "again", *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
+#: With "~" the answer is lost, one read tells that the update was applied, and the next one, for its item, is cut. A
+#: call that needs no more reads is answered.
+STEPS += ["with token~", "in transaction~"]
+
+#: Those of cut calls in a row, for longer sequences.
+CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
+#: Puts of which some arrive and some do not, around a value that is assigned and set back.
+PUTS = ("assign", "set back", "put!", "put-", "set!")
+#: With "*" the write is applied and the instance holds its item, and then the ``after_*`` hook is cut.
+HOOKS = (*ASSIGNMENTS, "again", "save+", "put+", "add+")
+HOOKS += tuple(f"{kind}*" for kind in ("set", "patch", "add", "append", "with token", "in transaction", "save", "put"))
+#: Longer ones that lost a value once, or that the model of the item had wrong.
+LOST = """\
+set!, put!, assign, put-, set back
+set!, change in place, put!, assign, put-, put-, set back
+set!, save!, assign, put-, change in place, set back, set back in place, put!
+change in place, set!, with token~, save!, assign, put-, set back
+save!, set!, save!, assign, in transaction~, put-, set back, put-
+append-, change in place, put-, in transaction~, set+
+set-, assign, put-, in transaction~, patch note+"""
 
 
 class Cut:
@@ -78,15 +117,28 @@ class Cut:
     def __init__(self) -> None:
         self.end = "+"
         self.on = WRITES
+        self.reads = -1  # the reads since the write that may pass: it goes below before a write
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         cuts = request.operation in self.on
+        if self.end == "~":
+            if cuts:
+                await call_next(request)  # one that is refused is answered
+                self.reads = 1
+                raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+            self.reads -= 1
+            if self.reads == -1:
+                raise asyncio.CancelledError
         if cuts and self.end == "-":
             raise asyncio.CancelledError
         response = await call_next(request)
         if cuts and self.end == "!":
             raise asyncio.CancelledError
         return response
+
+    def hook(self, _instance: Any, _context: Any) -> None:
+        if self.end == "*":
+            raise asyncio.CancelledError
 
 
 class Sequence:
@@ -100,13 +152,32 @@ class Sequence:
         self.sheet: Any = None
         self.item: Item = {}
         self.assigned: Item = {}  # and not stored
+        self.first: Item = {}  # what the instance began with
+        self.called: Item = {}  # what it held when the last write that may have stored a field was called
+        #: Whether each was a change after that write, and one that it mixed with its own.
+        self.after_call: dict[str, tuple[bool, bool]] = {}
         #: Assigned before a cut update changed a part of the value: neither is both, so a save() must be refused.
         self.mixed: set[str] = set()
+        #: Of an instance that was never loaded: what was assigned since a cut call that may have stored that field. An
+        #: update keeps it if one was a put, which may have stored the rest. Otherwise the instance is an address.
+        self.since: Item = {}
+        self.doubted: set[str] = set()  # those fields
+        self.put = False
+        self.at_puts: list[Item] = []  # what it held as each put was called
         self.seen = True  # the instance was made from the item, or a write of it told it about the item
         self.told = True  # whether the instance knows every update that was applied
+        self.unknown = False  # whether the last write that was applied was cut
         self.refused = 0
+        #: The last call, if it was cut: its kind, value and token, and whether it was applied.
+        self.last: tuple[str, int, str, bool] | None = None
+        self.token = ""
 
     async def begin(self, start: str) -> None:
+        await self.start(start)
+        self.first = self.shown()
+        self.note_call(self.first, *FIELDS)
+
+    async def start(self, start: str) -> None:
         names = {"name": self.sheet_id} if "name" in self.model.__annotations__ else {}
         new = self.model(sheet_id=self.sheet_id, clicks=5, tags=[9], **names)
         if start == "created":
@@ -125,12 +196,30 @@ class Sequence:
         return {name: getattr(sheet, name) for name in FIELDS}
 
     def assign(self, kind: str, value: int) -> None:
-        name = {"assign": "clicks", "assign note": "note", "change in place": "tags"}[kind]
-        if name == "tags":
+        name = {"assign": "clicks", "assign note": "note", "set back": "clicks"}.get(kind, "tags")
+        if kind.startswith("set back"):
+            if self.shown()[name] == self.first[name]:
+                return  # it holds that value: nobody can tell that it was assigned again
+            if name == "tags":
+                self.sheet.tags[:] = self.first[name]
+            else:
+                setattr(self.sheet, name, self.first[name])
+            if self.called[name] == self.first[name]:  # as if it had not been assigned since that call
+                self.since.pop(name, None)
+                assigned, mixed = self.after_call.get(name, (False, False))
+                (self.mixed.add if mixed else self.mixed.discard)(name)
+                if assigned:
+                    self.assigned[name] = self.first[name]
+                else:
+                    self.assigned.pop(name, None)
+                return
+        elif name == "tags":
             self.sheet.tags.append(value)
         else:
             setattr(self.sheet, name, value if name == "clicks" else f"note {value}")
         self.assigned[name] = copy.copy(getattr(self.sheet, name))
+        if name in self.doubted:
+            self.since[name] = self.assigned[name]
         self.mixed.discard(name)
 
     async def call(self, kind: str, value: int) -> None:
@@ -145,7 +234,7 @@ class Sequence:
             case "add views":
                 await sheets.update(sheet, model.views.add(value))
             case "with token":
-                await sheets.update(sheet, model.views.add(value), token=uuid.uuid4().hex)
+                await sheets.update(sheet, model.views.add(value), token=self.token)
             case "in transaction":
                 async with self.client.transaction() as tx:
                     tx.update(sheet, model.views.add(value))
@@ -170,32 +259,115 @@ class Sequence:
         if step in ASSIGNMENTS:
             self.assign(step, value)
             return
-        kind, end = step[:-1], step[-1]
+        self.token = uuid.uuid4().hex
+        if step == "again":
+            if self.last is None:
+                return
+            kind, value, self.token, applied = self.last
+            if applied and kind in UPDATES and kind != "in transaction":
+                await self.again(kind, value)
+                return
+            step = f"{kind}+"
+        kind, end, held = step[:-1], step[-1], self.shown()
+        self.last = (kind, value, self.token, end != "-") if end != "+" and kind != "refresh" else None
+        self.cut.reads = -1
         self.cut.end, self.cut.on = end, {"GetItem", "BatchGetItem"} if kind == "refresh" else WRITES
         try:
             await self.call(kind, value)
             answered = True
         except asyncio.CancelledError:
-            answered = False
-        except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
+            answered = end == "*"  # as far as the instance goes
+        except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError) as error:
+            refusal = str(error)
             self.refused += 1
+            self.last = None  # it was not cut
             assert await self.stored() == self.item, f"{step} was refused, and changed the item"
+            if self.is_mixed(kind):
+                assert "was not sent" in refusal, refusal
+            elif kind in UPDATES:  # a transaction settles nothing: the item holds a write that was cut
+                assert kind == "in transaction", f"{step} was refused: {refusal}"
+                assert self.unknown, f"{step} was refused: {refusal}"
+            assert self.shown() == held, f"{step} was refused, and changed the instance"
             return
+        except dynamoxy.WriteOutcomeUnknownError:
+            assert end == "~", "only then an answer is lost"
+            answered = False
         finally:
             self.cut.end = "+"
-        if kind != "refresh" and (answered or end == "!"):
+        # (One that was cut before it was sent has not found what an earlier put stored.)
+        assert end == "-" or not self.is_mixed(kind), (
+            f"{step} was made: the item holds one of two changes, the instance the other"
+        )
+        if answered and end != "*":
+            self.last = None
+        if kind != "refresh" and (answered or end in "!~"):
             await self.applied(kind, value)
-        if answered:
-            self.assigned, self.mixed, self.seen, self.told = {}, set(), True, True
-            shown = {name: getattr(self.sheet, name) for name in FIELDS}
-            assert shown == self.item, f"the instance does not show the item after {step}"
+            self.unknown = True
+        if kind in UPDATES:
+            self.note_call(held, UPDATES[kind][0])
+        elif kind != "refresh":
+            self.note_call(held, *FIELDS)
+            self.put = True
+            self.at_puts.append(held)
+        if kind != "refresh":
+            self.doubted |= {UPDATES[kind][0]} if kind in UPDATES else set(FIELDS)
+        if not answered:
+            if step == "in transaction~" and self.model is VersionedSheet:
+                # It ends the updates that were cut before it: only the puts still count. Without a version they may
+                # still arrive, and what was assigned since one of them stays a change (ADR 0066).
+                since = self.since.items()
+                self.since = {name: value for name, value in since if any(put[name] != value for put in self.at_puts)}
+                self.doubted = set(FIELDS) if self.put else {"views"}
+            assert self.shown() == held, f"{step} was cut, and changed the instance"
+            return
+        self.note_call(self.shown(), *FIELDS)
+        if kind == "refresh":
+            self.assigned = {}
+        elif not self.seen:
+            self.assigned = self.changed_address(kind)
+        self.mixed, self.seen, self.told, self.unknown = set(), True, True, end == "*"
+        assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {step}"
+
+    async def again(self, kind: str, value: int) -> None:
+        """The same update as the cut one, which was applied: it returns as that would have, and writes nothing."""
+        self.last = None
+        await self.call(kind, value)
+        assert await self.stored() == self.item, f"{kind} was applied twice"
+        name, whole = UPDATES[kind]
+        if whole:  # this call came later than what was assigned
+            self.assigned.pop(name, None)
+        if not self.seen:
+            self.assigned = self.changed_address(kind)
+        self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
+        self.note_call(self.shown(), *FIELDS)
+        assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {kind} again"
+
+    def changed_address(self, kind: str) -> Item:
+        """What stays of an instance that was made from no item, once an update of ``kind`` was answered."""
+        replaced, whole = UPDATES[kind]  # one that changes a part is refused, but for the one that was cut before
+        return {name: value for name, value in self.since.items() if self.put and not (whole and name == replaced)}
+
+    def note_call(self, held: Item, *fields: str) -> None:
+        self.called = self.called | {name: held[name] for name in fields}
+        self.after_call |= {name: (name in self.assigned, name in self.mixed) for name in fields}
+
+    def shown(self) -> Item:
+        return {name: copy.copy(getattr(self.sheet, name)) for name in FIELDS}
+
+    def is_mixed(self, kind: str) -> bool:
+        """Whether an update of ``kind`` changes a part of what the application changed too: neither would be both."""
+        name, whole = UPDATES.get(kind, ("", True))
+        changed = self.assigned if self.seen else self.since if self.put else {}
+        return not whole and name in changed and changed[name] != self.item[name]
 
     async def applied(self, kind: str, value: int) -> None:
         now = await self.stored()
         if kind in UPDATES:
             assert now == self.changed(kind, value)
-            self.item, self.told = now, False
             name, whole = UPDATES[kind]
+            whole = whole or self.assigned.get(name) == self.item[name]  # set back to what the item holds: no change
+            self.item, self.told = now, False
+            self.since.pop(name, None)
             if name in self.assigned:
                 if whole:  # the update came later
                     del self.assigned[name]
@@ -211,10 +383,10 @@ class Sequence:
         self.item, self.assigned, self.seen = now, {}, True
 
 
-@pytest.mark.timeout(600 if LENGTH > 2 else 120)
-@pytest.mark.parametrize("start", ["loaded", "created", "never loaded"])
-@pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet])
-async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start: str) -> None:
+async def check(
+    model: Any, start: str, sequences: Iterable[tuple[str, ...]], *, hooks: bool = False
+) -> collections.Counter[bool]:
+    """Plays each of the ``sequences``: how many had a refused call, and how many had none."""
     failed: dict[str, str] = {}
     outcomes: collections.Counter[bool] = collections.Counter()
     cut = Cut()
@@ -223,16 +395,127 @@ async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start:
         testing.memory_client(store=client.store) as other,
     ):
         client.use(cut)
-        for length in range(1, LENGTH + 1):
-            for steps in itertools.product(STEPS, repeat=length):
-                sequence = Sequence(client, other, cut, model)
-                await sequence.begin(start)
-                try:
-                    for step, value in zip((*steps, "save+"), (3, 40, 500, 6000), strict=False):
-                        await sequence.step(step, value)
-                except AssertionError as error:
-                    failed[", ".join(steps)] = str(error).splitlines()[0]
-                outcomes[sequence.refused > 0] += 1
+        if hooks:
+            client.hook("after_update", model)(cut.hook)
+            client.hook("after_save", model)(cut.hook)
+        for steps in sequences:
+            sequence = Sequence(client, other, cut, model)
+            await sequence.begin(start)
+            try:
+                for number, step in enumerate((*steps, "save+")):
+                    await sequence.step(step, 3 * 10**number + number)
+            except AssertionError as error:
+                failed[", ".join(steps)] = (str(error) or "it stored something else").splitlines()[0]
+            outcomes[sequence.refused > 0] += 1
     assert not failed, f"{len(failed)} of {outcomes.total()}, such as {dict(itertools.islice(failed.items(), 5))}"
+    return outcomes
+
+
+STARTS = pytest.mark.parametrize("start", ["loaded", "created", "never loaded"])
+EACH_MODEL = pytest.mark.parametrize("model", [Sheet, VersionedSheet, NamedSheet, RuledSheet])
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    lengths = range(1, LENGTH + 1)
+    sequences = itertools.chain.from_iterable(itertools.product(STEPS, repeat=length) for length in lengths)
+    outcomes = await check(model, start, sequences)
     if start != "never loaded" or model is not VersionedSheet:  # its save() never saw the item, and is refused
         assert outcomes[True] < outcomes.total() / 5, "most of them are made"
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    await check(model, start, itertools.product(CUTS, repeat=LENGTH + 2))
+    await check(model, start, itertools.product(PUTS, repeat=LENGTH + 2))
+    await check(model, start, [tuple(steps.split(", ")) for steps in LOST.splitlines()])
+
+
+@pytest.mark.timeout(120)
+@STARTS
+@EACH_MODEL
+async def test_no_sequence_of_calls_whose_hook_is_cut_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    """A deadline ends an ``after_*`` hook: the instance holds the item, and what is assigned then is a change."""
+    await check(model, start, itertools.product(HOOKS, repeat=3), hooks=True)
+
+
+@pytest.mark.timeout(0 if "DYNAMOXY_SEQUENCES" in os.environ else 600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_long_sequence_of_calls_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    """Drawn from all of them: the message names the steps, for ``check()``."""
+    draw = drawn(model.__name__, start)
+    cuts = [*CUTS, *(step for step in STEPS if step in ASSIGNMENTS or step in ("put!", "append!", "patch note!"))]
+    sequences = (tuple(draw.choices(draw.choice([STEPS, cuts]), k=draw.randint(4, 8))) for _ in range(DRAWN))
+    name = "test_no_long_sequence_of_calls_loses_or_repeats_a_change"
+    print("To replay it:", replay(f"'tests/integration/test_every_sequence.py::{name}[{model.__name__}-{start}]'"))
+    await check(model, start, sequences)
+    hooked = (tuple(draw.choices(HOOKS, k=draw.randint(4, 6))) for _ in range(DRAWN // 4))
+    await check(model, start, hooked, hooks=True)
+
+
+#: Calls and assignments around the change of another writer, which sets the clicks once in each sequence.
+AROUND = ("assign", "save!", "save-", "put+", "batch_put!", "set!", "add views!", "add views+", "patch note+")
+AROUND += ("with token+", "in transaction+")
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(model: Any, start: str) -> None:
+    """Once an update of the instance was answered with the other writer's value, only who saw that value replaces it.
+
+    The instance keeps what was assigned to the field before, and a ``save()`` or ``put()`` of it is refused.
+    """
+    undone: list[str] = []
+    refused = 0
+    cut = Cut()
+    async with (
+        testing.memory_client(tables=(model,), retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as other,
+    ):
+        client.use(cut)
+        # A batch writes no guards of unique values, and is refused for them.
+        around = [step for step in AROUND if model is not NamedSheet or step != "batch_put!"]
+        for steps in itertools.product(around, repeat=LENGTH + 1):
+            for place in range(LENGTH + 2):
+                sequence = Sequence(client, other, cut, model)
+                await sequence.start(start)
+                key, theirs, seen, told = model.sheet_id.eq(sequence.sheet_id), -1, False, False
+                for number, step in enumerate((*steps[:place], "theirs", *steps[place:], "save+", "put+")):
+                    if step == "theirs":
+                        theirs = 1000
+                        await sequence.reader.update(key, model.clicks.set(theirs))
+                        continue
+                    if step == "assign":
+                        sequence.sheet.clicks = 10 + number
+                        continue
+                    kind, cut.end, cut.on = step[:-1], step[-1], {*WRITES, "BatchWriteItem"}
+                    sequence.token = uuid.uuid4().hex
+                    answered = False
+                    try:
+                        if kind == "batch_put":
+                            await sequence.sheets.batch_put([sequence.sheet])
+                        else:
+                            await sequence.call(kind, 10 + number)
+                        answered = True
+                    except asyncio.CancelledError:
+                        pass
+                    except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError):
+                        refused += theirs > 0
+                    finally:
+                        cut.end = "+"
+                    if theirs < 0:
+                        continue
+                    if (await sequence.stored())["clicks"] != theirs:
+                        if told and not seen and kind != "set":
+                            undone.append(", ".join((*steps[:place], "theirs", *steps[place:], "save+", "put+")))
+                        break  # it is not in the item any more
+                    told = told or (answered and kind in UPDATES)
+                    seen = seen or sequence.sheet.clicks == theirs
+    assert not undone, f"{len(undone)}, such as {undone[:5]}"
+    assert refused, "some would have"

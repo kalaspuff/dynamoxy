@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
-from collections.abc import Awaitable, Iterable, Iterator
+from collections.abc import Awaitable, Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
@@ -389,7 +389,7 @@ class Step:
             if self.loaded is not None:
                 current = self.loaded
         elif self.kind == "update":
-            if self.loaded is not None:
+            if self.loaded is not None and not (self.held is not None and self.held.behind):  # else it reads the item
                 current = self.loaded
             base = current
             if base is None:
@@ -523,6 +523,12 @@ class MemberMachine(InvariantMachine):
     def value_of(self, item: dict[str, Any]) -> Values:
         return stored_values(item)
 
+    def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
+        return self.fields_of(stored_values({"email": None, **item}))
+
+    def values_from(self, step: Any, fields: Mapping[str, Any]) -> Values:
+        return Values(**fields)
+
     def valid(self, reference: Any) -> bool:
         return not any(taken(reference, member_id, values) for member_id, values in reference.items())
 
@@ -589,6 +595,9 @@ class MemberMachine(InvariantMachine):
     )
     def project(self, member_id: str, fields: set[str]) -> Held:
         """A partial instance: ``project(..., as_model=True)`` of some fields."""
+        return self.projected(member_id, fields)
+
+    def projected(self, member_id: str, fields: set[str]) -> Held:
         query = self.repository.query(self.model.member_id.eq(member_id)).project(
             *(getattr(self.model, name) for name in sorted(fields)), as_model=True
         )
@@ -602,6 +611,24 @@ class MemberMachine(InvariantMachine):
         assert is_partial(member)
         return Held(self.label(f"partial {member_id} {sorted(fields)}"), member)
 
+    @rule(
+        target=held,
+        member_id=st.sampled_from(IDS),
+        fields=st.sampled_from(({"name"}, {"visits"}, {"name", "version"})),
+        theirs=st.sampled_from(NAMES),
+        ours=st.sampled_from(NAMES),
+        saves=st.booleans(),
+    )
+    def update_a_projection(self, member_id: str, fields: set[str], theirs: str, ours: str, saves: bool) -> Held:
+        """An update of a partial instance whose name was assigned, and perhaps changed by another writer since."""
+        held = self.projected(member_id, fields)
+        self.attempt(Operation([Step("update", member_id, chosen=(Action("set_name", theirs),))]))
+        held.instance.name = ours
+        self.attempt(Operation([self.instance_step("update", held, chosen=(Action("increment", 1),))]))
+        if saves:
+            self.attempt(Operation([self.instance_step("save", held)]))
+        return held
+
     @rule(held=held)
     def refresh(self, held: Held) -> None:
         member = held.instance
@@ -612,7 +639,7 @@ class MemberMachine(InvariantMachine):
                 return
             raise AssertionError("refresh() of a missing item should raise ItemNotFoundError")
         self.run(self.repository.refresh(member))
-        held.pending = []  # it holds the item as stored: nothing of its own is pending (ADR 0046)
+        held.pending, held.behind = [], set()  # it holds the item as stored: nothing of its own is pending (ADR 0046)
         assert values_of(member) == self.reference[member.member_id]
         stored = self.run(self.repository.get(self.model.member_id.eq(member.member_id), consistent=True))
         assert as_dict(stored) == as_dict(member)
@@ -988,7 +1015,7 @@ def test_a_create_settles_a_cut_update_of_an_item_that_another_application_chang
 def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
     members: MemberMachine, start: str, update: Action, then: str
 ) -> None:
-    """The model follows ADR 0046: the values are put on the item that the update found if they were made from it."""
+    """The model follows ADR 0066: the values are put on the item that the update found if they were made from it."""
     held = Held("held", members.new("m1", Values("a@x")))
     if start == "loaded":
         members.attempt(Operation([members.instance_step("create", held)]))
@@ -1007,7 +1034,7 @@ def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
 def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
     members: MemberMachine, applied: tuple[bool, bool]
 ) -> None:
-    """One that was not applied may have been, before the other: what it set is stored again, or refused."""
+    """The version tells that the other one was not: what was assigned before it is still not stored."""
     held = Held("held", members.new("m1", Values("a@x")))
     members.attempt(Operation([members.instance_step("create", held)]))
     held.instance.name = "ann"
@@ -1018,7 +1045,7 @@ def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
         members.fault_next(f"cancel_{'after' if sent else 'before'}_call_1")
         members.attempt(Operation([members.instance_step("update", held, chosen=(update,))]))
     members.attempt(Operation([members.instance_step("save", held)]))
-    assert members.reference["m1"].name == ("ann" if applied[1] else "")
+    assert members.reference["m1"].name == "ann"
     members.consistent()
 
 

@@ -25,7 +25,6 @@ import contextlib
 import ctypes
 import gc
 import os
-import random
 import socket
 import statistics
 import sys
@@ -42,6 +41,7 @@ from dynamoxy import testing
 from dynamoxy.expressions import F
 from tests import loops
 from tests.conftest import emulator_client, unique_name
+from tests.draws import drawn
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
 from tests.hostile_workload import (
     BOARDS,
@@ -319,34 +319,81 @@ def test_histories_of_instances_lose_and_repeat_nothing(
             ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
             return result.violations
 
+    chance = drawn(kind.__name__)
     for number in range(5000 if LONG else 60):
-        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        seed, rate = str(chance.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         violations = loops.run_alone(run(seed, rate))
         assert not violations, f"{kind.__name__}(seed={seed!r}, steps=40, rate={rate}): {violations[:3]}"
         capsys.readouterr()  # what dynamoxy logged
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 
 
+async def shared(
+    seed: str, steps: int, rate: float, ended: collections.Counter[str], *, breaks: bool = False
+) -> list[str]:
+    """A round of tasks that share instances: what it says was lost, repeated or misreported."""
+    again = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0.0001, max_delay=0.0001)
+    async with (
+        testing.memory_client(tables=BOARDS, retry=again if breaks else dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as direct,
+    ):
+        result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate, breaks=breaks)
+        tally = result.tally
+        ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
+        return result.violations
+
+
+#: Rounds that lost a write before ADR 0066, or while it was made. Some do so in a part of their runs only.
+LOST = [
+    pytest.param(
+        "20379005", 4, 0.45, id="a save on an earlier write took a put called before it for its own (version)"
+    ),
+    pytest.param("888756863", 3, 0.45, id="an answer ended a later attempt with the same token"),
+    pytest.param("300053455", 12, 0.1, id="the same, of a transaction"),
+    pytest.param("4300050216", 6, 0.45, id="a repeated token ended a commit that was cut after its first attempt"),
+    pytest.param("20225744", 16, 0.45, id="the same, of a transaction that is saved after"),
+    pytest.param("20200952", 16, 0.45, id="an update arrived after a refresh"),
+    pytest.param("905140", 4, 0.25, id="an update arrived after a later call was answered"),
+    pytest.param("500026202", 3, 0.45, id="an update arrived after a patch that wrote nothing (version, put)"),
+    pytest.param("472228185", 6, 0.1, id="an answer replaced what a transaction was to save"),
+    pytest.param("565676993", 12, 0.1, id="the same, of another transaction"),
+    pytest.param("300002872", 12, 0.25, id="a refresh replaced what a transaction was to save"),
+    pytest.param("10000953", 16, 0.45, id="a repeated put, compared with what the instance held since"),
+    pytest.param("20001822", 12, 0.1, id="a repeated save, compared with what the instance held since"),
+    pytest.param("20005744", 6, 0.1, id="a save on an earlier write did not count as an answer"),
+    pytest.param("80001846", 12, 0.25, id="a repeat with a token forgot a write that was stored still"),
+    pytest.param("200002320", 12, 0.45, id="a repeat with a token forgot what an earlier attempt was made on"),
+    pytest.param("500002969", 16, 0.45, id="a put after an update of an item that was deleted and created again"),
+    pytest.param("1400006437", 16, 0.25, id="a save after a cut create and an update of another's item (version)"),
+    pytest.param("1200030562", 12, 0.45, id="the same, of an instance that was put again"),
+    pytest.param("1300040715", 16, 0.45, id="an update with a token of another's item after a cut create"),
+    pytest.param("2100039076", 12, 0.45, id="an update of an instance behind with a change of its own"),
+    pytest.param("7300058129", 4, 0.25, id="an update answered after the instance was deleted (version)"),
+    pytest.param("7100073935", 8, 0.25, id="a repeated token evaluated on an item that was created since (version)"),
+]
+
+
+@pytest.mark.parametrize(("seed", "steps", "rate"), LOST)
+def test_tasks_that_shared_instances_and_lost_a_write_lose_none(seed: str, steps: int, rate: float) -> None:
+    for _ in range(10):
+        assert not loops.run_alone(shared(seed, steps, rate, collections.Counter()))
+
+
 @pytest.mark.timeout(900 if LONG else 180)
-def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
-    """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again."""
+@pytest.mark.parametrize("breaks", [False, True])
+def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str], breaks: bool) -> None:
+    """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again.
+
+    ``breaks``: requests are sent again within a call as well, each update with a version of its own.
+    """
     ended: collections.Counter[str] = collections.Counter()
 
-    async def run(seed: str, rate: float, steps: int) -> list[str]:
-        async with (
-            testing.memory_client(tables=BOARDS, retry=dynamoxy.RetryPolicy.none()) as client,
-            testing.memory_client(store=client.store) as direct,
-        ):
-            result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate)
-            tally = result.tally
-            ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
-            return result.violations
-
+    chance = drawn("shared", str(breaks))
     for number in range(10_000 if LONG else 400):
-        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        seed, rate = str(chance.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         steps = (3, 6, 12)[number // 3 % 3]
-        violations = loops.run_alone(run(seed, rate, steps))
-        assert not violations, f"run_shared(seed={seed!r}, steps={steps}, rate={rate}): {violations[:3]}"
+        violations = loops.run_alone(shared(seed, steps, rate, ended, breaks=breaks))
+        assert not violations, f"run_shared(seed={seed!r}, steps={steps}, {rate=}, {breaks=}): {violations[:3]}"
         capsys.readouterr()
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 
@@ -361,6 +408,15 @@ async def test_tasks_that_share_instances_on_the_emulator(emulator_endpoint: str
             async with emulator_client(emulator_endpoint, table_prefix=prefix, retry=retry) as client:
                 result = await run_shared(client, direct, seed=str(seed), steps=8, model=model)
             assert not result.violations, f"seed {seed} of {model.__name__}: {result.violations[:3]}"
+
+
+async def test_an_instance_that_holds_its_own_earlier_write_is_written_again() -> None:
+    """A transaction, a save() and an update() were cut, and the first was made again: every later write was refused."""
+    async with (
+        testing.memory_client(tables=SHEETS, retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as direct,
+    ):
+        assert not (await run_journals(client, direct, seed="847998244", steps=40, rate=0.25)).violations
 
 
 # ---- outages --------------------------------------------------------------------------------
@@ -508,7 +564,7 @@ def test_hours_of_it_leave_nothing_behind(
     """Rounds with outages on the same clients, which must hold and use no more at the end than at the start."""
     end = time.monotonic() + float(os.environ.get("DYNAMOXY_HOSTILE_SECONDS", "1200"))
     started = time.monotonic()
-    chance = random.Random()
+    chance = drawn("hours")
 
     def direct() -> dynamoxy.Client:
         return emulator_client(emulator_endpoint, table_prefix=prefix)

@@ -23,6 +23,7 @@ number, or `"{day:%Y%m%d}{user_id}"` give no two items one key, and are stored i
   lengths and bounds, writes run pydantic's own validators of those fields, as pydantic does not check what `model_copy(update=...)` and `model_construct()` put into an instance.
 * **An update checks what it renders a key from.** `add()` and other computed values are not validated otherwise, so an `update()` that renders such an index key or unique value again
   checks the fields whose constraints the key relies on, and raises `ValidationError` before it writes. Keys that are safe without constraints cost nothing more.
+  When that item is what an earlier attempt of the instance or token left, which was cut, the request is sent all the same, on a condition that cannot hold: it only finds that attempt ([ADR 0046](0046-retried-writes-by-key-transactions-and-other-kinds.md)).
 * **Pydantic's `pattern` does not count.** It is of the syntax of Rust's regular expressions, which differs from Python's, so a second reading of it could accept a key that is not safe, or run
   a user's value through a pattern in exponential time that pydantic matches in linear time. Such a template needs a separator, a fixed length or `allow_ambiguous=True`.
 * **What is compared is the text of each value.** `{created_at:%Y-%m}` gives all times of a month one text, which is its purpose, and is no fault of the template.

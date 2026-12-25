@@ -491,3 +491,23 @@ async def test_what_older_versions_removed_is_repaired(client: dynamoxy.Client, 
     assert (await users.verify_unique()).ok
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(model(user_id="other", name=user_id))
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("update", [of_an_instance, of_an_instance_with_a_token, patch, in_a_transaction])
+async def test_what_was_assigned_to_the_missing_field_is_rendered_once_it_is_stored(
+    client: dynamoxy.Client, model: Any, update: Update
+) -> None:
+    """The update renders what the item reads as, and leaves the assignment to the next save() (ADR 0066)."""
+    user = await an_older_item(client, model)
+    user.plan = 5
+    await update(client, model, user)
+    item = await raw(client, model, user.user_id)
+    assert "plan" not in item
+    assert (item["label"], item["handle"]) == ("L#new#0", "H#new#0")
+    assert (user.name, user.plan) == ("new", 5)
+    await client.model(model).save(user)
+    item = await raw(client, model, user.user_id)
+    assert (item["plan"], item["label"], item["handle"]) == (5, "L#new#5", "H#new#5")
+    await client.model(model).create(model(user_id=uuid.uuid4().hex, name="new"))  # H#new#0 is free again
+    assert (await client.model(model).verify_unique()).ok

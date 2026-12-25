@@ -102,6 +102,8 @@ class PydanticAdapter:
 
     #: Field values live in the instance ``__dict__`` (``get`` is ``__dict__.get``).
     dict_backed = True
+    #: Pydantic validates what an item holds: its validators may make other values of it.
+    converts_stored = True
 
     def __init__(self, model: type[BaseModel]) -> None:
         """An adapter of ``model``.
@@ -236,12 +238,39 @@ class PydanticAdapter:
         """
         try:
             validator = self._name_validator if self._crossed else self.model.__pydantic_validator__
-            instance = validator.validate_python(self._inputs(values))
+            inputs = self._inputs(values)
+            if inputs is values and self.edited[0]:
+                inputs = dict(values)
+            instance = validator.validate_python(inputs)
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
         if self._tracks_state:
             _set_state(instance, ModelState(stored, repository))
         return instance
+
+    @functools.cached_property
+    def edited(self) -> tuple[bool, frozenset[str]]:
+        """What the model's validators may change in the values that they are given.
+
+        Whether that is the ``dict`` of them all, and the fields whose value may change in place. A function that runs
+        after pydantic's own validation gets a new list, and the given object only where pydantic takes any.
+        """
+        schema: Any = self.model.__pydantic_core_schema__
+        shared = _kinds(schema.get("definitions"))
+        whole: set[str] = set()
+        while schema.get("type") != "model-fields":
+            whole |= _kinds({name: value for name, value in schema.items() if name not in ("schema", "definitions")})
+            schema = schema.get("schema")
+            if schema is None:
+                return True, frozenset(self.model.model_fields)
+        if "input" in whole:
+            return True, frozenset(self.model.model_fields)
+        found: set[str] = set()
+        for name, one in schema["fields"].items():
+            kinds = _kinds(one["schema"]) | shared
+            if "input" in kinds or ("object" in kinds and "result" in kinds | whole):
+                found.add(name)
+        return False, frozenset(found)
 
     def load_partial(self, values: dict[str, Any], state: ModelState, unset: list[str]) -> Any:
         """An instance of the fields a projection read, built as ``model_construct()`` builds one.
@@ -287,6 +316,38 @@ class PydanticAdapter:
             state = ModelState()
             _set_state(instance, state)
         return state
+
+
+#: The types of pydantic's core schemas that make a new object of what they are given, or take values that never change.
+_REMAKING = frozenset(
+    {"none", "bool", "int", "float", "decimal", "str", "bytes", "date", "time", "datetime", "timedelta"}
+    | {"literal", "enum", "uuid", "url", "multi-host-url", "list", "tuple", "set", "frozenset", "dict"}
+    | {"nullable", "default", "union", "tagged-union", "chain", "lax-or-strict", "json-or-python", "model-field"}
+    | {"no-info", "with-info"}
+)
+
+
+def _kinds(schema: Any) -> set[str]:
+    """Which functions a part of pydantic's core schema has: of the ``"input"``, or of the ``"result"``.
+
+    And ``"object"`` when it may take what it is given as it is.
+    """
+    kinds: set[str] = set()
+    parts = [schema]
+    while parts:
+        part = parts.pop()
+        if isinstance(part, dict):
+            kind = part.get("type")
+            if kind in ("function-before", "function-wrap", "function-plain"):
+                kinds.add("input")
+            elif kind == "function-after" or part.get("post_init") or part.get("custom_init"):
+                kinds.add("result")
+            if isinstance(kind, str) and kind != "function-after" and kind not in _REMAKING:
+                kinds.add("object")
+            parts += [value for name, value in part.items() if name not in ("serialization", "metadata", "function")]
+        elif isinstance(part, (list, tuple)):
+            parts += part
+    return kinds
 
 
 def _takes_names(model: type[BaseModel]) -> bool:

@@ -29,7 +29,7 @@ from dynamoxy._utils import MISSING, shown_name, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.models import _current_client
-from dynamoxy.schema import schema_of, unreadable
+from dynamoxy.schema import _is_same, schema_of, unreadable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -411,16 +411,6 @@ def _copied(schema: ModelSchema, instance: Any) -> Any:
     return clone
 
 
-def _as_made(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> _Held:
-    """A default that the instance's read made (``ModelState.made``), with its value."""
-    if encoded is None:
-        return _Held(None)
-    try:
-        return _Held(encoded, schema.decode_attributes({spec.attribute: encoded})[spec.name])
-    except Exception:  # noqa: BLE001 - codecs raise anything for an invalid default
-        return _Held(encoded)
-
-
 def _held(schema: ModelSchema, instance: Any, item: Mapping[str, Any]) -> dict[str, _Held]:
     """The values by attribute of an instance that a read of ``item`` gave.
 
@@ -601,8 +591,8 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             f"{name}: the key of this instance changed since it was loaded, and DynamoDB cannot change keys: write "
             "the new item from a copy (create(instance.copy())) and delete the old one"
         )
-    # Defaults that each read makes anew (uuid4) are compared with those that this instance's read made.
-    made = state.made[1] if state.made is not None and state.made[0] is stored else {}
+    given = schema.gave(state)  # such as a default that each read makes anew (uuid4)
+    reassigned = repository._reassigned(instance)  # since a cut write, which the item may hold
     as_read: dict[str, _Held] | None = None
     actions: list[UpdateAction[M]] = []
     named: dict[str, str] = {}
@@ -624,9 +614,9 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             continue
         held_values[attribute] = now = _Held(value, held)
         identity = stored_identity(value)
-        if identity == stored_identity(stored.get(attribute)):
+        if identity == stored_identity(stored.get(attribute)) and field not in reassigned:
             continue
-        if attribute in made and _same(encode, now, _as_made(schema, spec, made[attribute])):
+        if field in given and _is_same(held, given[field]):
             continue
         if as_read is None:
             try:
@@ -634,7 +624,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             except ItemDecodeError:
                 as_read = {}  # converted by the application: everything it holds is a change
         # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
-        same = attribute in as_read and _same(encode, now, as_read[attribute])
+        same = attribute in as_read and _same(encode, now, as_read[attribute]) and field not in reassigned
         if same or (value is None and spec.set_on_writes):
             continue
         first = spec.immutable and stored.get(attribute) is None

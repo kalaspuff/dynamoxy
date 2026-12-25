@@ -807,7 +807,11 @@ async def test_replaced_instances_save_the_item_they_mirror(players: dynamoxy.Re
     with pytest.raises(dynamoxy.VersionConflictError):
         await player.__replace__(name="Stale").save()  # the original's version is not the stored one
     bumped = await renamed.__replace__(name="Ada Lovelace").increment(Player.score)  # bound, and current
-    assert (bumped.score, bumped.name) == (4, "Ada L."), "an update writes its actions only, and refreshes"
+    assert (bumped.score, bumped.name) == (4, "Ada Lovelace"), "an update writes its actions only, and keeps the rest"
+    stored = await players.get_or_raise(Player.player_id.eq("p1"))
+    assert (stored.score, stored.name) == (4, "Ada L.")
+    await bumped.save()
+    assert (await players.get_or_raise(Player.player_id.eq("p1"))).name == "Ada Lovelace"
 
 
 async def test_lifecycle_hooks_run_around_instance_methods(client: dynamoxy.Client) -> None:

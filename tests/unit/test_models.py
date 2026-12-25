@@ -597,6 +597,7 @@ def test_partial_instances_survive_copies_and_pickles() -> None:
         state = duplicate.__dict__["__dynamoxy_state__"]
         assert state.partial
         assert not state.loaded
+        assert state.last == {"user_id": "u1", "visits": 3}  # what the application changes is told by it
     with pytest.raises(
         dynamoxy.ItemDecodeError, match=r"from a projection of a stored item \(see \.key\): visits: cannot"
     ):

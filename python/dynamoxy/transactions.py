@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from dynamoxy.client import Client
     from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
-    from dynamoxy.repository import Repository, _WritePlan
+    from dynamoxy.repository import Repository, _Basis, _View, _WritePlan
 
 __all__ = ["Get", "Transaction", "transact_get"]
 
@@ -145,7 +145,10 @@ class Transaction:
         # A write of one instance with a token that settles its earlier write: the call ran the
         # before_* hooks already (ADR 0046), so its updates and deletes do not run them again.
         self._hooked = False
+        self._view: _View | None = None  # the item of that earlier write, on which it is made
+        self._basis: _Basis | None = None  # and what the call was made with
         self._alone = False  # the one write of update(token=) or delete(token=)
+        self._sent: list[_WritePlan] | None = None  # the list that takes its plan: none is held, which would be a cycle
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -284,6 +287,8 @@ class Transaction:
                 write_seed=write_seed,
                 repeat_guard=guard,
                 hooked=self._hooked,
+                view=self._view,
+                basis=self._basis,
             ),
         )
 
@@ -306,7 +311,8 @@ class Transaction:
         resolved = model or _model_of(target, ())
         repository = self._repository(resolved, target)
         return self._add(
-            f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition, hooked=self._hooked)
+            f"delete {resolved.__name__}",
+            lambda: repository._plan_delete(target, condition, hooked=self._hooked, view=self._view),
         )
 
     def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:
@@ -402,11 +408,15 @@ class Transaction:
             return
         try:
             operations, owners, plans = await self._plan()
+            if self._sent is not None:
+                self._sent.extend(plans)
         except BaseException:
             # Nothing was sent (a before_* hook or a validation raised, or the commit was cancelled
             # while it planned): the transaction may be committed again.
             self._committed = False
             raise
+        from dynamoxy.repository import _drop_pending, _end_pending
+
         settled: dict[int, dict[str, Any] | None] | None = None  # by plan: its item, when settled
         if operations:
             sent = self._request_token if self.token is None else self.client._used_up.current(self.token)
@@ -473,26 +483,6 @@ class Transaction:
         applied: list[_WritePlan] = []
         for position, plan in enumerate(plans):
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
-            kept: list[_WritePlan] = []
-            since: list[_WritePlan] = []  # cut while this commit ran, by another task that shares the instance
-            if owner_state is not None:
-                if self.token is not None and plan.write_id is not None:
-                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
-                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
-                    # of it, which may be another writer's doing by now.
-                    kept = [
-                        write
-                        for write in owner_state.pending or ()
-                        if write.write_id != plan.write_id and write.mode != "delete"
-                    ]
-                since = [
-                    write
-                    for write in owner_state.pending or ()
-                    if not any(write is one for one in (*(plan.known or ()), *kept)) and not write.is_same(plan)
-                ]
-                # Its write is applied: what else it was planned with is settled or not stored. What is kept stays
-                # in the list while the item is read back: another task may make its cut write again meanwhile.
-                owner_state.pending = [*kept, *since] or None
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -504,15 +494,27 @@ class Transaction:
             except Exception as error:  # noqa: BLE001 - raised once every instance is final
                 errors.append(error)
                 if plan.owner is not None and plan.mode == "update":
-                    plan.repository._fall_behind(plan.owner)  # the update was made, and it is not what it left
+                    # The update was made, and the instance is not what it left.
+                    if plan.basis is not None:
+                        plan.repository._leave_unread(plan.owner, plan.basis)
+                    else:
+                        plan.repository._fall_behind(plan.owner)
             else:
                 applied.append(plan)
-                if kept:
-                    plan.repository._stand_on(plan.owner, kept)
+            if owner_state is not None:
+                _drop_pending(owner_state, [plan])
+                known = plan.known or ()
+                if self.token is not None and plan.write_id is not None:
+                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
+                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
+                    # of it, which may be another writer's doing by now.
+                    known = [write for write in known if write.mode == "delete"]
+                # Its write is applied: what else it was planned with is settled or not stored.
+                _end_pending(owner_state, known, deleted=plan.mode == "delete")
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).
-            self._keep_pending(plans, applied)
+            self._keep_pending(plans)
             raise cancelled
         if self._alone and plans[0].unread is not None:
             # An update(token=) answers with the item, which its instance does not hold.
@@ -529,7 +531,7 @@ class Transaction:
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
                 errors.append(error)
             except BaseException:
-                self._keep_pending(plans, applied)  # cancelled, as above
+                self._keep_pending(plans)  # cancelled, as above
                 raise
         if errors:
             raise errors[0]
@@ -565,6 +567,8 @@ class Transaction:
             state = planned.repository.schema.state(planned.owner) if planned.owner is not None else None
             if planned.known is None:  # else as it was planned, before what it read
                 planned.known = list(state.pending or ()) if state is not None else []
+            if self.token is not None and planned.basis is not None:  # DynamoDB may answer for an earlier attempt
+                planned.basis = planned.basis.after(one for one in planned.known if one.is_same(planned))
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
@@ -730,23 +734,11 @@ class Transaction:
         )
 
     @staticmethod
-    def _keep_pending(plans: list[_WritePlan], applied: Sequence[_WritePlan] = ()) -> None:
-        """Keeps each write of an instance pending on it: the commit's outcome is unknown (ADR 0046).
-
-        To its caller, at least: the instances of ``applied`` hold what their writes left.
-        """
-        from dynamoxy.repository import _and_pending
-
+    def _keep_pending(plans: list[_WritePlan]) -> None:
+        """Keeps each write of an instance pending on it: the commit's outcome is unknown to its caller (ADR 0046)."""
         for plan in plans:
-            owner = plan.owner
-            if owner is None or (plan.write_id is None and plan.mode != "delete"):
-                continue
-            state = plan.repository.schema.state(owner)
-            if state is not None:
-                plan.keep_snapshot()
-                state.pending = _and_pending(state.pending or (), plan)
-                if any(plan is one for one in applied) and state.stored is not None:
-                    plan.repository._stand_on(owner, state.pending)
+            if plan.owner is not None and (plan.write_id is not None or plan.mode == "delete"):
+                plan.repository._keep_pending(plan.repository.schema.state(plan.owner), plan)
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

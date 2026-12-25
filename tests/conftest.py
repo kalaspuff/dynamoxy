@@ -36,7 +36,7 @@ from hypothesis import settings
 
 import dynamoxy
 from dynamoxy import testing
-from tests import socketpairs
+from tests import draws, socketpairs
 
 if sys.platform == "win32":
     # Each event loop makes a pair, and CPython's waits without a limit for a connection that may never arrive.
@@ -52,6 +52,11 @@ HEALTH_PATH = "/_ministack/health"
 # test_model_invariants.py take the profile's.
 settings.register_profile("long", max_examples=int(os.environ.get("HYPOTHESIS_MAX_EXAMPLES", "2000")), deadline=None)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
+
+
+def pytest_report_header() -> str:
+    return f"seed of the drawn cases: DYNAMOXY_TEST_SEED={draws.SEED} (tests/draws.py)"
+
 
 FAST_RETRIES = dynamoxy.RetryPolicy(max_attempts=4, base_delay=0.001, max_delay=0.01)
 
