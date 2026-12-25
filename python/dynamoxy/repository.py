@@ -2277,9 +2277,6 @@ class Repository[M]:
             several = True
         else:
             return action
-        encoder = action.path.encoder
-        if several and _is_root_model(encoder):
-            return action  # a typed path has validated them by the model: twice may change them twice
         given: Any = None
         try:
             codec, rules = rules_at(spec, (*steps, 0) if several else steps)
@@ -2294,7 +2291,7 @@ class Repository[M]:
                 return value if result is decoded or result == decoded else codec.encode(result)
 
             def literal(value: Any) -> Any:
-                if encoder is None:
+                if action.path.encoder is None:
                     value = _as_stored(value)
                 if value is MISSING:
                     return value  # said when the request is built
@@ -6584,10 +6581,6 @@ def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[s
 def _lock_name(key: Mapping[str, Any]) -> str:
     """One name per item key, whatever the order of its attributes (keys hold strings, numbers, binary)."""
     return repr(sorted((name, stored_identity(value)) for name, value in key.items()))
-
-
-def _is_root_model(codec: Any) -> bool:
-    return isinstance(codec.inner if isinstance(codec, OptionalCodec) else codec, RootModelCodec)
 
 
 def _as_stored(value: Any) -> Any:

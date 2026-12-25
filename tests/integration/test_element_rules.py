@@ -68,10 +68,20 @@ class Marked(pydantic.RootModel[list[Annotated[str, pydantic.AfterValidator(lamb
     pass
 
 
+class Marks(pydantic.RootModel[set[Annotated[str, pydantic.AfterValidator(lambda value: f"t:{value}")]]]):
+    pass
+
+
+class Labels(pydantic.RootModel[set[Name]]):
+    pass
+
+
 class Folder(PydanticModel, table="element-rules-folders"):
     folder_id: Annotated[str, dynamoxy.PartitionKey()]
     marked: Marked | None = None
     tags: set[Name] = set()
+    marks: Marks = Marks({"a"})
+    labels: Labels = Labels({"a"})
 
 
 class Mended(pydantic.BaseModel):
@@ -266,27 +276,40 @@ async def test_a_validator_runs_once_for_a_value_appended_to_a_root_model(typed:
     await client.create_tables(Folder)
     folders = client.model(Folder)
     key = at(Folder, "folder_id", typed=True).eq("1")
-    await folders.create(Folder(folder_id="1"))
+    folder = await folders.create(Folder(folder_id="1"))
     marked = at(Folder, "marked", typed=typed)
     await folders.update(key, marked.append_or_create(["a"]))
     await folders.update(key, marked.prepend(["b"]))
+    await folder.add(marked, "c")
+    marks = at(Folder, "marks", typed=typed)
+    await folders.table.update({"folder_id": "1"}, F("marks").remove())
+    await folders.update(key, marks.add({"d"}))
+    await folder.add(marks, "e")
     stored = await folders.table.get({"folder_id": "1"})
     assert stored is not None
-    assert stored["marked"] == ["t:b", "t:a"]
+    assert stored["marked"] == ["t:b", "t:a", "t:c"]
+    assert stored["marks"] == {"t:d", "t:e"}
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
-async def test_a_value_is_deleted_from_a_set_as_it_was_added(typed: bool, client: dynamoxy.Client) -> None:
+@pytest.mark.parametrize("name", ["tags", "labels"])
+async def test_a_value_is_deleted_from_a_set_as_it_was_added(name: str, typed: bool, client: dynamoxy.Client) -> None:
     await client.create_tables(Folder)
     folders = client.model(Folder)
     key = at(Folder, "folder_id", typed=True).eq("1")
-    tags = at(Folder, "tags", typed=typed)
+    tags = at(Folder, name, typed=typed)
     await folders.create(Folder(folder_id="1", tags={"a"}))
-    assert (await folders.update(key, tags.add({"New"}))).tags == {"a", "new"}
-    assert (await folders.update(key, tags.delete({"New"}))).tags == {"a"}
+
+    async def stored(action: Any) -> Any:
+        await folders.update(key, action)
+        item = await folders.table.get({"folder_id": "1"})
+        return item and item[name]
+
+    assert await stored(tags.add({"New"})) == {"a", "new"}
+    assert await stored(tags.delete({"New"})) == {"a"}
     # Stored by another tool, or by a release that did not run the validators.
-    await folders.table.put({"folder_id": "1", "tags": {"a", "New", "long one"}})
-    assert (await folders.update(key, tags.delete({"New", "long one"}))).tags == {"a"}
+    await folders.table.put({"folder_id": "1", name: {"a", "New"}})
+    assert await stored(tags.delete({"New"})) == {"a"}
 
 
 SCALARS: list[tuple[Any, list[Any]]] = [

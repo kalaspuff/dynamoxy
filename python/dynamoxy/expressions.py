@@ -264,6 +264,17 @@ class Value(Operand):
         return f"Value({self.value!r})"
 
 
+class ModelValue(Value):
+    """A value that a pydantic ``RootModel`` has validated: its validators must not run on it again."""
+
+    __slots__ = ()
+
+
+def encoded_value(encoder: object, encoded: Any) -> Value:
+    """The operand of a value that ``encoder`` has validated and encoded."""
+    return (ModelValue if getattr(encoder, "by_model", False) else Value)(encoded)
+
+
 class Size(Operand, Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """``size(path)``."""
 
@@ -370,7 +381,12 @@ def stored_literals(operand: Operand | None) -> list[tuple[Any, bool]]:
 
 
 def with_literals(operand: Operand | None, change: Callable[[Any], Any]) -> Operand | None:
-    """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them."""
+    """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them.
+
+    Those that a model has validated stay as they are.
+    """
+    if isinstance(operand, ModelValue):
+        return operand
     if isinstance(operand, Value):
         value = change(operand.value)
         return operand if value is operand.value or value is MISSING else Value(value)
@@ -511,7 +527,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
             return _operand(value, None)
         validate = getattr(encoder, "validate", None)  # not in the protocol: a codec may only encode
         try:
-            return Value(encoder.encode(validate(value) if validate is not None else value))
+            return encoded_value(encoder, encoder.encode(validate(value) if validate is not None else value))
         except (ValueError, ValidationError) as error:
             if isinstance(error, ValidationError) and error.errors:
                 raise  # it names the field of a nested document
@@ -760,7 +776,12 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def delete(self, values: _T) -> UpdateAction[_O]:
         """``DELETE path values``: removes elements from a set."""
-        return UpdateAction("DELETE", self, self._value(values))
+        operand = self._value(values)
+        if isinstance(operand, ModelValue):  # as given too: another tool may have stored them so
+            from dynamoxy.codecs import root_as_given
+
+            operand = ModelValue({*operand.value, *root_as_given(self.encoder, values)})
+        return UpdateAction("DELETE", self, operand)
 
     def discard(self, values: _T) -> UpdateAction[_O]:
         """Alias of :meth:`delete` (set semantics: missing elements are ignored)."""
