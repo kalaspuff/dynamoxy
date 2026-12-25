@@ -7,6 +7,7 @@ left. Its hooks run on that item with the application's changes: they encrypt it
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 from typing import Annotated, Any
 
 import pytest
@@ -284,3 +285,64 @@ async def test_a_hook_after_a_write_leaves_an_unsaved_value_a_change(client: dyn
         assert (user.name, user.logins) == ("Ada", logins)
     await users.save(user)
     assert (await users.get_or_raise(Trimmed.user_id.eq("u1"), consistent=True)).name == "Ada"
+
+
+class Owned(dynamoxy.Model, table="owned-by-the-first"):
+    row_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    name: dynamoxy.Attr[str] = dynamoxy.field(default="")
+    owner: dynamoxy.Attr[str] = dynamoxy.field(default="")
+    count: dynamoxy.Attr[int] = dynamoxy.field(default=0)
+    times: dynamoxy.Attr[list[dt.datetime]] = dynamoxy.field(default_factory=list)
+
+
+async def cut_after_a_put(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+    await call_next(request)
+    raise asyncio.CancelledError
+
+
+async def test_the_hooks_of_a_repeated_create_are_told_of_a_create(client: dynamoxy.Client) -> None:
+    """Told of a ``save()``, a hook that sets a field of new items only left what it had made of the older value."""
+    await client.create_tables(Owned)
+    rows, told = client.model(Owned), []
+
+    @client.hook("before_save", Owned)
+    def own(row: Owned, context: dynamoxy.HookContext) -> None:
+        if context.operation == "create":
+            row.owner = f"owner of {row.name}"
+
+    @client.hook("after_save", Owned)
+    def tell(row: Owned, context: dynamoxy.HookContext) -> None:
+        told.append(context.operation)
+
+    row = Owned(row_id="1", name="Ada")
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await rows.create(row)
+    remove()
+    row.name = "Bob"
+    await rows.create(row)
+    stored = await rows.get_or_raise(Owned.row_id.eq("1"), consistent=True)
+    assert (stored.name, stored.owner, told) == ("Bob", "owner of Bob", ["create"])
+
+
+async def test_a_value_that_cannot_be_stored_does_not_fail_the_update_of_another_field(client: dynamoxy.Client) -> None:
+    """Of a list that the hook of a cut put had changed: the update was applied, and raised an ``AttributeError``."""
+    await client.create_tables(Owned)
+    rows = client.model(Owned)
+
+    @client.hook("before_save", Owned)
+    def stamp(row: Owned, _: dynamoxy.HookContext) -> None:
+        row.times.append(dt.datetime(2026, 1, 1, tzinfo=dt.UTC))
+
+    row = await rows.create(Owned(row_id="1"))
+    remove = client.use(cut_after_a_put)
+    row.name = "Ada"
+    with pytest.raises(asyncio.CancelledError):
+        await rows.save(row)
+    remove()
+    wrong: Any = "x"
+    row.times.append(wrong)
+    await rows.update(row, Owned.count.add(1))
+    assert (row.count, row.times[-1]) == (1, "x")
+    with pytest.raises(dynamoxy.ValidationError, match="times"):
+        dynamoxy.changes(row)

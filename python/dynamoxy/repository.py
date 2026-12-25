@@ -1467,7 +1467,7 @@ class Repository[M]:
                     name
                     for name in later & hooked.keys() & then.keys()
                     if not self.schema.differs(name, hooked[name], then[name])
-                    and _same_stored(self._encoded(name, get(name)), one.item or {}, self.schema.fields[name].attribute)
+                    and self._is_stored_in(one.item or {}, name, get(name))
                 }
         return later
 
@@ -2371,11 +2371,13 @@ class Repository[M]:
         write_seed: str | None = None,
         repeat_guard: bool = False,
         view: _View | None = None,
+        operation: str | None = None,
     ) -> _WritePlan:
         """Plans a put; ``prepared`` (of ``planned``) plans it again with the item as stored now.
 
         With a ``view`` it is made on the item of an earlier write. The ``before_save`` hooks run again then, on
-        what it stores: they may encrypt a value of that item, or make one field from another.
+        what it stores: they may encrypt a value of that item, or make one field from another. ``operation`` is what
+        hooks are told that was called, if not ``mode``: a ``create()`` replaces the item of its earlier write.
 
         A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
         transaction stores the id its ``write_seed`` derives from the transaction's token, so that
@@ -2400,7 +2402,7 @@ class Repository[M]:
                 self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if view is not None:
-                await hooks.run("before_save", source, self._context(mode))
+                await hooks.run("before_save", source, self._context(operation or mode))
             elif hooks.has("before_save", type(instance)):
                 held = self._held(instance)
                 called = await self._run_before_save(instance, mode)
@@ -2486,7 +2488,7 @@ class Repository[M]:
             self._apply(instance, changes, item, basis, view)
 
         async def after() -> None:
-            await self._run_after("after_save", instance, mode)
+            await self._run_after("after_save", instance, operation or mode)
 
         write = _WritePlan(
             self,
@@ -2680,19 +2682,27 @@ class Repository[M]:
         self, instance: M, mode: WriteMode, condition: Condition | None, sent: list[_WritePlan], view: _View | None
     ) -> None:
         """One attempt of :meth:`_write`, whose plans are added to ``sent``."""
+        operation = mode
         if view is not None and mode == "create":
             # Only over the earlier write's item: a create() never replaced another writer's
             # item, also not on a model whose save() has no condition of its own.
             own = F(WRITE_ID_ATTRIBUTE) == view.found[0].write_id
             mode, condition = "save", own if condition is None else condition & own
-        write = await self._plan_put(instance, mode, condition, standalone=True, view=view)
+        write = await self._plan_put(instance, mode, condition, standalone=True, view=view, operation=operation)
         sent.append(write)
         # Another writer changed the unique values since the instance was loaded: the guards are
         # planned again from the item as stored now (the write itself is unchanged).
         await self._execute_replanning(
             sent,
             lambda: self._plan_put(
-                instance, mode, condition, prepared=write.prepared, planned=write, standalone=True, view=view
+                instance,
+                mode,
+                condition,
+                prepared=write.prepared,
+                planned=write,
+                standalone=True,
+                view=view,
+                operation=operation,
             ),
             settled=lambda item: self._found_in(sent[-1].known or (), item, view) is not None,
         )
@@ -2724,6 +2734,13 @@ class Repository[M]:
         spec = self.schema.fields[name]
         encoded = self.schema.encode_field(spec, value) if value is not None else None
         return {} if encoded is None else {spec.attribute: encoded}
+
+    def _is_stored_in(self, item: Mapping[str, Any], name: str, value: Any) -> bool:
+        """Whether ``item`` holds the ``value`` of a field: not one that cannot be stored."""
+        try:
+            return _same_stored(self._encoded(name, value), item, self.schema.fields[name].attribute)
+        except Exception:  # noqa: BLE001 - codecs raise anything for a value changed in place
+            return False
 
     async def _write_changes(self, instance: M, state: ModelState, write: _WritePlan) -> M:
         """Makes a write of :meth:`_plan_changes` alone.
@@ -2867,14 +2884,9 @@ class Repository[M]:
         assigned = dict(kept)
         for one in self._pending_bases(state):
             for name in assigned.keys() & (one.called or {}).keys():
-                attribute = self.schema.fields[name].attribute
-                try:
-                    form = self._encoded(name, kept[name])
-                except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value changed in place
-                    continue
-                if not _same_stored(form, one.item or {}, attribute):
+                if not self._is_stored_in(one.item or {}, name, kept[name]):
                     continue  # it was assigned since
-                if _same_stored(form, item, attribute):
+                if self._is_stored_in(item, name, kept[name]):
                     del assigned[name]
                 else:
                     assigned[name] = (one.called or {})[name]
