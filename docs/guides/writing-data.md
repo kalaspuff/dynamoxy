@@ -220,9 +220,11 @@ field: an `int` field takes integers (`User.visits.increment(0.5)` raises `Valid
 
 Templated attributes are rendered again when an update changes a field they use, including the
 automatic ones: a template of `updated_at` or `version` (`"{status}#{updated_at}"`) follows every
-update. Arithmetic may leave a value outside the field's constraints; if an index key or unique value
-relies on them ([separators](single-table-design.md#separators-in-values)), the update raises
-`ValidationError` instead, before it writes.
+update. A text that the update copies from another field (`set(User.nickname)`) or adds to a list
+or map must not contain the template's [separators](single-table-design.md#separators-in-values),
+and when another writer changes the copied field meanwhile, the update is made again with its new
+value. Arithmetic may leave a value outside the field's constraints; if an index key or unique value
+relies on them, the update raises `ValidationError` instead, before it writes.
 
 Values you `set()` are validated like constructor arguments (type, constraints such as `ge` or
 `pattern`, validators; for pydantic models the field's pydantic validators, see

@@ -112,6 +112,14 @@ under the old ones, which only scans return. Stop the writers while you move the
 - **Restores and changes of a table are waited for up to an hour**: `restore_backup()` and `restore_to()`, which take a `timeout=` now, `add_index()`,
   `delete_index()`, `update_settings()`, `ensure_tables()`, and `delete_table()` while a change is in progress. They gave up after 300 seconds with a
   retryable error, while DynamoDB went on: it took up to 506 seconds to add an index to a table of one item. A restore made again was refused then, as the table exists.
+- **An `update()` that copies a text with a separator from another field can no longer give two items one index key or `unique` value**
+  ([#537](https://github.com/kalaspuff/dynamoxy/issues/537)). With `slug: Attr[str] = field(template="{a}#{b}", unique=True)`, `Row.a.set("x#y")` was refused, but
+  `Row.a.set(Row.note)` stored `x#y` when the note held it, and the slug `x#y#z` is also that of `a="x"`, `b="y#z"`. The same went for a list or map that a template reads and
+  that `append()` or a `set()` of a member changed, and for what an upsert stores of a pydantic instance. Such an update raises `ValidationError` before it writes. A value
+  that is stored with a separator already, and that the update leaves as it is, refuses nothing.
+- An `update()` that copies a field into one that a key template reads (`Row.a.set(Row.note)`) renders the key from the copied field as it is stored now. When another writer had
+  changed that field since the item was read or the instance was loaded, the key was made of its old value: the item had the wrong index key, and its unique value was not kept.
+  In a transaction, it is canceled then, as for any other field that the key is made of.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
   how to go on after a record that never decodes, which holds up its shard for a day by default.

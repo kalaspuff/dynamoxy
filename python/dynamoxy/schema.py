@@ -793,19 +793,29 @@ class FieldSpec:
             raise ValueError(problem)
         for validator in self.validators:
             value = validator(value)
-        if self.separators and isinstance(value, _RENDERED_TEXT) and not isinstance(value, enum.Enum):
-            # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
-            rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
-            for characters, template in self.separators:
-                found = [char for char in characters if char in rendered]
-                if found:
-                    # The message names the separator, not the value (values may be personal data).
-                    raise ValueError(
-                        f"must not contain {', '.join(map(repr, found))}, which separates the values of the key "
-                        f"template {template!r}: a value holding it could render another item's key (a template "
-                        "whose values must hold it names the field in KeyTemplate(..., allow_separators=...))"
-                    )
+        if self.separators:
+            self.check_separators(value)
         return value
+
+    def check_separators(self, value: Any) -> None:
+        """Refuses a value whose text holds a separator of a key template that reads the field (ADR 0037).
+
+        Raises:
+            ValueError: The message names the separator, never the value.
+        """
+        if not isinstance(value, _RENDERED_TEXT) or isinstance(value, enum.Enum):
+            return
+        # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
+        rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
+        for characters, template in self.separators:
+            found = [char for char in characters if char in rendered]
+            if found:
+                # The message names the separator, not the value (values may be personal data).
+                raise ValueError(
+                    f"must not contain {', '.join(map(repr, found))}, which separates the values of the key "
+                    f"template {template!r}: a value holding it could render another item's key (a template "
+                    "whose values must hold it names the field in KeyTemplate(..., allow_separators=...))"
+                )
 
 
 @dataclass(eq=False)
@@ -1942,6 +1952,21 @@ class ModelSchema:
                 raise validation_error(
                     f"{self.model.__name__}.{name}: {error} (the {spec.name} of two items could be the same otherwise)",
                     [FieldError(name, str(error), value)],
+                ) from None
+
+    def check_separators(self, names: Iterable[str], values: Mapping[str, Any]) -> None:
+        """Checks those of the ``values`` in the fields ``names`` that no validation has seen for separators (ADR 0037).
+
+        Raises:
+            ValidationError: The text of a value holds a separator of a key template that reads its field.
+        """
+        for name in names:
+            value = values.get(name)
+            try:
+                self.fields[name].check_separators(value)
+            except ValueError as error:
+                raise validation_error(
+                    f"{self.model.__name__}.{name}: {error}", [FieldError(name, str(error), value)]
                 ) from None
 
     def _check_readable_key(self, key: Mapping[str, Any]) -> None:

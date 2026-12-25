@@ -115,6 +115,7 @@ from dynamoxy.expressions import (
     Value,
     and_,
     as_condition,
+    operand_roots,
     or_,
     stored_literals,
 )
@@ -3446,11 +3447,28 @@ class Repository[M]:
             if schema._derived
             else []
         )
+        # Values of the instance that its item may not get, but may hold already (stored before the template had its
+        # separator): only the item says whether the upsert would store them.
+        unfit = self._unfit(held, completion) if completion and instance is not None else []
+        if unfit:
+            loaded = stored_old = None
+            parts.extend(schema._path(spec.attribute).exists() for spec in unfit)
+        # What the update computes (a copied field, a changed list): its text is only known once it is evaluated.
+        # (A number's holds no separator that counts.)
+        separated = (
+            [
+                spec
+                for spec in touched.values()
+                if spec.separators and spec.name not in assigned and spec.codec.dynamo_type != "N"
+            ]
+            if derived_specs
+            else []
+        )
         if (
             derived_specs
             and loaded is not None
-            and any(spec.relies_on for spec in derived_specs)
-            and self._breaks_keys(derived_specs, loaded, actions_list, assigned)
+            and (separated or any(spec.relies_on for spec in derived_specs))
+            and self._breaks_keys(derived_specs, loaded, actions_list, assigned, separated)
         ):
             # Only the item says whether to refuse the update: another writer may have changed it since.
             loaded = stored_old = None
@@ -3477,7 +3495,7 @@ class Repository[M]:
         )
         if needs_item:
             parts.append(schema._path(schema.partition_key.attribute).exists())
-        needs_read = bool(unique_touched) and stored_old is None
+        needs_read = (bool(unique_touched) or bool(unfit)) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
         if derived_specs and stored_old is None:
@@ -3494,8 +3512,12 @@ class Repository[M]:
                 )
             if stored_old is None and needs_item:
                 raise self._item_gone(key, None)
+            schema.check_separators(
+                [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], completion
+            )
         if derived_specs:
             known: dict[str, Any] = {}
+            given: list[str] = []  # fields of `separated` that the update gives another value
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).
             computed = changed - assigned.keys()
             fills = upsert and stored_old is not None  # the fields that the item lacks
@@ -3516,6 +3538,7 @@ class Repository[M]:
                     if already:
                         raise schema.stored_error(base, already) from None
                     raise
+                given = _given(separated, base, evaluated)
                 try:
                     known.update(schema.decode_values(evaluated))
                 except Exception:
@@ -3551,6 +3574,7 @@ class Repository[M]:
             for spec in derived_specs:
                 try:
                     schema.check_relied(spec, known)
+                    schema.check_separators(given, known)
                 except ValidationError:
                     # The item may be what an earlier attempt left, on which the same update counts twice. Then the
                     # request is only sent to find that one: the condition below cannot hold.
@@ -3575,6 +3599,13 @@ class Repository[M]:
                     for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                         if name not in assigned and not schema.fields[name].from_key:  # (its key cannot change)
                             attribute = schema.fields[name].attribute
+                            rendered_from[attribute] = stored_old.get(attribute, MISSING)
+                # So must what an action computes such a value from (`Row.name.set(Row.title)`).
+                sources = {name for spec in derived_specs for name in spec.template.fields} & computed  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                for action in actions if sources else ():
+                    target_field = attributes.get(str(action.path.elements[0]))
+                    if target_field is not None and target_field.name in sources:
+                        for attribute in operand_roots(action.operand):
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
                 parts.extend(_unchanged_conditions(rendered_from))
         if upsert:
@@ -3729,16 +3760,37 @@ class Repository[M]:
         basis.actions = actions
         return basis
 
+    def _unfit(self, held: ModelState | None, completion: Mapping[str, Any]) -> list[FieldSpec]:
+        """The fields whose values in ``completion`` hold a separator of a key template, and are not those loaded."""
+        schema = self.schema
+        stored = (held.stored if held is not None and held.loaded else None) or {}
+        unfit = []
+        for name, value in completion.items():
+            spec = schema.fields[name]
+            if spec.separators and spec.stored:
+                try:
+                    spec.check_separators(value)
+                except ValueError:
+                    if schema.encode_field(spec, value) != stored.get(spec.attribute):
+                        unfit.append(spec)
+        return unfit
+
     def _breaks_keys(
         self,
         derived: Iterable[FieldSpec],
         stored: dict[str, Any],
         actions: Sequence[UpdateAction],
         assigned: Mapping[str, Any],
+        separated: Sequence[FieldSpec],
     ) -> bool:
-        """Whether ``actions`` on the ``stored`` item leave a value that a key of ``derived`` may not be made of."""
+        """Whether ``actions`` on the ``stored`` item leave a value that a key of ``derived`` may not be made of.
+
+        ``separated`` are the fields whose values the actions compute, and whose text may hold no separator.
+        """
         try:
-            values = {**self.schema.decode_values(self._evaluate(stored, actions)), **assigned}
+            evaluated = self._evaluate(stored, actions)
+            values = {**self.schema.decode_values(evaluated), **assigned}
+            self.schema.check_separators(_given(separated, stored, evaluated), values)
             for spec in derived:
                 self.schema.check_relied(spec, values)
         except Exception:  # noqa: BLE001 - whatever it is, the plan meets it again with the item as it is now
@@ -6009,6 +6061,14 @@ def _unchanged_conditions(values: Mapping[str, Any]) -> list[Condition]:
         else F(attribute) == value
         for attribute, value in values.items()
     ]
+
+
+def _given(fields: Iterable[FieldSpec], stored: Mapping[str, Any], evaluated: Mapping[str, Any]) -> list[str]:
+    """The names of the ``fields`` that hold another value in the ``evaluated`` item than in the ``stored`` one.
+
+    What stays may have been stored before a rule for it: that must not refuse the update.
+    """
+    return [spec.name for spec in fields if evaluated.get(spec.attribute) != stored.get(spec.attribute)]
 
 
 def _same_value(spec: FieldSpec, old: Any, new: Any) -> bool:

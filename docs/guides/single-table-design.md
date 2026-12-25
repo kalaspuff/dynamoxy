@@ -236,6 +236,9 @@ not the value ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md))
 datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,
 `-`, `/`) are values like any other.
 
+An `update()` checks what it computes too, once it knows the value: a copied field (`Order.label.set(Order.note)`), a list that
+`append()` made longer, a member of a map. Values that it leaves as they are may hold a separator, as items stored before the template had it do.
+
 **Put a separator between any two values.** Letters and digits separate nothing, as every text holds them:
 `"T{tenant_id}U{user_id}"` renders `T1U2U3` for tenant `1` with user `2U3` and for tenant `1U2` with user `3`. A user
 who chooses such an id would read and replace the other tenant's item. dynamoxy refuses such a template of a table key, an index
