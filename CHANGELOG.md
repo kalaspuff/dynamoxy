@@ -142,6 +142,10 @@ under the old ones, which only scans return. Stop the writers while you move the
 - A provisioned table that is restored as on-demand (`restore_backup()` with `billing=`) has no capacity in the in-memory backend. It kept the backup's.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
+- Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name when the value is given; it was sent, and
+  DynamoDB answered `Empty attribute name`. A `where()` on a field inside a templated sort key (`"ENTRY#{at}#{id}"`) shows the range of the key to write; it
+  advised a filter, which reads everything. An ambiguous template of an index key says to filter the index's queries, as items may share such a key.
+
 ### Performance
 
 - Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).

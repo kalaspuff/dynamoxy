@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import socket
+from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +66,30 @@ async def test_a_sort_key_condition_on_another_attribute(entries: dynamoxy.Repos
     assert "or query with index=Entry.by_label, whose sort key it is" in str(error)
     assert await entries.query(Entry.account_id.eq("a"), index=Entry.by_label).where(Entry.label == "x").count() == 1
     assert await entries.query(Entry.account_id.eq("a")).filter(Entry.amount > 1).count() == 1
+
+
+class Visit(Model, table="visits"):
+    pk: Attr[str] = partition_key(template="PAGE#{page}")
+    sk: Attr[str] = sort_key(template="VISIT#{day}#{visitor}")
+    page: Attr[str]
+    day: Attr[date]
+    visitor: Attr[str]
+
+
+async def test_a_range_of_a_field_in_a_templated_sort_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Visit)
+    visits = client.model(Visit)
+    for day in (1, 7, 8):
+        await visits.create(Visit(page="home", day=date(2026, 5, day), visitor="ada"))
+    query = visits.query(Visit.page.eq("home"))
+    error = refused(lambda: query.where(Visit.day.between(date(2026, 5, 1), date(2026, 5, 7))))
+    assert "day is a part of the sort key of the table, sk ('VISIT#{day}#{visitor}')" in str(error)
+    assert ".where(sk.between('VISIT#...', 'VISIT#...'))" in str(error)
+    assert [problem.path for problem in error.errors] == ["day"]
+    week = await query.where(Visit.sk.between("VISIT#2026-05-01", "VISIT#2026-05-08")).all()  # as it says
+    assert [visit.day.day for visit in week] == [1, 7]
+    # A field further on is in no order of its own: a filter is all there is.
+    assert "filter on visitor with .filter()" in str(refused(lambda: query.where(Visit.visitor == "ada")))
 
 
 async def test_is_in_in_a_key_condition(entries: dynamoxy.Repository[Entry]) -> None:

@@ -5931,6 +5931,9 @@ def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) 
         alternatives[target_sort.attribute] = (
             f"with {index_argument(schema, target)}" if target is not None else "the table (without index=)"
         )
+    leading = None
+    if sort is not None and sort.template is not None and sort.template.fields:
+        leading = (schema.fields[sort.template.fields[0]].attribute, sort.template.template)
     return QueryKeys(
         owner=owner,
         target=f"index {spec.name!r}" if spec is not None else "the table",
@@ -5939,6 +5942,7 @@ def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) 
         sort_type=sort.codec.key_type() if sort is not None else None,
         names={spec_.attribute: spec_.name for spec_ in schema.fields.values()},
         alternatives=alternatives,
+        leading=leading,
     )
 
 
