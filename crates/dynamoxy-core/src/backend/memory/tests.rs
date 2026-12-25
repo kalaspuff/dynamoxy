@@ -5728,6 +5728,42 @@ async fn a_created_index_has_capacity_when_its_table_is_provisioned() {
 }
 
 #[tokio::test]
+async fn an_update_of_an_indexs_capacity_changes_that_index_only() {
+    let backend = MemoryBackend::default();
+    let units = |units| Some(ProvisionedThroughput { read_capacity_units: units, write_capacity_units: units });
+    let mut input = table_input("items");
+    input.billing_mode = BillingMode::Provisioned;
+    input.provisioned_throughput = units(1);
+    input.global_secondary_indexes[0].provisioned_throughput = units(1);
+    let second = GlobalSecondaryIndex { index_name: "second".into(), ..input.global_secondary_indexes[0].clone() };
+    input.global_secondary_indexes.push(second);
+    create_active(&backend, input);
+    let update = |table_capacity, index_updates| UpdateTableInput {
+        table_name: "items".into(),
+        provisioned_throughput: table_capacity,
+        global_secondary_index_updates: index_updates,
+        ..Default::default()
+    };
+    let of_second = GlobalSecondaryIndexUpdate::Update {
+        index_name: "second".into(),
+        provisioned_throughput: units(5),
+        on_demand_throughput: None,
+    };
+    backend.update_table(update(None, vec![of_second])).await.unwrap();
+    wait_until_active(&backend, "items").await;
+    // The table's own capacity is another setting.
+    backend.update_table(update(units(3), Vec::new())).await.unwrap();
+    let described = backend.describe_table("items").await.unwrap();
+    assert_eq!(described.provisioned_throughput, units(3));
+    let indexes: BTreeMap<_, _> = described
+        .global_secondary_indexes
+        .iter()
+        .map(|index| (index.index_name.as_str(), index.provisioned_throughput))
+        .collect();
+    assert_eq!(indexes, BTreeMap::from([("by_status", units(1)), ("second", units(5))]));
+}
+
+#[tokio::test]
 async fn transactional_reads_cost_two_units_for_each_4_kb() {
     let backend = backend_with_table().await;
     let key = item([("pk", s("a")), ("sk", n(1))]);

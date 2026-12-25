@@ -318,6 +318,41 @@ async fn refused_credentials_are_loaded_again_once() {
     assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 1));
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_a_refusal_of_the_credentials_loads_others() {
+    use aws_sdk_dynamodb::config::http::HttpResponse;
+    use aws_sdk_dynamodb::error::{ErrorMetadata, SdkError};
+    use aws_sdk_dynamodb::operation::put_item::PutItemError;
+
+    use crate::backend::aws::errors::{Extra, Origin, map_error};
+
+    for (code, renews) in [
+        ("ExpiredTokenException", true),
+        ("UnrecognizedClientException", true),
+        // An IAM denial and a refusal of the request: other credentials would change nothing.
+        ("AccessDeniedException", false),
+        ("ConditionalCheckFailedException", false),
+        ("ThrottlingException", false),
+    ] {
+        let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
+        assert_eq!(call(&cache).await.0, ok(1));
+        source.loads();
+        let origin = Origin { endpoint: "https://dynamodb.test".into(), credentials: Some(cache.clone()) };
+        let signed = held(&cache);
+        let error = Attempt::after(None)
+            .run(async {
+                Attempt::signs_with(signed);
+                let refusal = PutItemError::generic(ErrorMetadata::builder().code(code).build());
+                let answer = HttpResponse::new(400.try_into().unwrap(), "".into());
+                map_error(&origin, "PutItem", SdkError::service_error(refusal, answer), |_| Extra::None)
+            })
+            .await;
+        assert_eq!(error.as_service().unwrap().credentials_renewable, renews, "{code}");
+        assert_eq!(call(&cache).await.0, ok(if renews { 2 } else { 1 }), "{code}");
+        assert_eq!(source.loads(), usize::from(renews), "{code}");
+    }
+}
+
 /// Calls once a second for `time`, whose credentials DynamoDB refuses: the loads of their retries.
 async fn refused_for(cache: &Cache, source: &Fake, time: Duration) -> usize {
     source.loads();

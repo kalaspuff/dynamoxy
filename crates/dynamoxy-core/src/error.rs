@@ -740,6 +740,12 @@ mod tests {
                 format!("Value 'x' at 'limit' secret' at 'clientRequestToken' {FAILED}"),
                 format!("(value left out) at 'clientRequestToken' {FAILED}"),
             ),
+            (
+                // Longer than any setting, or of several lines: not a name that the code gave.
+                format!("Value '{}' at 'tableName' {FAILED}", "x".repeat(256)),
+                format!("(value left out) at 'tableName' {FAILED}"),
+            ),
+            (format!("Value 'a\nb' at 'tableName' {FAILED}"), format!("(value left out) at 'tableName' {FAILED}")),
             (format!("Value '{{}}' at 'requestItems' {FAILED}"), format!("Value '{{}}' at 'requestItems' {FAILED}")),
             ("Value 'secret".to_owned(), "(value left out)".to_owned()),
             (

@@ -2458,6 +2458,12 @@ async fn a_refusal_after_a_lost_response_of_a_table_operation_is_settled_by_desc
     assert_eq!(error.kind(), Some(ErrorKind::AccessDenied));
     let message = unknown_message(&client.create_table(table_input("never", false)).await);
     assert!(message.contains("a later attempt was refused (AccessDeniedException"), "{message}");
+
+    // A request that is invalid as it is applied nothing at the first attempt either.
+    backend.inject_fault(fail("CreateTable", "InternalServerError", 1)).unwrap();
+    backend.inject_fault(fail("CreateTable", "ValidationException", 1)).unwrap();
+    let error = client.create_table(table_input("invalid", false)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Validation), "{error:?}");
 }
 
 #[tokio::test(start_paused = true)]
