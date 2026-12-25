@@ -17,8 +17,8 @@ outcomes, exception classes, error codes and messages, cancellation reasons, siz
 ``scripts/probe_aws.py`` runs these scenarios on AWS together with a workload that checks its results.
 
 Every table is named ``dynamoxy-probe-<random>-<name>`` and deleted at the end (``cleanup``
-deletes what an interrupted run left). A run on AWS takes about 15 minutes, most of it waiting for
-global indexes, billing switches and the ten minutes of an idempotency token (``--fast`` leaves those
+deletes what an interrupted run left). A run on AWS takes 15 to 35 minutes, most of it waiting for
+restores, global indexes, billing switches and the ten minutes of an idempotency token (``--fast`` leaves those
 scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The facts hold no
 account ids, credentials or request ids; table names appear without the random prefix.
 """
@@ -1243,7 +1243,9 @@ async def restore(probe: Probe) -> None:
     table = await probe.table("recovery", partition_key=("pk", "S"))
     await table.put({"pk": "before", "at": 0})
     # Waits until DynamoDB has backups of a new table, which it had not in the run of 2026-12-24.
+    active = time.monotonic()
     await table.enable_point_in_time_recovery()
+    probe.note("minutes_until_backups", round((time.monotonic() - active) / 60, 1))
     written = []
     for number in range(12):
         await probe.sleep(10)
@@ -1264,6 +1266,65 @@ async def restore(probe: Probe) -> None:
     found = {item["pk"] for item in await target.scan(consistent=True).all()}
     probe.note("holds_the_item_from_before", "before" in found)
     probe.note("writes_of_two_minutes_missing", [key for key in written if key not in found])
+
+
+async def restore_provisioned(probe: Probe) -> None:
+    """Not asked before: an on-demand table restored as a provisioned one, without a capacity, or without its index's.
+
+    Either is refused, or the new table has a capacity that nobody named: the facts hold which.
+    """
+    sources = {
+        "without_capacity": (await probe.table("ondemand", partition_key=("pk", "S")), None),
+        "without_index_capacity": (
+            await probe.table(
+                "ondemandgsi",
+                partition_key=("pk", "S"),
+                indexes=[IndexDefinition("gsi", "global", ("gk", "S"), projection=Projection.keys_only())],
+            ),
+            (1, 1),
+        ),
+    }
+
+    def capacity(description: Any) -> Any:
+        return {
+            "billing": description["billing_mode"],
+            "table": description["provisioned_throughput"],
+            "indexes": [index["provisioned_throughput"] for index in description["global_secondary_indexes"]],
+        }
+
+    async def one(name: str, source: dynamoxy.table.Table, throughput: tuple[int, int] | None) -> None:
+        await source.put({"pk": "a", "gk": "g"})
+        await source.enable_point_in_time_recovery()
+        await probe.sleep(20)
+        now = testing.store_time(probe.client) if probe.target == "memory" else datetime.now(UTC)
+        target = probe.client.table(f"{source.name}restored")
+        restored = await probe.fact(
+            name,
+            probe.call(
+                "restore_table_to_point_in_time",
+                "RestoreTableToPointInTime",
+                source_table_name=source.physical_name,
+                target_table_name=target.physical_name,
+                use_latest_restorable_time=False,
+                restore_date_time=(now - timedelta(seconds=2)).timestamp(),
+                billing_mode="PROVISIONED",
+                provisioned_throughput=throughput,
+            ),
+            capacity,
+        )
+        if restored is None:
+            return
+        await target.wait_until_active(timeout=WAIT)
+        described = await probe.call("describe_table", "DescribeTable", table_name=target.physical_name)
+        probe.note(f"{name}_once_active", capacity(described))
+
+    if probe.target == "memory":  # whose clock each of them sets forward
+        for name, (source, throughput) in sources.items():
+            await one(name, source, throughput)
+        return
+    async with asyncio.TaskGroup() as group:
+        for name, (source, throughput) in sources.items():
+            group.create_task(one(name, source, throughput))
 
 
 async def edits(probe: Probe) -> None:
@@ -1432,6 +1493,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "throttled_token": throttled_token,
     "batch_get": batch_get,
     "restore": restore,
+    "restore_provisioned": restore_provisioned,
     "edits": edits,
     "delete_many": delete_many,
     "cursors": cursors,
@@ -1440,7 +1502,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
 }
 
 #: Scenarios that wait for most of their time, and run beside the others.
-WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore")
+WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore", "restore_provisioned")
 
 
 # ---- commands --------------------------------------------------------------------------------
