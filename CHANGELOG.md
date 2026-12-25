@@ -178,6 +178,14 @@ under the old ones, which only scans return. Stop the writers while you move the
 - An `update()` that copies a field into one that a key template reads (`Row.a.set(Row.note)`) renders the key from the copied field as it is stored now. When another writer had
   changed that field since the item was read or the instance was loaded, the key was made of its old value: the item had the wrong index key, and its unique value was not kept.
   In a transaction, it is canceled then, as for any other field that the key is made of.
+- A `save()` or `put()` that finds an earlier write of its instance stored, which was cut, runs the `before_save` hooks on what it stores. They only ran on the instance, before that write was
+  found: a field that a hook makes from another was stored as made from the older value (`name="Bob"` with `search="ada"`), and a value that a hook had only tidied or encrypted
+  replaced the one that a cut `patch()` had stored. The hooks may so run twice in one call, as they do for a `patch()` that starts over; the second time they get an instance of
+  the item with the changes, not the caller's own. An attribute that no field declares goes along; if an `after_load` hook makes another value of it from the item that a cut
+  `update()` or `patch()` left, the call is refused before anything is sent.
+- A `save()`, `put()`, `create()` or transaction that is refused or fails before anything is stored puts back what its `before_save` hooks changed in the instance. They ran on
+  their own results in the next call: a counter counted twice, and a value made from an older one replaced what a cut `patch()` had stored.
+- `dynamoxy.changes()` raises `ValueError` when a `before_save` hook changes the key, as `save()` and `patch()` do. It left that change out, and gave the others.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
   how to go on after a record that never decodes, which holds up its shard for a day by default.
@@ -187,6 +195,9 @@ under the old ones, which only scans return. Stop the writers while you move the
   force: it raises `TypeError` when it is first used, if a field would be read with another's value.
 - `client.collection(...).query(..., index=...)` and `.scan(index=...)` with an index that none of the models declares raise `ValueError` with the indexes there are. The scan was sent to DynamoDB, and the
   query failed with an error about the partition key.
+- **`hydrate()` on a `KEYS_ONLY` or `INCLUDE` index, and queries of such a local index, returned items of a `SortKeyPrefix` model as instances of a model with an
+  entity name** (or a `FieldValue`) in the same table, if the index did not hold the type attribute. A `save()` of one wrote over the other model's item and made it the
+  querying model's. They are left out now, as `get()` leaves them out. So do `project()`, `count()` and `exists()`, except in a query of an index whose sort key is the table's.
 - `streams.changes(event, user)` with an instance instead of a model class says so. It raised `TypeError` about an unhashable dict key.
 - **The in-memory backend refuses PartiQL that DynamoDB refuses**, where a test passed and the statement failed in production: a reserved word in a path
   without quotes (`m.date`, `m.count`, `m.value`; write `m."date"`), a comma with nothing after it (`[1,]`, `IN ('a',)`), `REMOVE a, b`, which needs a `REMOVE` for each

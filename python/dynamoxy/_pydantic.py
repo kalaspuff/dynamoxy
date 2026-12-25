@@ -143,6 +143,16 @@ class PydanticAdapter:
             raise _without_inputs(error, self.model) from None
 
     @functools.cached_property
+    def gives_private(self) -> bool:
+        """Whether an instance's private attributes may hold more than their defaults once it is made."""
+        model = self.model
+        return (
+            model.model_post_init not in (BaseModel.model_post_init, init_private_attributes)
+            or bool(model.__pydantic_custom_init__)
+            or bool(model.__pydantic_decorators__.model_validators)
+        )
+
+    @functools.cached_property
     def validates_whole(self) -> bool:
         """Whether pydantic validates more than each field's value alone: what ``_FieldValidator`` leaves out."""
         model = self.model

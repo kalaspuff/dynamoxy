@@ -408,7 +408,7 @@ class ItemCheck:
         attributes: The top-level attributes the check reads, which such reads ask for where the
             index holds them; ``count()`` applies only the checks whose attributes it can read.
             None for a check that passes the entries without its attribute, which an index may
-            not hold.
+            not hold: projections and counts leave those out.
         test: Whether an item passes.
     """
 
@@ -1274,6 +1274,9 @@ class _Reader[T]:
         The entries are index entries for hydrated reads of an index, else the items themselves.
         """
         checks = self._item_checks()
+        if self._projection and not self._hydrate:
+            # A check that names no attribute is one of whole items: the entries may lack what it looks at.
+            checks = tuple(check for check in checks if check.attributes)
         entries: list[dict[str, Any]] = output["items"]
         items = entries
         if self._hydrate and self._hydrator is not None and entries:
