@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from decimal import Decimal
 from typing import Any
 
@@ -366,3 +367,166 @@ async def test_guards_of_items_that_other_models_claim_are_released(client: dyna
     assert (repair.deleted, len(repair.skipped)) == ((), 1)
     await seats.create(Seat(hall="h", sk="seat#2", code="B"))  # the value is free again
     await guests.create(Guest(guest_id="g3", code="B"))
+
+
+# ---- what changed between the scan and the fix ------------------------------------------------------
+
+
+class Badge(Model, table="members", entity="Badge"):
+    """Its unique value may be missing: an item without one is the owner of no guard."""
+
+    org_id: Attr[str] = partition_key()
+    member_id: Attr[str] = sort_key()
+    code: Attr[str | None] = field(default=None, unique=True)
+    old: Attr[str | None] = field(default=None)
+
+
+MEMBER = {"org_id": "o1", "member_id": "m1"}
+
+
+def stored(entity: str | None, **values: Any) -> dict[str, Any]:
+    return {**MEMBER, **({"_type": entity} if entity else {}), **values}
+
+
+async def guard_owners(repository: dynamoxy.Repository[Any]) -> list[Any]:
+    items = await repository.table.scan(consistent=True).all()
+    return [item["_owner"]["member_id"] for item in items if item.get("_type") == "_unique"]
+
+
+@pytest.mark.parametrize(
+    ("now", "created"),
+    [
+        (stored("Member", email="ada@example.com"), True),
+        (stored("Member", email="new@example.com"), False),
+        (stored("Member"), False),
+        (stored("Note", email="ada@example.com"), False),  # another entity's item with the key and the value
+        (None, False),
+    ],
+    ids=["unchanged", "another value", "no value", "another entity", "deleted"],
+)
+async def test_a_missing_guard_is_created_for_the_item_of_the_scan_only(
+    client: dynamoxy.Client, now: dict[str, Any] | None, created: bool
+) -> None:
+    await client.create_tables(Member)
+    members = client.model(Member)
+    await members.table.put(stored("Member", email="ada@example.com"))
+    report = await members.verify_unique()
+    assert len(report.missing) == 1
+    await (members.table.put(now) if now is not None else members.table.delete(MEMBER))
+    repair = await members.repair_unique(report)
+    assert (len(repair.created), len(repair.skipped)) == (int(created), int(not created))
+    assert await guard_owners(members) == ["m1"] * created
+
+
+@pytest.mark.parametrize(
+    ("then", "now", "deleted"),
+    [
+        (None, None, True),
+        (None, stored("Badge", code="A1"), False),  # stored again: its value is unique again
+        (None, stored("Badge"), False),
+        (None, stored("Note", email="x"), True),  # another entity's item under the key owns nothing
+        (stored("Badge"), stored("Badge"), True),
+        (stored("Badge"), stored("Badge", code=None), True),  # DynamoDB's NULL reads as no value too
+        (stored("Badge"), stored("Badge", code="A1"), False),
+        (stored("Badge", code=None), stored("Badge"), True),
+        (stored("Badge", code="B2"), stored("Badge", code="B2"), True),
+        (stored("Badge", code="B2"), stored("Badge", code="A1"), False),
+        (stored("Badge", code="B2"), stored("Badge", code="C3"), False),
+        (stored("Badge", code="B2"), None, False),
+    ],
+)
+async def test_an_orphaned_guard_is_deleted_while_its_owner_is_as_the_scan_saw_it(
+    client: dynamoxy.Client, then: dict[str, Any] | None, now: dict[str, Any] | None, deleted: bool
+) -> None:
+    await client.create_tables(Badge)
+    badges = client.model(Badge)
+
+    async def store(item: dict[str, Any] | None) -> None:
+        await (badges.table.put(item) if item is not None else badges.table.delete(MEMBER))
+
+    await badges.create(Badge(org_id="o1", member_id="m1", code="A1"))
+    await store(then)  # by another tool, which leaves the guard
+    report = dataclasses.replace(await badges.verify_unique(), missing=())  # a new value lacks its guard too
+    assert len(report.orphaned) == 1
+    await store(now)
+    repair = await badges.repair_unique(report)
+    assert (len(repair.deleted), len(repair.skipped)) == (int(deleted), int(not deleted))
+    assert await guard_owners(badges) == ["m1"] * (not deleted)
+
+
+async def test_guards_of_a_field_that_is_unique_no_more_go_whatever_their_owner_holds(client: dynamoxy.Client) -> None:
+    await client.create_tables(Badge)
+    badges = client.model(Badge)
+    guard = {"org_id": "_unique#Badge#old#x", "member_id": "_unique", "_type": "_unique"}
+    await badges.table.put({**guard, "_attribute": "old", "_owner": MEMBER})
+    await badges.table.put(stored("Badge", old="x"))
+    report = await badges.verify_unique()
+    assert [(one.reason, one.owner_found) for one in report.orphaned] == [("not unique", True)]
+    await badges.table.put(stored("Badge", old="y"))
+    assert len((await badges.repair_unique(report)).deleted) == 1
+    assert await guard_owners(badges) == []
+
+
+@pytest.mark.parametrize("owner", [{"org_id": "o2", "member_id": "m1"}, {"org_id": "o1"}, None])
+async def test_a_guard_that_has_another_owner_now_is_left_to_it(
+    client: dynamoxy.Client, owner: dict[str, Any] | None
+) -> None:
+    """Also one whose owner's key was incomplete at the scan, and is complete now."""
+    await client.create_tables(Badge)
+    badges = client.model(Badge)
+    await badges.create(Badge(org_id="o1", member_id="m1", code="A1"))
+    await badges.table.delete(MEMBER)
+    [guard] = [item for item in await badges.table.scan().all() if item["_type"] == "_unique"]
+    complete = guard["_owner"]
+    changed = {name: value for name, value in {**guard, "_owner": owner}.items() if value is not None}
+    whole = owner is not None and len(owner) == 2
+    await badges.table.put(guard if whole else changed)
+    report = await badges.verify_unique()
+    assert [one.reason for one in report.orphaned] == ["owner missing" if whole else "no owner"]
+    await badges.table.put(changed if whole else {**guard, "_owner": complete})
+    assert len((await badges.repair_unique(report)).skipped) == 1
+
+
+@pytest.mark.parametrize("lost", ["the answer", "the request", "the answer and the read"])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "orphaned"])
+async def test_a_fix_whose_answer_is_lost_is_settled_by_reading_the_guard(missing: bool, lost: str) -> None:
+    async with testing.memory_client(tables=(Member,), retry=dynamoxy.RetryPolicy.none()) as client:
+        members = client.model(Member)
+        if missing:
+            await members.table.put(stored("Member", email="ada@example.com"))
+        else:
+            await members.create(Member(org_id="o1", member_id="m1", email="ada@example.com"))
+            await members.table.delete(MEMBER)
+        report = await members.verify_unique()
+
+        async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation == "GetItem":
+                assert request.params["consistent_read"], "an older answer of the guard would mislead"
+                if lost == "the answer and the read":
+                    raise dynamoxy.TransportError("no connection")
+            if request.operation == "TransactWriteItems":
+                if lost != "the request":
+                    await call_next(request)
+                raise dynamoxy.WriteOutcomeUnknownError("connection lost")
+            return await call_next(request)
+
+        client.use(lose)
+        if lost == "the answer":
+            repair = await members.repair_unique(report)
+            assert (len(repair.created), len(repair.deleted)) == (int(missing), int(not missing))
+        else:
+            with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="connection lost") as caught:
+                await members.repair_unique(report)
+            if lost == "the request" and not missing:
+                assert caught.value.item is not None, "the guard as it is stored"
+        kept = [item for item in testing.items(client, Member) if item["_type"] == "_unique"]
+        assert bool(kept) == ((lost == "the request") != missing)
+
+
+async def test_no_fix_starts_once_one_has_failed() -> None:
+    async with testing.memory_client(tables=(Legacy,), retry=dynamoxy.RetryPolicy.none()) as client:
+        await store_legacy(client, **{f"u{n:02}": f"u{n}@example.com" for n in range(40)})
+        fault = testing.inject_fault(client, operation="TransactWriteItems", error="access_denied", times=None)
+        with pytest.raises(dynamoxy.AccessDeniedError):
+            await client.model(Current).repair_unique()
+        assert 1 <= fault.triggered <= 16, "those that ran alongside it"

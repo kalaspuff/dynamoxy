@@ -141,6 +141,7 @@ from dynamoxy.schema import (
     _makes_value,
     invalid_given,
     prefix_of,
+    prefixed_models,
     registry_generation,
     schema_of,
     unreadable_document,
@@ -1457,7 +1458,9 @@ class Repository[M]:
             later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
             then = then or basis.called or {}
         later = {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
-        if later and (state.pending or state.loose):  # a cut put left what its hooks made of a value: that assigns nothing
+        if later and (
+            state.pending or state.loose
+        ):  # a cut put left what its hooks made of a value: that assigns nothing
             for one in self._pending_bases(state):
                 hooked = one.called or {}
                 later -= {
@@ -6061,8 +6064,9 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
 
     * Models with an entity type are filtered on it. An index declared without the type
       attribute (``KEYS_ONLY``, ``INCLUDE``) may not hold it - tables created before dynamoxy
-      projected it into such indexes - so entries without one pass, and the items are checked
-      on the client once they are known (``hydrate()``).
+      projected it into such indexes - so entries without one pass, unless another model's sort
+      key prefix claims them, and the items are checked on the client once they are known
+      (``hydrate()``).
     * Models with unique attributes and no entity type skip guard items, by their partition key
       prefix. Queries of the table, of local indexes and of global indexes keyed on the table's
       partition key need no filter: they select one partition key value (and DynamoDB refuses
@@ -6111,8 +6115,18 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         elif spec is None or projects_attribute(schema, spec, type_attribute):
             options["auto_filter"] = path == entity
         else:
-            options["auto_filter"] = path.not_exists() | (path == entity)
+            # What get() refuses is no item of the model either: one without a type attribute, under
+            # another model's sort key prefix. Every entry holds the table's key.
+            prefixes = tuple(sorted(prefixed_models(schema.table or ""))) if table_sort is not None else ()
+            lacks: Condition = path.not_exists()
+            if table_sort is not None and not (query and table_sort.attribute in query_keys):
+                for other in prefixes:
+                    lacks = lacks & ~schema._path(table_sort.attribute).begins_with(other)
+            options["auto_filter"] = lacks | (path == entity)
             options["checks"] = (_entity_check(type_attribute, entity, keyed=False),)
+            if table_sort is not None and prefixes:
+                claimed = functools.partial(_is_typed_or_lacks_prefixes, type_attribute, table_sort.attribute, prefixes)
+                options["checks"] += (ItemCheck((), claimed),)
     elif prefix is not None and table_sort is not None:
         # entity=SortKeyPrefix: a key condition selects the model's items where the query reads the
         # table's sort key as its own (see query()); elsewhere a filter, or a check on the client
@@ -6269,6 +6283,10 @@ def _lacks_entities(attribute: str, entities: frozenset[str], item: dict[str, An
 
 def _lacks_prefixes(attribute: str, prefixes: tuple[str, ...], item: dict[str, Any]) -> bool:
     return prefix_of(prefixes, item.get(attribute)) is None
+
+
+def _is_typed_or_lacks_prefixes(typed: str, attribute: str, prefixes: tuple[str, ...], item: dict[str, Any]) -> bool:
+    return typed in item or _lacks_prefixes(attribute, prefixes, item)
 
 
 def _has_prefix(attribute: str, prefix: str, item: dict[str, Any]) -> bool:

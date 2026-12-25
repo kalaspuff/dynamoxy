@@ -149,6 +149,9 @@ under the old ones, which only scans return. Stop the writers while you move the
   force: it raises `TypeError` when it is first used, if a field would be read with another's value.
 - `client.collection(...).query(..., index=...)` and `.scan(index=...)` with an index that none of the models declares raise `ValueError` with the indexes there are. The scan was sent to DynamoDB, and the
   query failed with an error about the partition key.
+- **`hydrate()` on a `KEYS_ONLY` or `INCLUDE` index, and queries of such a local index, returned items of a `SortKeyPrefix` model as instances of a model with an
+  entity name** (or a `FieldValue`) in the same table, if the index did not hold the type attribute. A `save()` of one wrote over the other model's item and made it the
+  querying model's. They are left out now, as `get()` leaves them out. `project()` leaves them out too, and so does `count()`, except in a query of an index whose sort key is the table's.
 - `streams.changes(event, user)` with an instance instead of a model class says so. It raised `TypeError` about an unhashable dict key.
 - **The in-memory backend refuses PartiQL that DynamoDB refuses**, where a test passed and the statement failed in production: a reserved word in a path
   without quotes (`m.date`, `m.count`, `m.value`; write `m."date"`), a comma with nothing after it (`[1,]`, `IN ('a',)`), `REMOVE a, b`, which needs a `REMOVE` for each

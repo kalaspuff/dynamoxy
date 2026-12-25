@@ -19,7 +19,10 @@ attributes only. Model reads of such indexes went wrong in two ways:
 * When dynamoxy creates a `KEYS_ONLY` or `INCLUDE` index for a model with an entity type, it
   projects the type attribute too (`INCLUDE` of `_type`). Reads of an index declared without it
   filter on `attribute_not_exists(_type) OR _type = :entity`, so that indexes created before keep
-  their entries, and the entity of hydrated items is checked on the client.
+  their entries, and the entity of hydrated items is checked on the client. An entry without the
+  type attribute whose sort key another model's `SortKeyPrefix` claims is left out too, as reads by
+  key leave it out (added after 0.10.0: such an item was returned as an instance of the model, and
+  saving it wrote over the other model's item).
 * Model reads of a global index that does not hold every field of the model raise `ValueError`
   before any request, unless they read full items (`.hydrate()`) or dicts (`.project(...)`).
   `count()` and `exists()` (which reads keys only) need neither.
