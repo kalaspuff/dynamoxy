@@ -1581,6 +1581,12 @@ class ModelSchema:
         # name -> how `_checked_key` checks the key values callers give: like `validate` does
         # (constraints and validators), or with the codec alone for derived and automatic fields,
         # whose values writes compute.
+        self._read_validated = [
+            spec
+            for spec in fields
+            if spec.outside_validator is not None
+            and (spec.name in self._key_template_fields or (spec.role is not None and spec.template is None))
+        ]
         self._key_checks: dict[str, Callable[[Any], Any]] = {spec.name: spec.codec.validate for spec in fields}
         self._key_checks.update(
             (name, self.fields[name].validate if self.fields[name].outside_validator is not None else check)
@@ -2807,7 +2813,8 @@ class ModelSchema:
         Another writer may have stored a key in a form the field's codec reads but does not
         write: an upper-case UUID, a date as ``20260102``. Its instances render the canonical
         form, which addresses no item; what decodes to the same values is the same key, and
-        writes use it as stored.
+        writes use it as stored. So is what a pydantic validator, which runs on reads too, makes
+        the same (``AfterValidator(str.lower)``).
         """
         stored_key = self.key_values(stored)
         expected = self.key_values(key)
@@ -2817,7 +2824,12 @@ class ModelSchema:
         if stored_identity(stored_key) == stored_identity(expected):
             return stored_key
         try:
-            rendered = self._key_from_values(self.decode_values(stored))
+            values = self.decode_values(stored)
+            if self.adapter is not None:
+                for spec in self._read_validated:
+                    if values.get(spec.name) is not None:
+                        values[spec.name] = spec.outside_validator(values[spec.name])  # type: ignore[misc]  # ty: ignore[not-callable]
+            rendered = self._key_from_values(values)
         except (*_DECODE_ERRORS, ItemDecodeError):
             return None
         return stored_key if stored_identity(rendered) == stored_identity(expected) else None
@@ -3697,6 +3709,12 @@ def resolve_annotations(model: type[Any]) -> dict[str, Any]:
         ) from None
 
 
+def _length(options: Mapping[str, Any], name: str, where: str) -> int | None:
+    """A length constraint of a field, which must be a count (``None``: not given)."""
+    value = options.get(name)
+    return None if value is None else count(value, f"{where}: {name}", minimum=0)
+
+
 def make_field(
     model: type[Any],
     name: str,
@@ -3757,8 +3775,8 @@ def make_field(
         unique=bool(options.get("unique", False)),
         auto=auto,
         constraints=Constraints(
-            min_length=options.get("min_length"),
-            max_length=options.get("max_length"),
+            min_length=_length(options, "min_length", where),
+            max_length=_length(options, "max_length", where),
             pattern=options.get("pattern"),
             ge=options.get("ge"),
             gt=options.get("gt"),

@@ -905,19 +905,24 @@ class AnyCodec(Codec[Any]):
         return " | ".join(kind.__name__ for kind in self.allowed) if self.allowed else "Any"
 
 
-def _json_numbers(value: Any) -> Any:
+def _json_numbers(value: Any, *, strict: bool = False) -> Any:
     """A stored value with its numbers as JSON reads them: whole ones as ``int``, others as ``float``.
 
     Lists, maps and sets are converted element by element; the conversion of stored values gives
     whole numbers as ``int`` already, and ``Decimal`` for the others.
+
+    Raises:
+        ValueError: ``strict``, and the value holds a set or binary data, which JSON cannot.
     """
     kind = value.__class__
     if kind is Decimal:
         return int(value) if value == value.to_integral_value() else float(value)
     if kind is list:
-        return [_json_numbers(element) for element in value]
+        return [_json_numbers(element, strict=strict) for element in value]
     if kind is dict:
-        return {key: _json_numbers(element) for key, element in value.items()}
+        return {key: _json_numbers(element, strict=strict) for key, element in value.items()}
+    if strict and isinstance(value, (set, frozenset, bytes, bytearray, memoryview)):
+        raise _type_error("JsonValue", value)
     if kind is set:
         return {_json_numbers(element) for element in value}
     return value
@@ -946,6 +951,15 @@ class JsonValueCodec(AnyCodec):
     @override
     def validate(self, value: Any) -> Any:
         return _json_value(value, "")
+
+    @override
+    def decode(self, value: Any) -> Any:
+        """The stored value as JSON gives it.
+
+        Raises:
+            ValueError: It holds a set or binary data, which another writer stored: no JSON value.
+        """
+        return _json_numbers(value, strict=True)
 
     @override
     def describe(self) -> str:
