@@ -1787,7 +1787,7 @@ conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.
 `aws.dynamodb.*`), and metrics are recorded: `db.client.operation.duration`,
 `db.client.response.returned_rows`, `dynamoxy.consumed_capacity`, `dynamoxy.request.attempts`,
 `dynamoxy.request.throttles`; a span of a call that failed with `ThrottlingError` has
-`dynamoxy.throttling_reasons`, and one of a cancelled call has the `error.type` `CancelledError`. Configure with `dynamoxy.Telemetry(...)` (providers, and
+`dynamoxy.throttling_reasons`, and one of a cancelled call has the `error.type` `"CancelledError"`. Configure with `dynamoxy.Telemetry(...)` (providers, and
 `record_expressions=True` to add expressions, never values, to spans).
 
 ### On demand
