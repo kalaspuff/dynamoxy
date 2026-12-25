@@ -439,9 +439,12 @@ class QueryKeys:
         names: Field names by attribute name, for messages.
         alternatives: For an attribute that is the sort key of another target with the same
             partition key (the table or an index), how to query that target instead.
+        leading: The attribute of the field that a templated sort key begins with, after its constant
+            text, and the template, where a range of that field is a range of the key's text (a number
+            that the template does not pad is in no such order: ``10`` sorts before ``9``).
     """
 
-    __slots__ = ("alternatives", "names", "owner", "partition", "sort", "sort_type", "target")
+    __slots__ = ("alternatives", "leading", "names", "owner", "partition", "sort", "sort_type", "target")
 
     def __init__(
         self,
@@ -453,6 +456,7 @@ class QueryKeys:
         sort_type: str | None,
         names: Mapping[str, str],
         alternatives: Mapping[str, str],
+        leading: tuple[str, str] | None = None,
     ) -> None:
         self.owner: str = owner
         self.target: str = target
@@ -461,6 +465,7 @@ class QueryKeys:
         self.sort_type: str | None = sort_type
         self.names: dict[str, str] = dict(names)
         self.alternatives: dict[str, str] = dict(alternatives)
+        self.leading: tuple[str, str] | None = leading
 
     def name(self, attribute: str) -> str:
         """The field name of an attribute (the attribute name when no field stores it)."""
@@ -593,6 +598,16 @@ def _check_key_condition(owner: str, condition: Condition, keys: QueryKeys | Non
                 name,
                 f"{keys.target} has no sort key, so where() takes no condition: filter on {name} with .filter()"
                 f"{instead}",
+            )
+        if attribute != sort and keys.leading is not None and attribute == keys.leading[0]:
+            template, key = keys.leading[1], keys.name(sort)
+            start = template.partition("{")[0]
+            raise refuse(
+                name,
+                f"{name} is a part of the sort key of {keys.target}, {key} ({template!r}), whose text DynamoDB "
+                f"compares: write the condition on {key}, with the text that the key begins with, as in "
+                f".where({key}.between('{start}...', '{start}...')) or .where({key}.begins_with('{start}...'))"
+                f"{instead}. A .filter() on {name} would read every item that the query selects",
             )
         if attribute != sort:
             raise refuse(

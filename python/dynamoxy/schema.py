@@ -1471,11 +1471,17 @@ class ModelSchema:
             where = f"between {' and '.join(found.between)}" if found.between else "between any two values"
             keep = copy.copy(template)
             keep.allow_ambiguous = True
+            if kind.startswith("key in the index") and not self.fields[name].unique:  # items may share it
+                left = (
+                    "filter queries of the index on the fields too, as they return the items of all values with one key"
+                )
+            else:
+                left = "make sure in your code that no two items get one key"
             raise TypeError(
                 f"{self.model.__name__}.{name}: the template {template.template!r} can give two items the same "
                 f"{kind}{example}. Put a separator that neither value can hold (a character that is no letter or "
                 f"digit, such as '#') {where}. If stored items have keys of this form, which a separator would change, "
-                f"keep it with template={keep!r}, and make sure in your code that no two items get one key"
+                f"keep it with template={keep!r}, and {left}"
             )
 
     def _held_to_limits(self, template: KeyTemplate, found: Collision) -> tuple[Collision | None, dict[str, FieldSpec]]:
