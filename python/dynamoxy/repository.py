@@ -422,14 +422,16 @@ class _Hooked:
         """Before the hooks run, which change values in place."""
         state = schema.state(instance)
         self.held: dict[str, Any] = {name: _copied(value) for name, value in schema.values(instance).items()}
-        self.beside = self.beside_left = _beside(schema, instance)
-        self.reads, self.stored = (state.reads, state.stored) if state is not None else (None, None)
+        self.beside: _Beside = _beside(schema, instance)
+        self.beside_left: _Beside = self.beside
+        self.reads: object = state.reads if state is not None else None
+        self.stored: dict[str, Any] | None = state.stored if state is not None else None
         #: The values before and after of the fields that the hooks changed.
         self.before: dict[str, Any] = {}
         #: The values that the application gave these, and the ones that hooks of other puts under way had changed.
         self.called: dict[str, Any] = {}
         self.left: dict[str, Any] = {}
-        self.failed = False
+        self.failed: bool = False
         if state is not None:
             state.hooked = [*(state.hooked or ()), self][-_LOOSE_WRITES:]
 
