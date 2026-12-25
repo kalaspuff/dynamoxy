@@ -371,6 +371,50 @@ async def test_a_failed_put_puts_no_older_value_over_what_another_task_read(
     assert (await cards.stored())["holder"] == "Grace"
 
 
+@pytest.mark.parametrize("model", [Card, PydanticCard])
+@pytest.mark.parametrize("answered", ["save", "put", "batch_put", "transaction"])
+@PUTS
+async def test_a_failed_put_takes_nothing_from_an_answered_one(
+    client: dynamoxy.Client, model: type[Any], put: str, answered: str
+) -> None:
+    """Another task's write of the instance stored what the hook had made: the next one made and stored another."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    made = iter(("first", "second"))
+
+    def number(one: Any, _: HookContext) -> None:
+        one.search = "made"
+        if not one.marks:
+            one.marks.append(next(made))
+
+    client.hooks.add("before_save", number, model=model)
+    arrived, goes_on = asyncio.Event(), asyncio.Event()
+
+    async def hold(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "PutItem" and not arrived.is_set():
+            arrived.set()
+            await goes_on.wait()
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.use(hold)
+    late = asyncio.create_task(getattr(cards.repository, put)(card))
+    await arrived.wait()
+    if answered == "batch_put":
+        await cards.repository.batch_put([card])
+    elif answered == "transaction":
+        async with client.transaction() as tx:
+            tx.put(card)
+    else:
+        await getattr(cards.repository, answered)(card)
+    goes_on.set()
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await late
+    assert card.marks == ["first"]
+    await cards.repository.save(card)
+    assert (await cards.stored())["marks"] == ["first"]
+
+
 class Digested(dynamoxy.PydanticModel, table="digested-notes"):
     """Its hook takes the one attribute that is no field."""
 

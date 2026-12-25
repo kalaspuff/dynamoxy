@@ -421,6 +421,7 @@ class _Hooked(NamedTuple):
     beside: _Beside
     beside_left: _Beside
     reads: object  # ``ModelState.reads`` then
+    stored: dict[str, Any] | None  # and ``ModelState.stored``
 
     def undo(self, schema: ModelSchema, instance: Any) -> None:
         """Puts back what the hooks changed, but for what was assigned since.
@@ -429,7 +430,8 @@ class _Hooked(NamedTuple):
         made of an older value is no change that would undo another write.
         """
         state = schema.state(instance)
-        same = state is None or state.reads is self.reads  # else it took other values since, which may be newer
+        # Not once it took another item, by a read or the answer of another write: these values may be newer.
+        same = state is None or (state.reads is self.reads and state.stored is self.stored)
         for name, value in self.called.items() if same else ():
             if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
@@ -3029,14 +3031,14 @@ class Repository[M]:
         get = functools.partial(schema.adapter.get, instance)
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
         beside, state = _beside(schema, instance), schema.state(instance)
-        reads = state.reads if state is not None else None
+        reads, stored = (state.reads, state.stored) if state is not None else (None, None)
 
         def changed() -> _Hooked:
             called = {name: value for name, value in held.items() if schema.differs(name, value, get(name))}
-            if state is not None and state.reads is not reads:
+            if state is not None and (state.reads is not reads or state.stored is not stored):
                 called = {}  # another task's answer or read replaced its values meanwhile: these are no hook's
             left = {name: _copied(get(name)) for name in called}
-            return _Hooked(called, left, beside, _beside(schema, instance), reads)
+            return _Hooked(called, left, beside, _beside(schema, instance), reads, stored)
 
         try:
             await self.client.hooks.run("before_save", instance, self._context(operation))
