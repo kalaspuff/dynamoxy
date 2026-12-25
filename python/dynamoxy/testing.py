@@ -356,7 +356,7 @@ def inject_fault(
 
     The arguments are checked before anything is stored: a misspelt operation or error, a count
     below 1 or a table name DynamoDB would refuse raises ``ValueError`` with what to write, so a
-    fault never waits for a call that cannot come. Faults belong to the store (every client
+    mistake leaves no fault waiting (an unknown code in CamelCase is taken as it is). Faults belong to the store (every client
     sharing it meets them) and match in the order they were injected.
 
     Example::
