@@ -2261,6 +2261,8 @@ class Repository[M]:
 
         That is an element of a list, a member of a map, and what is appended to a list or added to a set. They are
         stored as pydantic's validators return them. (:meth:`_checked_member` checks fields of nested documents.)
+        What is deleted from a set is deleted both as given and as they return it, so that ``delete()`` of a value
+        undoes its ``add()``, and values stored without the validators can go too.
 
         Raises:
             ValidationError: Pydantic refuses the value, or the key of the member.
@@ -2271,10 +2273,13 @@ class Repository[M]:
             several = isinstance(operand, ListAppend)
             if not several and (not steps or member_field(spec.codec, steps) is not None):
                 return action
-        elif action.kind == "ADD" and isinstance(operand, Value) and isinstance(operand.value, (set, frozenset)):
+        elif isinstance(operand, Value) and isinstance(operand.value, (set, frozenset)):  # ADD or DELETE
             several = True
         else:
             return action
+        encoder = action.path.encoder
+        if several and _is_root_model(encoder):
+            return action  # a typed path has validated them by the model: twice may change them twice
         given: Any = None
         try:
             codec, rules = rules_at(spec, (*steps, 0) if several else steps)
@@ -2289,14 +2294,22 @@ class Repository[M]:
                 return value if result is decoded or result == decoded else codec.encode(result)
 
             def literal(value: Any) -> Any:
-                if action.path._encoder is None:
+                if encoder is None:
                     value = _as_stored(value)
                 if value is MISSING:
                     return value  # said when the request is built
+                if action.kind == "DELETE":
+                    also = set(value)
+                    for element in value:
+                        with contextlib.suppress(ValueError, TypeError, ArithmeticError):  # no element is stored so
+                            also.add(checked(element))
+                    return also
                 return type(value)(map(checked, value)) if several else checked(value)
 
             return UpdateAction(action.kind, action.path, with_literals(operand, literal))
         except ValueError as error:
+            if action.kind == "DELETE":
+                return action
             problem = f"holds an invalid value: {error} (at {action.path.shown()})"
         raise validation_error(
             f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, given)]
@@ -6571,6 +6584,10 @@ def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[s
 def _lock_name(key: Mapping[str, Any]) -> str:
     """One name per item key, whatever the order of its attributes (keys hold strings, numbers, binary)."""
     return repr(sorted((name, stored_identity(value)) for name, value in key.items()))
+
+
+def _is_root_model(codec: Any) -> bool:
+    return isinstance(codec.inner if isinstance(codec, OptionalCodec) else codec, RootModelCodec)
 
 
 def _as_stored(value: Any) -> Any:
