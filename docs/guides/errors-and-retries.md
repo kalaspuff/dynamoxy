@@ -154,7 +154,7 @@ Conditional failures, validation errors and missing permissions are never retrie
 online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
 next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
-`reason` says why: `max_attempts`, `retry_budget` (see below), `total_timeout` or
+`reason` says why: `max_attempts`, `retry_budget` (see below), `total_timeout`, `deadline` or
 `max_connections` (no slot was free for the retry within `timeout`; see [Timeouts](#timeouts)).
 
 <!-- example: setup
@@ -339,8 +339,8 @@ async def rename(user: User, name: str, remaining: float) -> None:
 Prefer `total_timeout` and `dynamoxy.deadline()` to `asyncio.timeout()` around a call. Cancelling
 a call cancels its remaining attempts at once, but a write already sent may still be applied by
 DynamoDB, and the caller only gets `TimeoutError` (or `asyncio.CancelledError`): no
-`WriteOutcomeUnknownError`, no settlement by write id, no `request.gave_up`, and no failed call in
-`dynamoxy.collect()`, metrics or spans. Keep `asyncio.timeout()` for code that awaits other
+`WriteOutcomeUnknownError`, no settlement by write id and no `request.gave_up`; `dynamoxy.collect()`,
+metrics and spans record it as failed with `"CancelledError"`. Keep `asyncio.timeout()` for code that awaits other
 things too, set a little later than a `dynamoxy.deadline()` within it.
 
 ## Cancellation
@@ -370,7 +370,7 @@ cancelled call leaves depends on when it was cut:
   a `save()`/`put()` writes that item with [your other changes](writing-data.md#unsaved-changes-and-updates) on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `save()`/`put()` whose values were not made from the item that a cut update left
   (the instance was never read, or its item was deleted since) is refused with `ConditionalCheckFailedError` until a `refresh()`,
-  if it would undo a part of that update. So it is after two different `update()`
+  if it would undo a part of that update. So it is, without a `version()`, after two different `update()`
   calls were cut in a row, when the second one set a field that you had assigned before it and the item shows the first one only: the second may have come before it, and nothing tells
   which value is the later one. A `delete()` that finds the item gone after a cut
   delete returns as deleted. A call that is refused or cut again leaves the instance as it was, and its next write settles
@@ -394,7 +394,7 @@ cancelled call leaves depends on when it was cut:
   write with `dynamoxy.deadline()` rather than cancel it, which settles it.
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated
   instance**: every instance written is final before the first hook runs; an instance whose
-  read was cut forgets its stored copy (its next write reads the item first), and the hooks
+  read was cut forgets its stored copy, and the hooks
   that had not run yet do not run. Its writes stay pending as well, since the call did not say
   that they were applied: the same `update()` made again is not applied twice. After an `update()` that runs as a
   transaction of its own, as one of a unique field, an instance that held no `version()` yet (it was made, not read) [has to be refreshed](#an-instance-behind-its-item)
@@ -458,7 +458,7 @@ A few more cases are rare, and telling them apart would make every write slower 
 | Without a `version()`, another writer changes a value and changes it back: a `save()` cannot see that it was changed. | A `version()` |
 | Without a `version()`, a copy or pickle of an instance, made after a `save()` or `batch_put()` of it was cut, does not know of that write. A field that is set back to its old value on the copy, and then an `update()` of the copy, leave the cut write's value in the field. | A `version()`, or `refresh()` the copy first |
 | Without a `version()`, a `save()` is refused, though nothing is lost, after three calls of one instance overlapped, or two that changed the same attribute. | `refresh()`, or an instance for each task |
-| Without a `version()`, in a model with `unique` fields, the first `update(token=...)` after a cut `save()` raises `IdempotentParameterMismatchError`. The update was not applied. | `refresh()` the instance after the cut `save()`. After the error too, and then give the update a new token |
+| Without a `version()`, in a model with `unique` fields, the first `update(token=...)` after a cut `save()` that arrives meanwhile raises `IdempotentParameterMismatchError`. The update was not applied. | `refresh()` the instance after the cut `save()`. After the error too, and then give the update a new token |
 | A codec writes another text each time (it encrypts, say) for a type without `__eq__`: once another writer changed the field, a `save()` after an `update()` is refused, though you assigned nothing. | An `__eq__` of the type that compares the value |
 
 A model whose items have several writers, or whose instances are written again after a timeout, should have a
@@ -557,7 +557,7 @@ A write with a token runs as a transaction of that one operation with the token 
 model without a version, reads the item back, and
 a delete returns `None` (a transaction returns no item). When that read fails, the update raises
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
-(not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
+(not of a model with `write_ids=False` and a timestamp: read it). An instance then holds
 its old values, and [has to be refreshed](#an-instance-behind-its-item) before it is saved. When the
 item was deleted before it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
@@ -666,7 +666,8 @@ make the change again and save.
 - A role without `dynamodb:GetItem` can neither read back nor refresh: these updates leave each
   instance so. Allow `GetItem`, or change the items with `update()` only.
 
-A `save()` or `put()` raises the same errors for a field that you had assigned and another writer changed. That refusal ends
+A `save()` or `put()` raises the same errors for a field that you had assigned and another writer changed (without a `version()`, once an answered `update()` showed that
+write; with one, a `put()` checks nothing and replaces the value). That refusal ends
 [field by field](writing-data.md#unsaved-changes-and-updates), also by an `update()` that sets the field.
 
 ## Writes with unknown outcome
@@ -679,12 +680,13 @@ again whatever the write, increments too, and never leave the outcome unknown; w
 fail to connect, the call raises the last one's retryable `TransportError`. An attempt whose
 `timeout` ends while it is still connecting is one of them.
 After an attempt that may have been applied, dynamoxy never reports a conflict that the write
-may have caused itself, and never applies a write twice:
+may have caused itself, and never sends one again that would then have another effect:
 
 - Transactions are sent again: their idempotency token makes the second attempt return the
   first one's result.
 - Writes that apply once even when sent twice are sent again: `put()`, `delete()`, and updates
-  that only `SET` values, `REMOVE` attributes or add to and remove from sets. Each attempt of an
+  that only `SET` values, `REMOVE` attributes or add to and remove from sets. Without a
+  condition, the second attempt also replaces what another writer stored in between. Each attempt of an
   update stores a `version()` of its own, so that an instance read between two of them never passes
   its version check on what another writer stored since.
 - Updates that would apply twice are not sent again (`add()` and `increment()` of numbers,
@@ -708,7 +710,8 @@ may have caused itself, and never applies a write twice:
   expired in between, permissions, a table that is gone, a limit), the call raises
   `WriteOutcomeUnknownError` with the refusal in its message, not `AccessDeniedError` or
   `ResourceNotFoundError` ([ADR 0055](../adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
-  An invalid request, a used token and a canceled transaction do tell, and raise their own errors.
+  An invalid request, a used token and a canceled transaction do tell, and raise their own errors (but an invalid `update()`,
+  whose expression DynamoDB can refuse for the item as the lost attempt left it, raises `WriteOutcomeUnknownError`).
 - An unknown outcome may still change: a request that was cut can be on its way, and reach DynamoDB
   after later calls. A version check or a condition refuses it then where the item changed, but an
   unconditional `put()` replaces what was written since, and a `create()` stores its item once a

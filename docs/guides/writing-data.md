@@ -5,14 +5,14 @@
 | Method | Stored item | Fails when | Typical use |
 | --- | --- | --- | --- |
 | `create(item)` | new item | the key exists (`ItemAlreadyExistsError`) | inserts |
-| `put(item)` | replaces whatever is stored | only on `condition=` | idempotent upserts of whole items |
+| `put(item)` | replaces whatever is stored | a unique value is taken, or `condition=` | idempotent upserts of whole items |
 | `save(item)` | replaces | the stored version differs (`VersionConflictError`) | read-modify-write of versioned models |
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
 | `patch(item_or_key, values, fields=...)` | changes the fields that a dict names | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 | `delete_many(items_or_keys)` | removes each, as `delete()` | reports the items it could not delete (`ItemsNotDeletedError`) | many items of a model with unique fields |
 
-All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
+All writes run hooks (updates and deletes by key have no instance to run them on), validate, maintain automatic and derived fields and unique guards,
 and refresh the instance from DynamoDB's response. After a write, an instance shows the stored item, with the
 changes on top that the write did not store ([Unsaved changes and updates](#unsaved-changes-and-updates)).
 
@@ -22,9 +22,9 @@ with:
 - Its key cannot change (nor a field that a key template uses): `put()`, `save()`, `update()`,
   `delete()`, batch puts and deletes and transactions raise `ValueError` before any I/O, so no
   write reaches another item. Write a copy as a new item
-  (`await orders.create(order.copy(customer_id="c2"))`) and delete the old one. `refresh()`
+  (`await orders.create(order.copy(customer_id="c2"))`, of a pydantic model `model_copy(update={...})`) and delete the old one. `refresh()`
   reloads the item the instance was loaded from, which undoes such a change.
-- `immutable=True` fields keep their stored value: a changed one raises `ValueError`. A field
+- `immutable=True` fields keep their stored value: a changed one raises `ValueError` when it would be written. A field
   that the stored item does not have yet can get its first value.
 
 ## Creating from the model
@@ -126,7 +126,7 @@ await user.delete()                                   # users.delete(user)
 | `delete(condition=)` | `repository.delete(item, ...)`: returns the item as it was stored, or `None` |
 | `update(*actions, condition=, upsert=)` | `repository.update(item, *actions, ...)` |
 | `add(path, value, condition=)` | an update that adds to a number, adds set elements or appends to a list |
-| `increment(path, amount=1, condition=)`, `decrement(...)` | an update of a number: `ADD` for attributes, `SET p = if_not_exists(p, 0) + n` for nested paths |
+| `increment(path, amount=1, condition=)`, `decrement(...)` | an update of a number: `ADD` for attributes, `SET p = if_not_exists(p, 0) + n` for nested paths (the item must have the map) |
 | `refresh(consistent=True)` | `repository.refresh(item)` |
 
 - They call the repository's own methods, so everything on this page applies (validation,
@@ -137,7 +137,7 @@ await user.delete()                                   # users.delete(user)
   transactions). An instance stays with the repository, and client, that last read or wrote it;
   transactions and batch writers keep that binding.
 - New instances are not bound until a repository writes them: `await user.create(client)` (or
-  `users.create(user)`, `save`/`put`, `User.create(client, ...)`) first. `copy()` results and unpickled instances
+  `users.create(user)`, `save`/`put`, `User.create(client, ...)`) first. `copy()` results (of native models) and unpickled instances
   are not bound either. Their methods go through `client.model(User)` of the current client (a
   `dynamoxy.use(client)` block, else `dynamoxy.set_default_client(client)`), exactly as
   `client.model(User).save(user)` and the others would, which binds them; without a current
@@ -301,7 +301,7 @@ user = await users.patch(
 
 It writes through `update()` (or, for a model with rules of the whole item, [through `save()`](#patches-of-models-with-rules-or-hooks)),
 so unique guards, versions, `updated_at`, derived attributes and write ids follow as there, and `condition=`, `upsert=`
-and `token=` are `update()`'s. What it adds is what it refuses, all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
+and `token=` are `update()`'s. What it adds is what it refuses, all at once, in one `ValidationError` before any request (rules of the whole item once it is read; `.errors` lists each by the name in the dict):
 
 - **`fields=`** is what this call may change, and has no default: a model also has fields that a client must
   not set, such as a role, a balance or an expiry time, and dynamoxy cannot know them. Where the data may
@@ -375,18 +375,18 @@ read only shows in another form (a field that an `after_load` hook masks, a defa
   best kept in client-level `after_save` and `after_update` hooks: they also run when the same patch is made again after a cancellation
   and finds that it was applied, which writes nothing and calls no `save()`.
 - **Other writers** keep their changes. The write is made on condition that the item is the one that was read. When it is
-  not, the patch starts again from the item as stored then, up to 8 times, and hooks and validators run again. An attribute
+  not, the patch starts again from the item as stored then, 8 times in all, and hooks and validators run again. An attribute
   that no field declares stays, also when it was added in between.
 - **Nothing to change, nothing written**: when the item has the values already, there is no write and no `after_save` hook, and
   the version and `updated_at` stay. `condition=` is still checked.
 - **The whole item has to be valid**, as for every `save()`. A stored value that breaks a rule you added since
-  (`max_length=` made shorter) refuses each patch that does not repair it, with a `ValidationError` that names that field:
+  (`max_length=` made shorter) refuses each patch that does not repair it, with a `ValidationError` that names that field (a pydantic model does not decode it):
   [rewrite the stored items](patterns.md#rewriting-stored-items) when you tighten a rule. An item that does not decode is an
   `ItemDecodeError`: your data's problem, not the client's.
 - **`upsert=True` and `token=` raise `TypeError`.** To create an item from a request, `create()` it. For a retry that is applied
   once, load the item, assign the fields that the request may change, and `tx.save()` it in `client.transaction(token=...)`.
-- **An instance** given as the target is not changed until the patch is stored, and becomes the item as stored then; what you
-  changed on it and did not save is not written. If another writer changed the item since it was loaded, a model with a version
+- **An instance** given as the target is not changed until the patch is stored, and shows the item as stored then; what you
+  changed on it and did not save is not written, and stays an unsaved change. If another writer changed the item since it was loaded, a model with a version
   raises `VersionConflictError`; when the item is gone, every model raises `ItemNotFoundError`.
 
 It costs one consistent read more than other patches, and needs the permission `dynamodb:GetItem`. A dynamoxy error of an `after_save` hook is an
@@ -534,8 +534,8 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   An `after_*` hook that fails stops the block too: its `AfterHookError` says that the item of `.key` was
   written, and so were the others of its flush, but not what came after them. Batch writes are unconditional,
   so writing the whole block again is safe while nobody else changed the items.
-- Raw items name no key: `Table.batch_write()` refuses two writes of one key with a `ValidationError` that
-  gives their positions, and so does the flush of a batch writer that was given a `put_item()` without `key=`
+- Raw items name no key: `Table.batch_write()` refuses two writes of one key (more than 25 writes with a `ValidationError` that
+  gives their positions, before anything is sent), and so does the flush of a batch writer that was given a `put_item()` without `key=`
   ([low-level access](low-level-access.md#batches-of-raw-items)).
 - Refused for models with unique attributes: use transactions or single writes, and
   [`delete_many()`](constraints-and-concurrency.md#unique-values) to delete many items with their guards.
@@ -575,4 +575,4 @@ fields too, at twice the write units of `batch_delete()`, when versions have to 
 
 Set a `ttl()` field to a `datetime` (`None`, in a field declared `X | None`, is no expiry);
 DynamoDB deletes expired items within a few days. Until then they are still returned: filter them
-out in reads that must not see them (`.filter(Session.expires_at > now)`).
+out in reads that must not see them (`.filter((Session.expires_at > now) | Session.expires_at.not_exists())`).
