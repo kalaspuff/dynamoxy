@@ -1164,6 +1164,6 @@ def describe(value: Condition | UpdateAction) -> str:
     """A readable rendering with attribute names substituted (for debugging)."""
     builder = ExpressionBuilder(shows=True)
     text = value.compile(builder)
-    for placeholder, name in builder.names.items():
+    for placeholder, name in reversed(builder.names.items()):  # #a10 before #a1, which it starts with
         text = text.replace(placeholder, name)
     return text

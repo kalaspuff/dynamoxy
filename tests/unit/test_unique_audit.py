@@ -87,3 +87,46 @@ def test_orphaned_guards_say_what_their_owner_holds() -> None:
         "phone#1": ("owner missing", False, None),
         "nickname#n": ("not unique", True, None),
     }
+
+
+def test_each_kind_of_finding_is_not_ok() -> None:
+    holder, owned = named("a", email="x"), guard("email", "x", "a")
+    assert report_of(holder, owned).ok
+    for kind, items in {
+        "missing": (holder,),
+        "orphaned": (holder, owned, guard("phone", "1", "a")),
+        "duplicates": (holder, owned, named("b", email="x")),
+        "invalid": (named("a", email=["x"]),),
+    }.items():
+        report = report_of(*items)
+        kinds = ("missing", "orphaned", "duplicates", "invalid")
+        assert {name for name in kinds if getattr(report, name)} == {kind}
+        assert not report.ok
+
+
+def test_an_owner_that_is_no_key_of_the_model_owns_nothing() -> None:
+    for owner in ({"other_id": "a"}, {"item_id": "a", "more": "b"}, "a"):
+        (orphan,) = report_of(named("a", email="x"), guard("email", "x", None, _owner=owner)).orphaned
+        assert (orphan.reason, orphan.owner, orphan.holder) == ("no owner", None, {"item_id": "a"})
+
+
+def test_the_guard_of_an_attribute_that_is_not_unique_says_what_its_owner_holds() -> None:
+    # A repair deletes it only while its owner is as the scan saw it.
+    (orphan,) = report_of(named("a", nickname="n"), guard("nickname", "n", "a")).orphaned
+    assert (orphan.reason, orphan.owner_found, orphan.owner_value) == ("not unique", True, "n")
+
+
+def test_values_that_do_not_decode_are_reported_as_stored() -> None:
+    (missing,) = report_of(named("a", email=5)).missing
+    assert (missing.value, missing.stored, missing.key) == (5, 5, {"item_id": "a"})
+
+
+class Untyped(Model, table="audit-untyped"):
+    item_id: Attr[str] = partition_key()
+    email: Attr[str | None] = field(default=None, unique=True)
+
+
+def test_the_items_of_a_model_without_an_entity_are_those_no_other_model_claims() -> None:
+    items = ({"item_id": "a", "email": "x"}, {"item_id": "b", "email": "y", "_type": "Unknown"})
+    report = audit(dynamoxy.schema_of(Untyped), items)
+    assert (report.items, [found.key["item_id"] for found in report.missing]) == (2, ["a", "b"])

@@ -16,7 +16,7 @@ from pydantic.alias_generators import to_camel
 import dynamoxy
 import dynamoxy.testing
 from dynamoxy import F, schema_of
-from dynamoxy._pydantic import PydanticAdapter, build_plain_schema
+from dynamoxy._pydantic import PydanticAdapter, _without_inputs, build_plain_schema
 from dynamoxy.codecs import DateTimeCodec, JsonCodec
 from dynamoxy.expressions import ExpressionBuilder
 from tests.models import Account, Contact, ContactRecord
@@ -554,6 +554,135 @@ def test_a_model_with_its_own_init_whose_alias_names_another_field_is_refused(by
             super().__init__(**data)
 
     assert build_plain_schema(Later).decode({"title": "a", "author": "b"}).author == "b"
+
+
+class Branch(pydantic.BaseModel):  # models that refer to themselves: pydantic looks their schemas up by name
+    size: int = pydantic.Field(lt=10)
+    branches: list[Branch] = []
+
+
+class Trunk(pydantic.BaseModel):
+    name: str = pydantic.Field(max_length=3)
+    above: Trunk | None = None
+    branch: Branch | None = None
+
+
+class Grove(dynamoxy.PydanticModel, table="groves"):
+    tree_id: Annotated[str, dynamoxy.PartitionKey()]
+    trunk: Trunk | None = None
+    branch: Branch | None = None
+
+
+async def test_updates_validate_nested_models_that_refer_to_themselves() -> None:
+    async with dynamoxy.testing.memory_client(tables=(Grove,)) as client:
+        trees = client.model(Grove)
+        trunk = {"name": "a", "above": {"name": "b", "branch": {"size": 1, "branches": [{"size": 2}]}}}
+        actions = (
+            dynamoxy.attr(Grove.trunk).set(Trunk.model_validate(trunk)),
+            dynamoxy.attr(Grove.branch).set(Branch(size=3)),
+        )
+        tree = await trees.update(dynamoxy.attr(Grove.tree_id).eq("t"), *actions, upsert=True)
+        assert (tree.trunk, tree.branch) == (Trunk.model_validate(trunk), Branch(size=3))
+        validate = {name: schema_of(Grove).fields[name].outside_validator for name in ("trunk", "branch")}
+        for name, wrong, problem in (
+            ("trunk", {"name": "a", "above": {"name": "long name"}}, "above.name: "),
+            ("trunk", {"name": "a", "branch": {"size": 1, "branches": [{"size": 99}]}}, r"branch.branches\[0\].size: "),
+            ("branch", {"size": 1, "branches": [{"size": 99}]}, r"branches\[0\].size: "),
+            ("branch", {"name": "a"}, "size: Field required"),
+        ):
+            validator = validate[name]
+            assert validator is not None
+            with pytest.raises(ValueError, match=f"^{problem}"):
+                validator(wrong)
+
+
+@pytest.mark.parametrize(
+    ("rules", "tells"),
+    [
+        ((pydantic.Field(min_length=1, max_length=1),), True),
+        ((pydantic.StringConstraints(min_length=1, max_length=1),), True),
+        # What changes the value after its length was checked: "ß" in upper case is "SS".
+        ((pydantic.StringConstraints(min_length=1, max_length=1, to_upper=True),), False),
+        ((pydantic.Field(min_length=1, max_length=1), pydantic.AfterValidator(lambda value: value * 2)), False),
+    ],
+)
+def test_a_key_relies_on_a_length_only_where_nothing_changes_the_value_after_it(
+    rules: tuple[Any, ...], tells: bool
+) -> None:
+    parcel: Any = pydantic.create_model(
+        "Parcel",
+        __base__=dynamoxy.PydanticModel,
+        __cls_kwargs__={"table": "parcels"},
+        pk=(Annotated[str, dynamoxy.PartitionKey(template="{zone}{name}")], ""),
+        zone=(Annotated[(str, *rules)], ...),
+        name=(str, ...),
+    )
+    if tells:
+        assert parcel(zone="a", name="b").to_item()["pk"] == "ab"
+    else:
+        with pytest.raises(TypeError, match="can give two items the same"):
+            schema_of(parcel)
+
+
+class Lodger(dynamoxy.PydanticModel, table="lodgings", entity="Lodger"):
+    pk: Annotated[str, dynamoxy.PartitionKey()]
+    note: str = ""
+
+
+class Lodging(dynamoxy.PydanticModel, table="lodgings"):
+    """The model of the table that takes the items no other model claims."""
+
+    pk: Annotated[str, dynamoxy.PartitionKey()]
+    note: str = ""
+
+
+async def test_pydantic_models_of_one_table_leave_each_other_their_items() -> None:
+    async with dynamoxy.testing.memory_client(tables=(Lodger, Lodging)) as client:
+        lodgers, lodgings = client.model(Lodger), client.model(Lodging)
+        await lodgers.create(Lodger(pk="1"))
+        await lodgings.create(Lodging(pk="2"))
+        assert [item.pk for item in await lodgers.scan().all()] == ["1"]
+        assert [item.pk for item in await lodgings.scan().all()] == ["2"]
+        assert await lodgings.get(dynamoxy.attr(Lodging.pk).eq("1")) is None
+    with pytest.raises(dynamoxy.ItemDecodeError, match="another model, Lodger"):
+        Lodging.from_item({"pk": "1", "_type": "Lodger"})
+    assert Lodger.from_item({"pk": "1", "_type": "Guest"}).pk == "1", "a name no model has: an entity renamed since"
+    with pytest.raises(dynamoxy.ItemDecodeError, match="guard"):
+        Lodging.from_item({"pk": "_unique#Lodging#note#x"})
+
+
+def test_values_that_dynamoxy_sets_count_as_set() -> None:
+    class Noted(dynamoxy.PydanticModel, table="noted"):
+        noted_id: Annotated[str, dynamoxy.PartitionKey()]
+        text: str = ""
+        version: Annotated[str | None, dynamoxy.Version()] = None
+
+    noted = Noted(noted_id="n")
+    schema_of(Noted).adapter.set(noted, "version", "v1")
+    assert noted.model_dump(exclude_unset=True) == {"noted_id": "n", "version": "v1"}
+    replaced = Noted(noted_id="n").__replace__(text="")
+    assert replaced.model_dump(exclude_unset=True) == {"noted_id": "n", "text": ""}
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "where"),
+    [
+        (dict[str, int], {"ada@example.com": "x"}, "v.<key>"),
+        (list[dict[str, int]], [{}, {"ada@example.com": "x"}], "v[1].<key>"),
+        (tuple[dict[str, int], ...], [{}, {"ada@example.com": "x"}], "v[1].<key>"),
+        (dict[str, dict[str, list[int]]], {"ada@example.com": {"bo@example.com": [1, "x"]}}, "v.<key>.<key>[1]"),
+        (dict[str, Preferences], {"ada@example.com": {"theme": 5}}, "v.<key>.theme"),
+        (dict[str, Preferences | None] | None, {"ada@example.com": {"theme": 5}}, "v.<key>.theme"),
+        (list[Preferences], [{"theme": 5}], "v[0].theme"),
+    ],
+)
+def test_problems_are_located_without_the_keys_of_maps(annotation: Any, value: Any, where: str) -> None:
+    located = pydantic.create_model("Located", v=(annotation, ...))
+    with pytest.raises(pydantic.ValidationError) as caught:
+        located.model_validate({"v": value})
+    message = str(_without_inputs(caught.value, located))
+    assert message.startswith(f"Located: {where}: ")
+    assert "example.com" not in message
 
 
 def test_fields_named_by_an_alias_generator_read_back_their_stored_values() -> None:

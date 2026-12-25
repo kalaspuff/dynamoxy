@@ -12,6 +12,7 @@ import pydantic
 import pytest
 
 import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key
 from dynamoxy.codecs import DateTimeCodec, JsonCodec
 from dynamoxy.schema import schema_of
 from tests.models import Account, Contact, ContactRecord
@@ -412,6 +413,66 @@ async def test_assignments_in_a_nested_model_keep_its_undeclared_members(client:
     assert item["part"] == {"size": 2, "newer": "kept"}
     for copied in (copy.copy(whole), copy.deepcopy(whole), whole.model_copy(deep=True)):
         assert copied.to_item()["part"] == {"size": 2, "newer": "kept"}
+
+
+class Room(dynamoxy.Document):
+    name: Attr[str]
+    note: Attr[str | None] = field(default=None)
+    tags: Attr[set[str]] = field(default_factory=set)
+
+
+class PydanticRoom(pydantic.BaseModel):
+    name: str
+    note: str | None = None
+    tags: set[str] = pydantic.Field(default_factory=set)
+
+
+class Suite(PydanticRoom):
+    floor: int = 1
+
+
+class LargeRoom(Room):
+    floor: Attr[int] = field(default=1)
+
+
+class House(Model, table="nested-houses"):
+    house_id: Attr[str] = partition_key()
+    room: Attr[Room]
+    other: Attr[PydanticRoom]
+
+
+async def test_a_cleared_member_stays_cleared_beside_undeclared_ones(client: dynamoxy.Client) -> None:
+    await client.create_tables(House)
+    houses = client.model(House)
+    stored = {"name": "a", "note": "old", "tags": {"x"}, "newer": "kept"}
+    await houses.table.put({"house_id": "1", "room": stored, "other": stored})
+    house = await houses.get_or_raise(House.house_id.eq("1"), consistent=True)
+    for room in (house.room, house.other):
+        room.note = None
+        room.tags = set()
+    await house.save()
+    item = await houses.table.get({"house_id": "1"}, consistent=True)
+    assert item is not None
+    for name in ("room", "other"):
+        assert {key: value for key, value in item[name].items() if value is not None} == {"name": "a", "newer": "kept"}
+    read = await houses.get_or_raise(House.house_id.eq("1"), consistent=True)
+    assert (read.room.note, read.room.tags, read.other.note, read.other.tags) == (None, set(), None, set())
+
+
+async def test_nested_values_are_of_the_declared_class(client: dynamoxy.Client) -> None:
+    await client.create_tables(House)
+    room, other = Room(name="a"), PydanticRoom(name="b")
+    # A pydantic subclass is stored as the declared class, as pydantic serializes it; a native one is refused.
+    house = await client.model(House).create(House(house_id="1", room=room, other=Suite(name="b", floor=3)))
+    item = await client.model(House).table.get({"house_id": "1"}, consistent=True)
+    assert item is not None
+    assert "floor" not in item["other"]
+    assert (await client.model(House).get_or_raise(House.house_id.eq("1"), consistent=True)).other == other
+    for wrong in (LargeRoom(name="a"), "a", ["name"], other):
+        with pytest.raises(dynamoxy.ValidationError, match="room: expected Room"):
+            House(house_id="2", room=wrong, other=other)  # type: ignore[arg-type]
+        with pytest.raises(dynamoxy.ValidationError, match="room: expected Room"):
+            house.room = wrong  # type: ignore[assignment]
 
 
 @pytest.mark.parametrize("value", [{"note": "evil"}, "text", None])

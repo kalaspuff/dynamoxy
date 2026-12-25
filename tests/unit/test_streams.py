@@ -243,6 +243,36 @@ def test_keys_only_records_of_plain_models_check_the_key_types() -> None:
     assert [change.sequence_number for change in streams.changes(event, Event)] == ["1"]
 
 
+def test_keys_that_cannot_be_a_models_are_skipped() -> None:
+    keys = [
+        {"pk": "CUSTOMER#c1", "sk": "PROFILE"},
+        {"pk": "CUSTOMER#c1", "sk": "PROFILE#2"},  # a constant template is the whole key, not its start
+        {"pk": "CUSTOMER#c1", "sk": 5},
+        {"pk": "CUSTOMER#c1"},
+        {"pk": "CUSTOMER#c1", "other": "PROFILE"},
+        {"pk": "CUSTOMER#c1", "sk": "PROFILE", "more": "x"},
+    ]
+    event = [record("INSERT", key, sequence=str(n), view="KEYS_ONLY", table="app") for n, key in enumerate(keys)]
+    assert [change.sequence_number for change in streams.changes(event, Customer)] == ["0"]
+
+
+def test_a_guard_item_without_images_is_skipped() -> None:
+    guard = {"user_id": guard_of("ada@example.com")["user_id"]}
+    event = [record("INSERT", guard, view="KEYS_ONLY")]
+    assert guard["user_id"].startswith("_unique#")
+    assert list(streams.changes(event, User)) == []
+
+
+def test_a_change_is_not_expired_unless_told_and_its_repr_leaves_out_the_record() -> None:
+    made = streams.Change(event_name="INSERT", model=User, key={"user_id": "u1"}, new=None, old=None)
+    assert (made.expired, made.record) == (False, {})
+    (first,) = streams.changes([record("INSERT", {"user_id": "u1"}, new=user_item())], User)
+    again = record("INSERT", {"user_id": "u1"}, new=user_item())
+    again["awsRegion"] = "eu-west-1"
+    assert "awsRegion" not in repr(first), "a record holds the item twice"
+    assert [first] == list(streams.changes([again], User)), "how it was received is not what changed"
+
+
 def test_a_key_that_fits_several_models_is_refused() -> None:
     event = [
         record("INSERT", {"pk": "NOTE#n1"}, new=Note(note_id="n1").to_item(), sequence="1", table="notes"),
@@ -320,6 +350,16 @@ def test_models_are_checked_when_called() -> None:
         streams.changes([], Note, OtherNote)
     with pytest.raises(TypeError, match=r"takes model classes, not a User instance"):
         streams.changes([], User(user_id="u1", email="ada@example.com", name="Ada"))  # type: ignore[arg-type]
+
+    class Bark(Model, table="tree", entity=dynamoxy.SortKeyPrefix("bark#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    class OldBark(Bark, table="tree", entity=dynamoxy.SortKeyPrefix("bark#")):
+        pass
+
+    with pytest.raises(TypeError, match=r"Bark and OldBark have the same sort key prefix, 'bark#'.* pass client="):
+        streams.changes([], Bark, OldBark)
     assert list(streams.changes([], User, User)) == [], "a model given twice is one model"
 
 
