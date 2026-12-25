@@ -492,6 +492,51 @@ async def test_a_password_that_a_hook_hashes_is_not_lost(
     assert (stored["hashed"], stored["count"]) == ("hash of pw", 1)
 
 
+class Open(dynamoxy.PydanticModel, table="open-notes"):
+    """Keeps what it is given beside its fields as pydantic does."""
+
+    model_config = pydantic.ConfigDict(extra="allow")
+    row_id: Annotated[str, dynamoxy.PartitionKey()]
+    made: str = ""
+    count: int = 0
+
+    @dynamoxy.before_save
+    def make(self) -> None:
+        self.made = f"made by {(self.__pydantic_extra__ or {}).get('actor')}"
+
+
+class OpenedByAHook(Open, table="opened-notes"):
+    @dynamoxy.after_load
+    def tell(self) -> None:
+        self.actor = "loaded"
+
+
+@PUTS
+@pytest.mark.parametrize("cut", ["update", "put"])
+@pytest.mark.parametrize("model", [Open, OpenedByAHook])
+async def test_a_hook_finds_the_extra_attributes_of_pydantic(
+    client: dynamoxy.Client, model: Any, cut: str, put: str
+) -> None:
+    await client.create_tables(model)
+    rows = client.model(model)
+    await rows.create(model(row_id="1"))
+    row = await rows.get_or_raise(model.row_id.eq("1"), consistent=True)
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await (rows.update(row, F("count").add(1)) if cut == "update" else rows.save(row))
+    remove()
+    row.actor = "Grace"
+    if model is OpenedByAHook and cut == "update":
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=f"actor, {REFUSED}"):
+            await getattr(rows, put)(row)
+        await rows.refresh(row)
+        row.actor = "Grace"
+    await getattr(rows, put)(row)
+    stored = await rows.table.get({"row_id": "1"}, consistent=True)
+    assert stored is not None
+    assert (stored["made"], stored["count"]) == ("made by Grace", int(cut == "update"))
+
+
 class Parsed:
     """What a text says, without an ``__eq__``."""
 

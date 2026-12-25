@@ -324,7 +324,7 @@ class _Basis:
         #: What the instance of a put held, in the fields that the ``before_save`` hooks of its call changed.
         self.called: dict[str, Any] | None = None
         #: What it held beside its fields before those hooks ran (:func:`_beside`).
-        self.beside: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self.beside: _Beside | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
@@ -399,8 +399,20 @@ class _View(NamedTuple):
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
 
 
-def _beside(schema: ModelSchema, instance: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    """What ``instance`` holds that is no field: its attributes, and pydantic's private ones. Hooks may use them."""
+#: Where pydantic keeps what an instance holds beside its fields.
+_PYDANTIC_BESIDE = ("__pydantic_extra__", "__pydantic_private__")
+
+
+class _Beside(NamedTuple):
+    """What an instance holds that is no field. Hooks may use it."""
+
+    attributes: dict[str, Any]
+    extra: dict[str, Any]  # what a pydantic model with ``extra="allow"`` was given
+    private: dict[str, Any]  # pydantic's private attributes
+
+
+def _beside(schema: ModelSchema, instance: Any) -> _Beside:
+    """What ``instance`` holds beside its fields now."""
     model, state = type(instance), schema.state(instance)
     attributes = {
         name: value
@@ -409,7 +421,8 @@ def _beside(schema: ModelSchema, instance: Any) -> tuple[dict[str, Any], dict[st
         and (value is None or value is not state)
         and not isinstance(getattr(model, name, None), functools.cached_property)
     }
-    return attributes, dict(getattr(instance, "__pydantic_private__", None) or {})
+    extra, private = (dict(getattr(instance, name, None) or {}) for name in _PYDANTIC_BESIDE)
+    return _Beside(attributes, extra, private)
 
 
 def _why_unsure(names: Iterable[str]) -> str:
@@ -421,8 +434,8 @@ def _why_unsure(names: Iterable[str]) -> str:
     )
 
 
-def _share_beside(held: tuple[dict[str, Any], dict[str, Any]], seen: Any, *, whole: bool, private: bool) -> list[str]:
-    """Gives ``seen``, just loaded, what an instance ``held`` beside its fields when it was called (:func:`_beside`).
+def _share_beside(held: _Beside, seen: Any, *, whole: bool, private: bool) -> list[str]:
+    """Gives ``seen``, just loaded, what an instance ``held`` beside its fields when it was called.
 
     ``whole``: the item of ``seen`` is all the instance's own. Otherwise what the load gave as well, by a hook, is the
     item's if both are equal. ``private``: whether the load may have given pydantic's private attributes more than
@@ -431,18 +444,20 @@ def _share_beside(held: tuple[dict[str, Any], dict[str, Any]], seen: Any, *, who
     Returns:
         The names that both gave and that differ: assigned by the application, or made of an older item.
     """
-    unsure: list[str] = []
-    beside: dict[str, Any] | None = getattr(seen, "__pydantic_private__", None)
-    if beside is None:
-        beside = {}
-        if held[1]:
-            object.__setattr__(seen, "__pydantic_private__", beside)
-    for now, into, given in ((held[0], vars(seen), not whole), (held[1], beside, not whole and private)):
-        for name, value in now.items():
-            if not given or name not in into:
-                into[name] = value
-            elif not _is_equal(value, into[name]):
-                unsure.append(name)
+    unsure = _share(held.attributes, vars(seen), given=not whole)
+    for name, values, given in zip(_PYDANTIC_BESIDE, held[1:], (not whole, not whole and private), strict=True):
+        if values:
+            into = getattr(seen, name, None)
+            if into is None:
+                object.__setattr__(seen, name, into := {})
+            unsure += _share(values, into, given=given)
+    return unsure
+
+
+def _share(values: dict[str, Any], into: dict[str, Any], *, given: bool) -> list[str]:
+    """Puts ``values`` in ``into``, but for those it was ``given``. Returns the names of those that differ."""
+    unsure = [name for name, value in values.items() if given and name in into and not _is_equal(value, into[name])]
+    into.update({name: value for name, value in values.items() if not given or name not in into})
     return unsure
 
 
@@ -2452,7 +2467,7 @@ class Repository[M]:
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
         called: dict[str, Any] = {}
-        beside: tuple[dict[str, Any], dict[str, Any]] | None = None
+        beside: _Beside | None = None
         # Before any await but that of the first hooks: with the values it stores. Planned again, it stores these all
         # the same.
         basis = planned.basis if planned is not None else None
