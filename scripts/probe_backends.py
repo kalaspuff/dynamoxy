@@ -18,9 +18,9 @@ outcomes, exception classes, error codes and messages, cancellation reasons, siz
 
 Every table is named ``dynamoxy-probe-<random>-<name>`` and deleted at the end, as are the two backups that a
 run makes (``cleanup`` deletes what an interrupted run left). A run on AWS takes 15 to 35 minutes, most of
-it waiting for restores, global indexes, billing switches and the ten minutes of an idempotency
-token (``--fast`` leaves those scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The facts hold no
-account ids, credentials or request ids; table names appear without the random prefix.
+it waiting for restores, global indexes, billing switches and the ten minutes of an idempotency token
+(``--fast`` leaves those scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The
+facts hold no account ids, credentials or request ids; table names appear without the random prefix.
 """
 
 from __future__ import annotations
@@ -1019,12 +1019,11 @@ async def table_settings(probe: Probe) -> None:
             tag = {f"k{character}k": "a"} if part == "key" else {"team": f"a{character}a"}
             try:
                 await table.tag(tag)
-            except dynamoxy.ValidationError as error:
-                not_taken[character] = probe.error(error)["message"]
-            else:
                 taken += character
                 if part == "key":  # a table holds 50 tags
                     await table.untag(*tag)
+            except dynamoxy.DynamoxyError as error:  # whatever it is: the other characters are asked for all the same
+                not_taken[character] = probe.error(error)["message"]
             if probe.target == "aws":  # which takes five of these a second
                 await asyncio.sleep(0.5)
         probe.note(f"tag_{part}_characters", {"taken": taken, "refused": not_taken})
@@ -1551,6 +1550,12 @@ async def restore_backups(probe: Probe) -> None:
                 probe.note(fact, probe.error(error))
                 return
             break
+        try:
+            await look_at(fact, target)
+        except dynamoxy.DynamoxyError as error:  # which is no reason to end the other restores
+            probe.note(f"{fact}_not_seen", probe.error(error))
+
+    async def look_at(fact: str, target: dynamoxy.table.Table) -> None:
         await target.wait_until_active(timeout=WAIT)
         described = await probe.call("describe_table", "DescribeTable", table_name=target.physical_name)
         probe.note(fact, {"ok": {**capacity(described), "table": described["provisioned_throughput"]}})
@@ -1618,8 +1623,10 @@ async def restore_backups(probe: Probe) -> None:
     finally:
         # A backup outlives its table. What is still being restored keeps it: ``delete_backups`` comes for it later.
         for source, arn in backups:
-            with contextlib.suppress(dynamoxy.DynamoxyError):
+            try:
                 await source.delete_backup(arn)
+            except dynamoxy.DynamoxyError as error:
+                say(f"could not delete the backup {arn} yet ({error})")
 
 
 async def edits(probe: Probe) -> None:

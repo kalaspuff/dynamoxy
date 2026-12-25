@@ -644,7 +644,7 @@ Restores:
 PartiQL:
 
 - Whether `list_append(l, [?])` takes the parameter in its list, which `SET l = [?]` does not, and `if_not_exists(q, [?])`: `partiql_open.list_append_*`,
-  `partiql_open.if_not_exists_of_parameter`. The in-memory backend and MiniStack take it, and so they do in a condition (`l = [?]`, `m = {'x': ?}`): `partiql_open.list_of_parameter_*`,
+  `partiql_open.if_not_exists_of_parameter`. The in-memory backend takes it; MiniStack refuses it, and `list_append` altogether. Both take one in a condition (`l = [?]`, `m = {'x': ?}`): `partiql_open.list_of_parameter_*`,
   `partiql_open.map_of_parameter_compared`. Pass the whole list as a parameter (`list_append(l, ?)`) to be sure.
 - Whether the values of the sort key count toward the 50 reads of a statement (`pk = 'a' AND sk IN [...]` of 51 keys, `pk IN [...] AND sk IN [...]` of 10 by 6): `partiql_open.reads_*`. The
   in-memory backend counts partition key values alone, as the documentation does, though DynamoDB reads, and charges, each key.
