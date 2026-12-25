@@ -334,9 +334,10 @@ class _Router:
         self.groups: dict[str | None, _Group] = {}
         self.repositories: dict[type[Any], Repository[Any]] = {}
         self.skipped: set[str | None] = set()  # tables of records that no model is stored in
-        for model in dict.fromkeys(models):
+        for model in models:
             if not isinstance(model, type):
-                raise TypeError(f"streams.changes() takes model classes, not {model!r}")
+                raise TypeError(f"streams.changes() takes model classes, not a {type(model).__name__} instance")
+        for model in dict.fromkeys(models):
             schema = schema_of(model)
             if not schema.is_table or schema.table is None:
                 raise TypeError(f"{model.__name__} is not stored in a table; declare table='...' on the class")
