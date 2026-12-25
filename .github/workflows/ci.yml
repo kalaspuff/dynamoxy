@@ -122,7 +122,7 @@ jobs:
           path: coverage.xml
 
   # Every sequence of three calls on one instance, against a plain model of the item, in one job for each way that the
-  # instance begins: they take equally long, about five minutes. The job above tries those of two, and draws some longer
+  # instance begins, and one for items stored before their model had a version. The job above tries those of two, and draws some longer
   # ones by a fixed seed; the Fuzz workflow draws many more every week. Each finished case is a line of the output.
   sequences:
     name: Sequences of three calls (${{ matrix.start }})
@@ -133,11 +133,13 @@ jobs:
       matrix:
         include:
           - start: loaded
-            cases: not created and not never
+            cases: not created and not never and not EarlierSheet
           - start: created
-            cases: created
+            cases: created and not EarlierSheet
           - start: never loaded
-            cases: never
+            cases: never and not EarlierSheet
+          - start: item without a version
+            cases: EarlierSheet
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
