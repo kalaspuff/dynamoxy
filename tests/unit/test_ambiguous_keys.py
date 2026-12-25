@@ -15,7 +15,7 @@ from uuid import UUID
 
 import pydantic
 import pytest
-from hypothesis import HealthCheck, assume, given, settings
+from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
 import dynamoxy
@@ -454,6 +454,14 @@ def valid(model: Any, name: str, values: list[Any]) -> list[Any]:
 def value_of(text: str, spec: str, candidates: list[Any], codec: Codec[Any]) -> list[Any]:
     """Values that may have ``text`` in a key."""
     found: list[Any] = [*candidates, text]
+    # A format may have cut the value, or padded it: a field with a length refuses the text itself.
+    found.extend(text + more for more in ("1", "11", "111"))
+    for fill in {text[:1], text[-1:]} - {""}:
+        for size in range(1, len(text) + 1):
+            if text.startswith(fill * size):
+                found.append(text[size:])
+            if text.endswith(fill * size):
+                found.append(text[:-size])
     for read in (int, float, Decimal, UUID, date.fromisoformat, datetime.fromisoformat):
         try:
             found.append(read(text))
@@ -466,7 +474,12 @@ def value_of(text: str, spec: str, candidates: list[Any], codec: Codec[Any]) -> 
     if re.fullmatch("-?[0-9]+(\\.[0-9]{1,6})?", text) and len(text) < 12:
         found.append(timedelta(seconds=float(text)))
     if spec.startswith("%"):
-        for form, whole in (("%Y%m%d", text + "01"), ("%Y-%m-%d", text + "-01"), ("%d%H", text), (spec, text)):
+        for form, whole in (
+            ("%Y%m%d", text + "01"),
+            ("%Y-%m-%d", text + "-01"),
+            ("%d%H", text),
+            (spec.replace("%-", "%"), text),
+        ):
             try:
                 if "%y" not in form.lower():  # a day without a year is deprecated
                     whole, form = f"{whole} 2000", f"{form} %Y"
@@ -477,8 +490,20 @@ def value_of(text: str, spec: str, candidates: list[Any], codec: Codec[Any]) -> 
     return found
 
 
+def declared_as(template: str, **kinds: Declared) -> tuple[KeyTemplate, dict[str, Any], dict[str, list[Any]]]:
+    """What :func:`declarations` draws, for one template."""
+    return KeyTemplate(template, allow_ambiguous=True), kinds, {name: ["1"] for name in kinds}
+
+
+#: Two characters: a format that cuts or pads them shows a text that the field itself refuses.
+PAIR: Declared = (str, {"min_length": 2, "max_length": 2})
+
+
 @settings(max_examples=600, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much])
 @given(declared=declarations())
+@example(declared=declared_as("{c}a1{a:.1}{b}", a=PAIR, b=(str, {}), c=(str, {})))
+@example(declared=declared_as("{c}a1{a:3}{b}", a=PAIR, b=(str, {}), c=(str, {})))
+@example(declared=declared_as("{c}a1{a:->4}{b}", a=PAIR, b=(str, {}), c=(str, {})))
 def test_a_template_is_refused_exactly_when_two_sets_of_values_have_one_key(
     declared: tuple[KeyTemplate, dict[str, Any], dict[str, list[Any]]],
 ) -> None:
