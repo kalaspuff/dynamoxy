@@ -297,6 +297,7 @@ class _Basis:
         "hooked",
         "item",
         "left",
+        "made_on",
         "reads",
         "sets",
         "settled",
@@ -342,6 +343,8 @@ class _Basis:
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
         self.values: dict[str, Any] | None = values
+        #: Of a put of a view, the item that it was made on, and the fields that it stored of the instance.
+        self.made_on: tuple[dict[str, Any], frozenset[str]] | None = None
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
         self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held, or that the item still had none.
@@ -421,6 +424,7 @@ class _View(NamedTuple):
     instance: Any  # of the item, with the changes that the earlier write did not store on top
     found: tuple[_WritePlan, ...]  # the earlier writes, the one whose item it is first
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
+    made_on: tuple[dict[str, Any], frozenset[str]]  # the item, and the fields that the view has of the instance
 
 
 _ABSENT: Any = object()
@@ -1606,14 +1610,20 @@ class Repository[M]:
         """Whether some of the writes ``own``, made on ``base`` one after another, store what ``item`` holds there.
 
         Also when nothing is known of the attribute: the instance was never read, and none of them stores it whole.
-        A put on the item that an earlier write left (:class:`_View`) stores another writer's values with it, which the
-        instance did not hold.
+        A put on the item that an earlier write left (:class:`_View`) stores the values of that item with its own, and
+        some may be another writer's. Whose they are is judged by that item: a ``before_save`` hook may have made
+        others of them, as of the instance's own.
         """
         held, known = [base] if base is not None else [], base is not None
         for one in own:
             if one.stores is None:
                 known = True
-                if one.values is None or not self.schema.unsaved(one.values, one.item, only=(attribute,)):
+                on, names = one.made_on or (None, frozenset[str]())
+                if (
+                    on is None
+                    or any(self.schema.fields[name].attribute == attribute for name in names)
+                    or any(_same_stored(earlier, on, attribute) for earlier in held)
+                ):
                     held.append(one.item or {})
             elif attribute in one.stores:
                 actions = [action for action in one.actions if str(action.path.elements[0]) == attribute]
@@ -2772,6 +2782,7 @@ class Repository[M]:
         basis = planned.basis if planned is not None else None
         if view is not None and basis is None:
             basis = _Basis(state, values=view.values, settled=self._bases(view.found))
+            basis.made_on = view.made_on
         if prepared is None:
             if view is None:  # a create() replaces nothing, and is made with the item that it found
                 self._refuse_partial(instance, f"{mode}()")  # before any hook
@@ -3332,7 +3343,7 @@ class Repository[M]:
             if unsure:
                 raise self._not_sent(instance, f"{operation}()", _why_unsure(unsure))
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
-        return _View(seen, (earlier, *(view.found if view is not None else ())), held)
+        return _View(seen, (earlier, *(view.found if view is not None else ())), held, (item, frozenset(kept)))
 
     def _later_than_put(self, instance: M, basis: _Basis) -> bool:
         """Whether ``instance`` holds anything in its fields that the put of ``basis``, found stored, did not store."""
