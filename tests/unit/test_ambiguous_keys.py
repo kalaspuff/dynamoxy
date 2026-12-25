@@ -236,6 +236,23 @@ def test_keys_of_every_kind_are_checked(model: type[Any], what: str) -> None:
         schema_of(model)
 
 
+class IndexedAndGuarded(Values, table="ambiguous-keys"):
+    both: Attr[str] = field(template="{a}{b}", unique=True)
+    by_both = GlobalIndex(partition_key=both)
+
+
+@pytest.mark.parametrize(
+    ("model", "shared"), [(Indexed, True), (Local, True), (Sorted, False), (Guarded, False), (IndexedAndGuarded, False)]
+)
+def test_items_may_share_the_key_of_an_index(model: type[Any], shared: bool) -> None:
+    """Keeping them apart is asked of no one there: a query has to filter instead."""
+    with pytest.raises(TypeError) as caught:
+        schema_of(model)
+    message = str(caught.value)
+    assert message.endswith("return the items of all values with one key") is shared
+    assert message.endswith("make sure in your code that no two items get one key") is not shared
+
+
 def test_text_that_is_only_stored_is_not_checked() -> None:
     class Person(Values, table="ambiguous-keys"):
         both: Attr[str] = field(template="{a}{b}")
