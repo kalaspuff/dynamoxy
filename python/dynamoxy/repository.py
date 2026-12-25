@@ -6078,7 +6078,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
       projected it into such indexes - so entries without one pass, and the items are checked
       on the client once they are known (``hydrate()``).
     * Models with unique attributes and no entity type skip guard items, by their partition key
-      prefix. Queries of the table, of local indexes and of global indexes keyed on the table's
+      prefix, and so do scans of a model without either whose table holds other models, which may
+      have unique attributes. Queries of the table, of local indexes and of global indexes keyed on the table's
       partition key need no filter: they select one partition key value (and DynamoDB refuses
       filters on the key attributes of what a query reads).
     * Models without an entity leave out the items that another model's entity claims, and
@@ -6135,7 +6136,10 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
             options["auto_filter"] = schema._path(table_sort.attribute).begins_with(prefix)
         elif spec is not None and (spec.sort_key is None or spec.sort_key.attribute != table_sort.attribute):
             options["checks"] = (_prefix_check(table_sort.attribute, prefix),)
-    elif schema.unique_fields and schema.partition_key is not None:
+    elif schema.partition_key is not None and (
+        schema.unique_fields
+        or (not query and schema.rest_claims() is not None and schema.partition_key.codec.key_type() == "S")
+    ):
         partition = schema.partition_key.attribute
         target_keys = (
             {spec.partition_key.attribute, *([spec.sort_key.attribute] if spec.sort_key else ())}

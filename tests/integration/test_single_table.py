@@ -1458,3 +1458,32 @@ async def test_an_item_of_a_model_with_another_type_attribute_is_that_models(cli
         assert not await repository.exists({"pk": "p", "sk": other})
         with pytest.raises(dynamoxy.ItemDecodeError, match="it stores another model"):
             await repository.update({"pk": "p", "sk": other}, dynamoxy.F("n").set(1))
+
+
+async def test_a_model_without_an_entity_leaves_out_the_guard_items_of_the_other_models(
+    client: dynamoxy.Client,
+) -> None:
+    table = f"guards-of-others-{uuid.uuid4().hex[:8]}"
+
+    class Login(Model, table=table, entity="Login"):
+        login_id: Attr[str] = partition_key()
+        email: Attr[str] = field(unique=True)
+
+    class Leftover(Model, table=table):
+        login_id: Attr[str] = partition_key()
+        seen: Attr[int] = field(default=0)
+
+    await client.create_tables(Login, Leftover)
+    await client.model(Login).create(Login(login_id="l1", email="ada@example.com"))
+    leftovers = client.model(Leftover)
+    await leftovers.create(Leftover(login_id="x1"))
+    assert [item.login_id for item in await leftovers.scan().all()] == ["x1"]
+    assert await leftovers.count() == 1
+
+    def seen(item: Leftover) -> Leftover:
+        item.seen = 1
+        return item
+
+    assert (await leftovers.rewrite(seen)).written == 1
+    assert await leftovers.delete_many(leftovers.scan()) == 1
+    assert len(await leftovers.table.scan().all()) == 2, "the login and its guard item"
