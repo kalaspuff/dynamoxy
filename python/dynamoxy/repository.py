@@ -1457,7 +1457,7 @@ class Repository[M]:
             later = self.schema.unsaved(instance, basis.item, state.gave() if basis.item is state.last else None)
             then = then or basis.called or {}
         later = {name for name in later if name not in then or self.schema.differs(name, get(name), then[name])}
-        if later and state.pending:  # a cut put left what its hooks made of a value: that assigns nothing
+        if later and (state.pending or state.loose):  # a cut put left what its hooks made of a value: that assigns nothing
             for one in self._pending_bases(state):
                 hooked = one.called or {}
                 later -= {
