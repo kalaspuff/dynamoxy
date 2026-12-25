@@ -76,6 +76,9 @@ for test in (test_rename, test_email_is_taken):
     await test(UserRepository(testing.memory_client(store=testing.snapshot(seeded_store))))
 -->
 
+`memory_client()` takes the options of `dynamoxy.Client` too: give it the `cursor_secret`, `table_prefix`,
+`timeout` and `retry` of your application, so that tests see its cursors and its time limits.
+
 `testing.load()` creates the instances as `create()` does, guard items included, without awaiting
 ([more ways to fill a store](#loading-and-reading-a-store)). The [pytest plugin](#the-pytest-plugin) has these
 fixtures ready-made.
@@ -699,7 +702,7 @@ async def db_client() -> AsyncIterator[dynamoxy.Client]:
 Tests that inject faults or move the store's clock take `memory_only`.
 
 [MiniStack](https://pypi.org/project/ministack/) is a pip-installable AWS emulator (no Docker)
-that dynamoxy's own test suite uses; DynamoDB Local and LocalStack work too. Emulators accept much
+that dynamoxy's own test suite uses (`GATEWAY_PORT=4566 ministack` starts it on that port); DynamoDB Local and LocalStack work too. Emulators accept much
 of what DynamoDB refuses (filters on attributes an index does not hold, size limits, changes to a
 table being created) and the in-memory backend does not: see
 [Parity with DynamoDB](../parity/README.md). Use a unique `table_prefix` per test run and delete

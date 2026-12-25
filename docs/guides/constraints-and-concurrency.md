@@ -35,12 +35,15 @@ class TenantUser(dynamoxy.Model, table="tenant_users"):
     user_id: Attr[str] = sort_key()
     email: Attr[str]
     # "ada@example.com" once per tenant; `email` itself is not unique.
-    email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)
+    email_key: Attr[str] = field(
+        template=dynamoxy.KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"]), unique=True
+    )
 ```
 
 Every write renders the field again, `update()` of `email` too (`TenantUser.email.set(...)`),
-and moves its guard with it. Its text values must not contain the template's separators (`#`):
-such an email raises `ValidationError` (see the single-table design guide, Key templates).
+and moves its guard with it. A `#` is legal in an email address, and `allow_separators` takes it: one value of a
+template may hold the separator, as the other still tells where it begins. The tenant's id may not: one with a `#` raises
+`ValidationError` ([ids that people choose](patterns.md#multi-tenancy)).
 
 **How it works.** For each unique value, dynamoxy stores a *guard item* in the same table, keyed
 by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when the table has a
@@ -164,9 +167,9 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 
 **Costs and requirements.**
 
-- Writes of unique models are transactional: 2x write capacity on the table (index writes are
-  not doubled), plus a guard write per changed
-  value. A delete or change of an instance that was not loaded first reads the stored item to
+- A write that sets, changes or removes a unique value is a transaction: 2x write capacity on the table (index writes are
+  not doubled), plus a guard write per changed value. So are the `create()` and `delete()` of an item that has one. A `save()` or `update()` that leaves the unique values of a
+  loaded instance as they are is a plain `PutItem` or `UpdateItem` at the usual price. A delete or change of an instance that was not loaded first reads the stored item to
   find the old values (one consistent read); a write of a loaded instance whose unique values
   changed meanwhile costs that read and a second transaction.
 - The table's partition key must be a string attribute (guards share it).
@@ -217,7 +220,9 @@ assert await users.scan(consistent=True).all() == []
   guard (see above). An error of your `before_delete` hook: the hook kept the item. `.error` of the report itself is set
   when the call stopped early, for a reason that all items share; the items it did not try have the error `None`.
 - **Making the same call again is safe**, also after an unknown outcome, a cancellation or a crash: keys whose item is gone
-  count as deleted, and so do the instances that the first call deleted. An item whose outcome is unknown is
+  count as deleted, and so do the instances that the first call deleted. An instance with a `version()` that **another** call deleted is reported
+  with a `VersionConflictError`. Expect some when the instances come from a global index, which may still list what is gone: skip the failures
+  whose `.error` is a `ConditionalCheckFailedError` with `.item` `None`. An item whose outcome is unknown is
   reported with `WriteOutcomeUnknownError`, never as deleted; the same call again tells. `.retryable` says whether
   that can delete more.
 - `before_delete` and `after_delete` hooks run for each instance, as for `delete()`. An `after_delete` hook that fails does not stop
@@ -231,10 +236,38 @@ assert await users.scan(consistent=True).all() == []
 [ADR 0062](../adr/0062-delete-many-items-with-their-guards.md) has the reasons and the measurements, and the single-table guide
 [a recipe that deletes an item collection](single-table-design.md#deleting-an-item-collection).
 
+**Who holds a value.** `UniqueConstraintError` says that a value is taken, not by which item. Where the answer to a duplicate is the item that is there
+(a job that is queued already), read it by an index on the field, which may lag behind by a moment, or make the claim an item of your own: a
+`Claim` keyed by the value, with the owner's id as a field, that is created and deleted in the transactions that create and finish the
+owner. It can be read consistently, and checked with `tx.check()`.
+
 **Case-insensitive uniqueness.** Normalize the value before it is stored, with a validator:
 `email: Attr[str] = field(unique=True, validators=(str.lower,))`. Lookups by the value run the
 validator too: with `by_email = GlobalIndex(partition_key=email)`,
 `query(User.email.eq("Ada@Example.com"), index=User.by_email)` finds `ada@example.com`.
+
+The validator changes the address that is stored and shown. To keep it as the person typed it, store it in a field of its
+own, and make the other one unique:
+
+<!-- example: setup
+await client.table("readers").create(partition_key=("reader_id", "S"))
+-->
+
+```python
+class Reader(dynamoxy.Model, table="readers"):
+    reader_id: Attr[str] = partition_key()
+    email: Attr[str]  # as typed
+    email_key: Attr[str] = field(unique=True, validators=(str.casefold,))
+
+
+readers = client.model(Reader)
+await readers.create(Reader(reader_id="r1", email="Ada@Example.com", email_key="Ada@Example.com"))
+await readers.update(Reader.reader_id.eq("r1"), Reader.email.set("Bo@x.io"), Reader.email_key.set("Bo@x.io"))
+```
+
+Set both in every write, best in one method of a repository. A `before_save` hook can derive the second field for `create()`, `put()`,
+`save()` and `patch()`, but **an `update()` runs no `before_save` hook**: `Reader.email.set(...)` alone would leave the old address reserved, and the
+new one free for others.
 
 ## Optimistic locking
 
@@ -295,7 +328,7 @@ async def tag_if_unchanged(users: dynamoxy.Repository[User], user_id: str, tag: 
         return await users.update(User.user_id.eq(user_id), User.tags.add({tag}), condition=User.version == expected)
     except dynamoxy.ItemNotFoundError:
         return None  # 404
-    # ConditionalCheckFailedError: 412, its .item holds what is stored now
+    # ConditionalCheckFailedError: answer 412 here (409 is for other conditions); its .item holds what is stored now
 ```
 
 Every write gives the item a new version and `updated_at`, an update by key of a counter

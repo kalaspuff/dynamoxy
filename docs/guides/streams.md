@@ -205,7 +205,8 @@ the stream as well, also as the old image of a `MODIFY` that repaired it, as a `
 Lambda retries the record until it leaves the stream after 24 hours, and the shard's later records wait for it. A limit
 of the retries (`MaximumRetryAttempts` of the event source mapping) is no way out by itself: Lambda then gives up that record and the rest
 of its batch, which the handler never reached, and an SQS or SNS on-failure destination is told where they are in the stream, not what they hold.
-Put such a record aside yourself and go on. The iterator of `changes()` ends with the error, so give it one record at a time:
+Put such a record aside yourself and go on. The iterator of `changes()` ends with the error, so give it one record at a time, in a list. (Without the list, a mapping that is no record at all raises `TypeError`, as the
+argument is wrong then.) `changes()` takes any mapping or list of records (`streams.StreamEvent`); declare the event yourself, as here, to read from it:
 
 <!-- example: setup
 from collections.abc import Mapping
@@ -222,7 +223,7 @@ dead_letters = Queue()
 async def handle_what_decodes(event: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, str]]]:
     for record in event["Records"]:
         try:
-            for change in streams.changes(record, Order, client=client):  # one change, or none
+            for change in streams.changes([record], Order, client=client):  # one change, or none
                 if change.event_name == "INSERT" and change.new is not None:
                     await count(change.new)
         except dynamoxy.StreamRecordError as error:

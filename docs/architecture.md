@@ -69,8 +69,9 @@ the repository's methods of those names
 plain repository per model, on first use, and returns it afterwards. Called without a client,
 they take the innermost `dynamoxy.use(client)` scope (a `ContextVar` in `client.py`), else the
 process-wide `dynamoxy.set_default_client(client)` (one module-level reference, the only global
-mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O without either
-([ADR 0029](adr/0029-a-default-client-for-model-calls.md)).
+mutable state dynamoxy keeps on purpose), and raise `RuntimeError` before any I/O without either
+([ADR 0029](adr/0029-a-default-client-for-model-calls.md),
+[ADR 0043](adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
 
 1. **Python, `repository.py`**: validate the instance (`ModelSchema.validate`: codecs,
    constraints, validators), run `before_*` hooks (model methods, then client hooks), compute

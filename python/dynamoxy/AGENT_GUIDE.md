@@ -133,7 +133,7 @@ values are stored (see `dynamoxy.codecs`):
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
 | `Any` | as given (`None` only with `default=None` or as `Any \| None`); numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
-| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
+| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` when whole (a stored `2.0` as `2`), else as `float` |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
 `int` field, `"false"` in a `bool` field), raises `ItemDecodeError` instead of being converted.
@@ -380,7 +380,8 @@ another item, so it raises `ValidationError` before any request (in an update th
 `.set(Order.note)` or `.append([...])`, before it writes). Always put one between two values:
 `"T{tenant}U{user}"` renders one key for different pairs, so as a table key, index key or `unique` value it raises `TypeError` when the model is
 first used. UUIDs, dates, ISO times, and values whose constraints or enum members keep them apart need none. Only for stored keys that have such a form:
-`KeyTemplate("T{tenant}U{user}", allow_ambiguous=True)`, and the application keeps them apart. An item must store the fields a
+`KeyTemplate("T{tenant}U{user}", allow_ambiguous=True)`, and the application keeps them apart. One value of a template may hold the separator when it is
+named: `KeyTemplate("FILE#{drive}#{path}", allow_separators=["path"])`. Encode other free text that people choose (a tenant's name; docs/guides/patterns.md, Multi-tenancy). An item must store the fields a
 template uses, unless they are declared `field(from_key=True)` (section 9, existing layouts).
 
 ### Pydantic models
@@ -404,7 +405,7 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
 Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
 unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
 `AttributeName`, `Template`, `FromKey`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
-the default `None`: `created_at` keeps any other. Class
+the default `None`: with another default, `created_at` would store that in place of the time of the first write. `Template` takes a string or a `KeyTemplate`. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
 `use_enum_values=True`, forward references to classes declared later, `RootModel` fields (stored as their root value) and
@@ -511,7 +512,7 @@ validators.
 Stored keys (`{"user_id": "u1"}`, `User.key(User.user_id.eq("u1"))`) are used as they are by the
 calls that take one: `get`, `get_or_raise` and `exists` (in place of the key values),
 `query(key={...})` (the partition and sort key of the table or an index, by attribute name),
-`batch_get`, `update`, `delete`, `batch_delete` and transaction operations. Read an item whose key
+`batch_get`, `update`, `patch`, `delete`, `batch_delete` and transaction operations. Read an item whose key
 predates a constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
 `users.query(index=User.by_email, key={"email": "Ada@Example.com"})`.
 
@@ -579,6 +580,8 @@ to write instead:
   `begins_with()` (combine bounds with `between()`); on a templated sort key it replaces the
   prefix condition dynamoxy adds. Another attribute, `is_in()`, `!=`, `|` or a second condition
   there raise `ValidationError` (naming the `index=` whose sort key the attribute is, if any).
+- A range of a field in a templated sort key (`"ENTRY#{at}#{id}"`) is a range of the key's text, `.where(Entry.sk.between("ENTRY#2026-05-01", "ENTRY#2026-05-08"))`
+  (1 to 7 May, UTC): not a `filter()`, which reads everything.
 - Conditions on other attributes go in `filter()`, which takes no key attribute of what the query
   reads (`ValidationError`). A filter only reduces what is returned, not what is read and paid.
 - A query by an index's partition key needs `index=` (`users.query(User.email.eq(...),
@@ -858,23 +861,26 @@ and writes it in the same transaction as the item. Creates, saves, puts, updates
 keep the guards consistent; a taken value raises `UniqueConstraintError` (`.field`, `.value`).
 
 - Unique per tenant (or any scope): make a templated field unique,
-  `email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)`; writes and
-  `update()`s of `email` render it again and move its guard.
+  `email_key: Attr[str] = field(template=KeyTemplate("EMAIL#{tenant_id}#{email}", allow_separators=["email"]), unique=True)`
+  (an email may hold a `#`); writes and `update()`s of `email` render it again and move its guard.
+- Without regard to case: `field(unique=True, validators=(str.casefold,))`. To keep the text as typed too, give that its own field and set both in
+  every write: `update()` runs no `before_save` hook that would derive one from the other.
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
-- Writes of unique models are transactions: twice the write capacity, plus one guard write per
-  changed value. Batch writes are refused for them.
+- A write that creates or deletes an item with a unique value, or changes the value, is a transaction: twice the write capacity, plus one guard write per
+  changed value. Other writes cost as usual. Batch writes are refused for them.
 - When another writer changed the unique values of a loaded instance, `put()`, and `save()`,
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
   raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
   a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
 - **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
-  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, missing ones too. One
+  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, keys of missing items too. One
   conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
-  When its `.error` is set, the call stopped early (throttling, network, permission): make it again later. Else the
-  items changed (`VersionConflictError`): read them again, then delete those. The same call again is always safe. Never delete
+  When its `.error` is set, the call stopped early (throttling, network, permission; `.failed` items it did not try have the error `None`): make it again
+  later. Else the items changed (`VersionConflictError`): read them again, then delete those. An instance with a `version()` whose item another
+  call deleted is reported so too, with `.error.item` `None`: nothing is left to do (a query of an index may still return such items). The same call again is always safe. Never delete
   such items with `table.batch_write()` or `delete_item()`: their values would stay taken. To delete a partition of several models,
   query a `client.collection(...)`, `batch_delete()` the models without unique fields, `delete_many()` the others, and
   repeat until the query is empty.
@@ -911,6 +917,8 @@ async def rename(user_id: str, name: str) -> User:
     raise RuntimeError("too much contention")
 ```
 
+Three tries suit an item that people edit. On one that many writers change (a balance), try more often and wait a random moment longer each time.
+
 `update()`, `delete()` and the `add()`/`increment()` of an instance check the version too;
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
 (an HTTP `If-Match`) needs no read:
@@ -946,7 +954,7 @@ order = Order(customer_id="c1", order_id="o3", total=Decimal(30))
 async with client.transaction() as tx:  # commits when the block ends without an exception
     tx.create(order)
     tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-    tx.check(Inventory, Inventory.sku.eq("sku-1"), Inventory.stock > 0)
+    tx.check(Inventory, Inventory.sku.eq("sku-1"), Inventory.stock > 0)  # a key of two fields: a tuple
     tx.delete(cart)
     tx.put_item("audit", {"pk": "order#o1", "sk": "created"})  # dict-level operations work too
 ```
@@ -1069,8 +1077,8 @@ class Order(Model, table="app", entity="Order"):
 - `orders.query(Order.status.eq("paid"), index=Order.by_status)` renders the index key from the template;
   `None`, or a value its codec stores as no attribute (an empty set), raises `ValidationError`,
   since no index entry can have it.
-- Updating `status` recomputes `gsi1pk` (dynamoxy reads the item first when the template needs
-  fields the update does not set, and requires them unchanged when it writes: it reads again if
+- Updating `status` recomputes `gsi1pk` (an update by key reads the item first when the template needs
+  fields the update does not set, those of the key too; one of a loaded instance does not. Both require them unchanged when it writes: an update by key reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(Order.customer_id.eq("c1")).all()` returns both entity types,
   decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
@@ -1249,7 +1257,7 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   (`ItemDecodeError`).
 - `changes()` ends with the first record that does not decode (its old image counts too), and Lambda retries that record
   until it expires, with the shard's later ones waiting; `MaximumRetryAttempts` alone gives up the rest of its batch with it. Call
-  `changes(record, ...)` for each record, put aside what raises `StreamRecordError`, and report the first other failure by its sequence number.
+  `changes([record], ...)` for each record, put aside what raises `StreamRecordError`, and report the first other failure by its sequence number.
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
   marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},
@@ -1346,7 +1354,8 @@ An API follows docs/guides/security.md (rule 9: access from the session, bounded
 allowlisted attribute names, sealed cursors, least-privilege IAM). Map
 `ValidationError` (`InvalidCursorError` included) to 400 (or 422, whichever your API answers
 invalid input with), `ItemDecodeError` (stored data that does not fit its model) to 500,
-`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
+`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409 (412 where the condition is an `If-Match`; the step of a transaction that failed is
+`reason.step`, section 8),
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
 `ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
@@ -1429,8 +1438,9 @@ first result rather than an error. A token names one write (`f"{key}:debit"` for
 the item since, or that it was refused: never answer that it was made, read the item. A write that may be
 refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
 item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
-Bound handlers with `dynamoxy.deadline()`, half of the time there is, rather than
-`asyncio.timeout()`: a write it cuts is settled, for as long again.
+Bound handlers with `dynamoxy.deadline()` rather than `asyncio.timeout()`, as it settles a write that it cuts, by a read that may take the
+client's `RetryPolicy(total_timeout=)` more (without one, or in a shorter block, as long as the block). So give it the time there is, less
+`total_timeout` and the time to answer; without a `total_timeout`, half of the time (docs/guides/deployment.md has a Lambda handler).
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
 
