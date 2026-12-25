@@ -1,0 +1,673 @@
+{
+  "target": "aws",
+  "region": "eu-north-1",
+  "dynamoxy": "0.10.0",
+  "commit": "f5cab5b3499e",
+  "started": "2026-12-25T21:14:06+00:00",
+  "findings": [],
+  "worked_s_of_meant": {
+    "a0x": [
+      352.6,
+      360
+    ],
+    "a1x": [
+      330.3,
+      360
+    ],
+    "a2x": [
+      358.9,
+      360
+    ],
+    "b0x": [
+      348.0,
+      360
+    ],
+    "b1x": [
+      354.8,
+      360
+    ],
+    "network": [
+      216.0,
+      216.0
+    ],
+    "sx": [
+      354.1,
+      360
+    ],
+    "connections": [
+      600,
+      600
+    ],
+    "latency": [
+      600,
+      600
+    ]
+  },
+  "parts": {
+    "workload": {
+      "writes": {
+        "create: done": 1758,
+        "create: refused": 3116,
+        "create: unknown": 215,
+        "delete(): done": 324,
+        "delete(): refused": 8,
+        "delete(): unknown": 1,
+        "delete_many(): done": 509,
+        "delete_many(): refused": 77,
+        "delete_many(): unknown": 8,
+        "patch(): done": 362,
+        "patch(): refused": 12,
+        "patch(): unknown": 25,
+        "save() of a handle: done": 87,
+        "save() of a handle: refused": 50,
+        "save() of a handle: unknown": 3,
+        "save(): done": 801,
+        "save(): refused": 13,
+        "save(): unknown": 18,
+        "transaction of 100: done": 5,
+        "transaction of 15: done": 3,
+        "transaction of 2: done": 547,
+        "transaction of 2: unknown": 2,
+        "transaction save(): done": 414,
+        "transaction save(): refused": 13,
+        "transaction save(): unknown": 18,
+        "transaction(): done": 429,
+        "transaction(): unknown": 9,
+        "update() by key: done": 278,
+        "update() by key: refused": 486,
+        "update() by key: unknown": 28,
+        "update() of a handle: done": 545,
+        "update() of a handle: refused": 4,
+        "update() of a handle: unknown": 29,
+        "update() over 400 KB: refused": 4,
+        "update(): done": 784,
+        "update(): refused": 11,
+        "update(): unknown": 28,
+        "update(token=) of a handle: done": 12,
+        "update(token=) of a handle: refused": 5,
+        "update(token=): done": 509,
+        "update(token=): refused": 1,
+        "update(token=): unknown": 1
+      },
+      "outcomes": {
+        "done": 7367,
+        "refused": 3800,
+        "unknown": 385
+      },
+      "never_told": 7,
+      "stored_unknown": 126,
+      "items": {
+        "versioned": 144,
+        "unversioned": 142,
+        "owned": 942,
+        "named": 246,
+        "slow": 36,
+        "shop": 1105,
+        "large": 18
+      },
+      "largest_item_kb": {
+        "versioned": 0,
+        "unversioned": 0,
+        "owned": 0,
+        "named": 0,
+        "slow": 0,
+        "shop": 0,
+        "large": 399
+      },
+      "stored_kb": {
+        "versioned": 25,
+        "unversioned": 13,
+        "owned": 88,
+        "named": 21,
+        "slow": 2,
+        "shop": 149,
+        "large": 4552
+      },
+      "waited_for_budget_s": {
+        "a0x": 0.0,
+        "a1x": 0.0,
+        "a2x": 0.0,
+        "b0x": 0.0,
+        "b1x": 0.0,
+        "k0x": 0.0,
+        "k1x": 0.0,
+        "k2x": 0.0,
+        "k3x": 0.0,
+        "k4x": 0.0,
+        "k5x": 0.0,
+        "k6x": 0.0,
+        "k7x": 0.0,
+        "sx": 0.0
+      },
+      "index_lag_ms": {
+        "a0x": {
+          "count": 69,
+          "p50": 12.02,
+          "p99": 43.16,
+          "p99.9": 43.16,
+          "max": 43.16
+        },
+        "a1x": {
+          "count": 86,
+          "p50": 11.39,
+          "p99": 27.05,
+          "p99.9": 27.05,
+          "max": 27.05
+        },
+        "a2x": {
+          "count": 136,
+          "p50": 11.7,
+          "p99": 29.24,
+          "p99.9": 44.36,
+          "max": 44.36
+        },
+        "b0x": {
+          "count": 71,
+          "p50": 13.93,
+          "p99": 68.06,
+          "p99.9": 68.06,
+          "max": 68.06
+        },
+        "b1x": {
+          "count": 67,
+          "p50": 12.6,
+          "p99": 74.3,
+          "p99.9": 74.3,
+          "max": 74.3
+        },
+        "k0x": {
+          "count": 20,
+          "p50": 12.51,
+          "p99": 36.14,
+          "p99.9": 36.14,
+          "max": 36.14
+        },
+        "k1x": {
+          "count": 26,
+          "p50": 10.97,
+          "p99": 19.99,
+          "p99.9": 19.99,
+          "max": 19.99
+        },
+        "k2x": {
+          "count": 13,
+          "p50": 13.83,
+          "p99": 50.93,
+          "p99.9": 50.93,
+          "max": 50.93
+        },
+        "k3x": {
+          "count": 7,
+          "p50": 12.55,
+          "p99": 14.94,
+          "p99.9": 14.94,
+          "max": 14.94
+        },
+        "k4x": {
+          "count": 8,
+          "p50": 12.19,
+          "p99": 61.32,
+          "p99.9": 61.32,
+          "max": 61.32
+        },
+        "k5x": {
+          "count": 18,
+          "p50": 11.68,
+          "p99": 39.28,
+          "p99.9": 39.28,
+          "max": 39.28
+        },
+        "k6x": {
+          "count": 17,
+          "p50": 12.03,
+          "p99": 21.11,
+          "p99.9": 21.11,
+          "max": 21.11
+        },
+        "k7x": {
+          "count": 15,
+          "p50": 12.23,
+          "p99": 16.55,
+          "p99.9": 16.55,
+          "max": 16.55
+        }
+      },
+      "spent": {
+        "write_units": 158314,
+        "read_units": 15089,
+        "requests": 21066,
+        "received_mb": 170.5,
+        "usd": 0.1869
+      },
+      "refused_by_budget": 0,
+      "network": [
+        {
+          "faults": {
+            "none": 1830,
+            "close_before": 24,
+            "close_in_answer": 20,
+            "delay": 17,
+            "reset_before": 16,
+            "close_after_answer": 15,
+            "reset_after_forward": 12,
+            "reset_in_request": 11,
+            "reset_in_answer": 10,
+            "no_answer": 3,
+            "late_answer": 2
+          },
+          "connections": 211,
+          "ended_by": {
+            "client": 105,
+            "fault": 106
+          },
+          "requests": 1960
+        },
+        {
+          "faults": {
+            "none": 1790,
+            "close_before": 23,
+            "close_in_answer": 19,
+            "delay": 17,
+            "reset_before": 16,
+            "close_after_answer": 15,
+            "reset_after_forward": 11,
+            "reset_in_request": 11,
+            "reset_in_answer": 9,
+            "no_answer": 3,
+            "late_answer": 2
+          },
+          "connections": 215,
+          "ended_by": {
+            "client": 114,
+            "fault": 101
+          },
+          "requests": 1916
+        }
+      ],
+      "retries": {
+        "TransactWriteItems: ProvisionedThroughputExceededException": 117,
+        "TransactWriteItems: connection reset": 44,
+        "TransactWriteItems: TransactionConflict": 35,
+        "PutItem: connection closed": 34,
+        "TransactWriteItems: connection closed": 26,
+        "PutItem: connection reset": 17,
+        "GetItem: connection closed": 17,
+        "GetItem: connection reset": 17,
+        "PutItem: TransactionConflictException": 13,
+        "Query: connection closed": 13,
+        "PutItem: ProvisionedThroughputExceededException": 10,
+        "UpdateItem: ProvisionedThroughputExceededException": 9,
+        "BatchGetItem: connection closed": 8,
+        "Query: connection reset": 7,
+        "UpdateItem: TransactionConflictException": 6,
+        "PutItem: timeout": 5,
+        "TransactWriteItems: timeout": 4,
+        "BatchGetItem: connection reset": 4,
+        "UpdateItem: connection reset": 3,
+        "UpdateItem: connection closed": 3,
+        "TransactWriteItems: TransactionInProgressException": 2,
+        "DeleteItem: connection closed": 1,
+        "BatchGetItem: timeout": 1,
+        "GetItem: timeout": 1
+      },
+      "throttled": {
+        "TransactWriteItems: TableWriteProvisionedThroughputExceeded": 3048,
+        "UpdateItem: TableWriteProvisionedThroughputExceeded": 505,
+        "PutItem: TableWriteProvisionedThroughputExceeded": 15
+      },
+      "gave_up": {
+        "TransactWriteItems: retry_budget": 2795,
+        "UpdateItem: retry_budget": 481,
+        "TransactWriteItems: deadline": 335,
+        "GetItem: deadline": 245,
+        "PutItem: deadline": 80,
+        "UpdateItem: deadline": 38,
+        "TransactWriteItems: max_attempts": 38,
+        "Query: deadline": 14,
+        "BatchGetItem: deadline": 7,
+        "PutItem: max_attempts": 5,
+        "UpdateItem: max_attempts": 2,
+        "DeleteItem: deadline": 1
+      },
+      "events": {
+        "request.gave_up": 4041,
+        "request.throttled": 3568,
+        "request.retry": 397,
+        "request.outcome_unknown": 352,
+        "request.outcome_settled": 248
+      },
+      "errors": {
+        "create: ThrottlingError": 2864,
+        "create: ItemAlreadyExistsError": 2262,
+        "create: done": 1736,
+        "save(): done": 797,
+        "update(): done": 782,
+        "get(): done": 756,
+        "count() of an index: done": 555,
+        "query().hydrate(): done": 552,
+        "transaction of 2: done": 545,
+        "update() of a handle: done": 541,
+        "update(token=): done": 507,
+        "update() by key: ThrottlingError": 483,
+        "transaction(): done": 428,
+        "transaction save(): done": 410,
+        "patch(): done": 360,
+        "delete(): done": 324,
+        "create: UniqueConstraintError": 312,
+        "update() by key: done": 276,
+        "create: TimeoutError": 170,
+        "page(): done": 150,
+        "create: WriteOutcomeUnknownError": 145,
+        "save() of a handle: done": 87,
+        "delete_many(): ItemsNotDeletedError": 81,
+        "update() of a handle: TimeoutError": 48,
+        "delete(): ThrottlingError": 46,
+        "save() of a handle: UniqueConstraintError": 45,
+        "create: TransportError": 42,
+        "update(): TimeoutError": 32,
+        "save() of another field: done": 31,
+        "an update settled by a save(): done": 31,
+        "update(): WriteOutcomeUnknownError": 30,
+        "save(): TimeoutError": 29,
+        "save(): WriteOutcomeUnknownError": 27,
+        "update() of a handle: WriteOutcomeUnknownError": 25,
+        "transaction save(): TimeoutError": 24,
+        "transaction save(): WriteOutcomeUnknownError": 20,
+        "transaction save(): TransactionCanceledError ConditionalCheckFailed": 17,
+        "save() of a handle: ThrottlingError": 17,
+        "get(): TimeoutError": 16,
+        "get(): TransportError": 16,
+        "update(token=): TimeoutError": 15,
+        "update() by key: TimeoutError": 15,
+        "transaction(): TimeoutError": 14,
+        "save(): VersionConflictError": 13,
+        "update() by key: WriteOutcomeUnknownError": 13,
+        "update(token=) of a handle: done": 12,
+        "transaction of 2: WriteOutcomeUnknownError": 12,
+        "patch(): WriteOutcomeUnknownError": 12,
+        "patch(): TimeoutError": 12,
+        "query().hydrate(): TimeoutError": 12,
+        "update(): VersionConflictError": 11,
+        "update(): ThrottlingError": 10,
+        "transaction of 2: TimeoutError": 8,
+        "patch(): VersionConflictError": 8,
+        "update() of a handle: TransportError": 8,
+        "save(): TransportError": 8,
+        "update(): TransportError": 7,
+        "delete(): TimeoutError": 6,
+        "query().hydrate(): TransportError": 6,
+        "transaction of 100: done": 5,
+        "delete(): WriteOutcomeUnknownError": 5,
+        "query().hydrate(): UnprocessedItemsError": 5,
+        "count() of an index: TransportError": 5,
+        "transaction of 2: TransportError": 5,
+        "update(token=): WriteOutcomeUnknownError": 5,
+        "an update settled by a save(): unknown": 5,
+        "update(token=) of a handle: UniqueConstraintError": 5,
+        "query() of 3 MB: done": 4,
+        "update() over 400 KB: ItemTooLargeError": 4,
+        "transaction save(): TransportError": 4,
+        "count() of an index: TimeoutError": 4,
+        "transaction(): WriteOutcomeUnknownError": 4,
+        "update(token=): TransportError": 4,
+        "refresh(): done": 3,
+        "save() of a handle: WriteOutcomeUnknownError": 3,
+        "page(): TransportError": 3,
+        "patch(): TransportError": 3,
+        "update() by key: TransportError": 3,
+        "transaction of 15: done": 3,
+        "save() of another field: WriteOutcomeUnknownError": 3,
+        "transaction save(): ThrottlingError": 3,
+        "delete(): TransportError": 2,
+        "page(): TimeoutError": 2,
+        "save() of another field: TimeoutError": 2,
+        "save() of a handle: TimeoutError": 2,
+        "refresh(): ItemNotFoundError": 2,
+        "delete_many(): done": 2,
+        "transaction(): TransportError": 1,
+        "query() of 3 MB: TimeoutError": 1,
+        "delete_many(): TimeoutError": 1,
+        "update() of a handle: UniqueConstraintError": 1,
+        "patch(): ThrottlingError": 1
+      },
+      "steps": {
+        "slow": 1388,
+        "versioned": 643,
+        "order": 563,
+        "named": 484,
+        "transfer": 448,
+        "owned": 423,
+        "by_key": 421,
+        "renamed": 417,
+        "listing": 181,
+        "many_named": 80,
+        "pages of 1 MB": 4
+      }
+    },
+    "network": {
+      "waited_for_budget_s": {
+        "network": 0.0
+      },
+      "tally": {
+        "done": 1560,
+        "refused": 100,
+        "unknown": 32,
+        "cancelled": 112,
+        "longest": 2.<account>,
+        "overrun": 0.04766416705679148
+      },
+      "spent": {
+        "write_units": 13140,
+        "read_units": 12465,
+        "requests": 4253,
+        "received_mb": 86.7,
+        "usd": 0.0286
+      },
+      "refused_by_budget": 0,
+      "network": [
+        {
+          "faults": {
+            "none": 2665,
+            "close_before": 31,
+            "close_in_answer": 27,
+            "close_after_answer": 24,
+            "delay": 23,
+            "reset_before": 23,
+            "reset_in_answer": 15,
+            "reset_in_request": 15,
+            "reset_after_forward": 14,
+            "no_answer": 6,
+            "late_answer": 3
+          },
+          "connections": 359,
+          "ended_by": {
+            "fault": 145,
+            "client": 211,
+            "open": 3
+          },
+          "requests": 2846
+        }
+      ],
+      "retries": {
+        "Scan: connection closed": 28,
+        "Scan: connection reset": 26,
+        "TransactWriteItems: connection closed": 13,
+        "GetItem: connection reset": 11,
+        "UpdateItem: connection reset": 8,
+        "GetItem: connection closed": 5,
+        "PutItem: connection closed": 5,
+        "Query: connection reset": 5,
+        "TransactWriteItems: TransactionConflict": 4,
+        "Scan: timeout": 4,
+        "TransactWriteItems: connection reset": 4,
+        "TransactWriteItems: TransactionInProgressException": 4,
+        "Query: connection closed": 4,
+        "PutItem: connection reset": 3,
+        "BatchWriteItem: connection closed": 2,
+        "UpdateItem: connection closed": 2,
+        "TransactWriteItems: timeout": 2,
+        "DeleteItem: connection reset": 1
+      },
+      "throttled": {},
+      "gave_up": {
+        "GetItem: deadline": 44,
+        "Scan: deadline": 22,
+        "UpdateItem: deadline": 18,
+        "TransactWriteItems: deadline": 15,
+        "Query: deadline": 12,
+        "PutItem: deadline": 10,
+        "BatchWriteItem: deadline": 3,
+        "BatchGetItem: deadline": 1
+      },
+      "events": {
+        "request.retry": 131,
+        "request.gave_up": 125,
+        "request.outcome_unknown": 46,
+        "request.outcome_settled": 31
+      },
+      "errors": {},
+      "steps": {}
+    },
+    "stream": {
+      "records": 3608,
+      "changes_of_items": 1853,
+      "items": 857,
+      "stored_items_whose_last_state_was_read": 123,
+      "stored_items": 123
+    },
+    "latency": {
+      "waited_for_budget_s": {
+        "latency": 0.0
+      },
+      "latency_ms": {
+        "get": {
+          "count": 6000,
+          "p50": 10.43,
+          "p99": 25.17,
+          "p99.9": 38.42,
+          "max": 107.14
+        },
+        "put": {
+          "count": 6000,
+          "p50": 13.52,
+          "p99": 28.46,
+          "p99.9": 45.83,
+          "max": 110.79
+        },
+        "transaction": {
+          "count": 3000,
+          "p50": 27.97,
+          "p99": 45.83,
+          "p99.9": 69.51,
+          "max": 111.98
+        },
+        "query of 100": {
+          "count": 3000,
+          "p50": 19.23,
+          "p99": 39.37,
+          "p99.9": 67.37,
+          "max": 69.67
+        }
+      },
+      "failed": {},
+      "spent": {
+        "write_units": 18400,
+        "read_units": 12000,
+        "requests": 18004,
+        "received_mb": 84.3,
+        "usd": 0.0334
+      },
+      "refused_by_budget": 0,
+      "retries": {},
+      "throttled": {},
+      "gave_up": {},
+      "events": {},
+      "errors": {},
+      "steps": {},
+      "connect_ms": {
+        "count": 20,
+        "p50": 18.23,
+        "p99": 32.88,
+        "p99.9": 32.88,
+        "max": 32.88
+      }
+    },
+    "connections": {
+      "waited_for_budget_s": {
+        "connections": 0.0
+      },
+      "latency_ms": {
+        "get": {
+          "count": 1200,
+          "p50": 11.09,
+          "p99": 24.25,
+          "p99.9": 35.14,
+          "max": 36.88
+        },
+        "put": {
+          "count": 1200,
+          "p50": 14.01,
+          "p99": 29.31,
+          "p99.9": 41.99,
+          "max": 42.51
+        },
+        "transaction": {
+          "count": 600,
+          "p50": 28.89,
+          "p99": 46.75,
+          "p99.9": 48.04,
+          "max": 48.04
+        },
+        "query of 100": {
+          "count": 600,
+          "p50": 27.98,
+          "p99": 53.04,
+          "p99.9": 61.8,
+          "max": 61.8
+        }
+      },
+      "failed": {},
+      "spent": {
+        "write_units": 4000,
+        "read_units": 2400,
+        "requests": 3604,
+        "received_mb": 16.9,
+        "usd": 0.007
+      },
+      "refused_by_budget": 0,
+      "network": [
+        {
+          "faults": {
+            "none": 3616
+          },
+          "connections": 7,
+          "ended_by": {
+            "client": 7
+          },
+          "requests": 3616
+        }
+      ],
+      "retries": {},
+      "throttled": {},
+      "gave_up": {},
+      "events": {},
+      "errors": {},
+      "steps": {}
+    }
+  },
+  "ended_by": "complete",
+  "spent": {
+    "write_units": 241808,
+    "read_units": 68589,
+    "requests": 48262,
+    "received_mb": 427.2,
+    "usd": 0.3196,
+    "at_most": {
+      "write_units": 375000,
+      "read_units": 357000,
+      "requests": 277000,
+      "received_mb": 1600.0,
+      "usd": 0.6864
+    }
+  }
+}

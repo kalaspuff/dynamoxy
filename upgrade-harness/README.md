@@ -23,3 +23,4 @@ shared: shared_soak.py and orders/ (orders.py of session 1358) look for writes t
 On f5cab5b: claims011b.py, claims011c.py and claims011_3 to 6.py (more statements of the changelog; _3 runs the notes' check of templates and their move of items), nested011.py (random valid updates inside pydantic models: both versions must store the
 same), bugs011.py (the bugs that 0.11.0 ships with, each on both versions; copy it for the next release and expect fewer), and rule011.py with upserts and RULE_N items that nobody wrote before.
 suites: 172 tests of 0.10.0 fail, all announced. fuzz_stock judges the last line of a repeated id with one worker only.
+aws-2026-12-25-f5cab5b/: facts.json and report.json of the run of scripts/probe_aws.py on DynamoDB (0 findings, complete). They belong in docs/parity (#584). perf011.py, perf011_keys.py: the performance claims of the changelog, old against new.
