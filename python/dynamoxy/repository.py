@@ -413,20 +413,24 @@ def _beside(schema: ModelSchema, instance: Any) -> tuple[dict[str, Any], dict[st
 
 
 def _share_beside(
-    held: tuple[dict[str, Any], dict[str, Any]], read: tuple[dict[str, Any], dict[str, Any]] | None, seen: Any
+    held: tuple[dict[str, Any], dict[str, Any]], read: Callable[[], Any] | None, schema: ModelSchema, seen: Any
 ) -> None:
     """Gives ``seen`` what an instance ``held`` beside its fields when it was called (:func:`_beside`).
 
-    Not what its item gives by itself (``read``): an ``after_load`` hook gave ``seen`` that of its own item.
+    Not what its item gives by itself (``read`` reads it again): an ``after_load`` hook gave ``seen`` that of its item.
     """
     private: dict[str, Any] | None = getattr(seen, "__pydantic_private__", None)
     if private is None:
         private = {}
         if held[1]:
             object.__setattr__(seen, "__pydantic_private__", private)
-    for now, then, into in zip(held, read or ({}, {}), (vars(seen), private), strict=True):
-        for name, value in now.items():
-            if name not in into or not _is_given(name, value, then):
+    reads: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if read is not None:
+        with contextlib.suppress(Exception):  # a hook of the application's
+            reads += [_beside(schema, read()), _beside(schema, read())]
+    for index, into in enumerate((vars(seen), private)):
+        for name, value in held[index].items():
+            if name not in into or not (reads and _is_given(name, value, reads[0][index], reads[1][index])):
                 into[name] = value
 
 
@@ -434,13 +438,16 @@ class _Alike:
     """Whether two values are equal, or differ only in objects whose class does not say when they are equal.
 
     Those (without an ``__eq__`` of their own) are compared by what ``pickle`` would store of them, and so is what may
-    hold them. One that holds nothing is a marker, equal to itself only. What cannot be pickled raises an exception.
+    hold them. What cannot be pickled raises an exception.
+
+    ``markers``: the ids of objects that are equal to themselves only, whatever they hold (:func:`_markers`).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, markers: AbstractSet[int] = frozenset()) -> None:
+        self.markers = markers
         #: The pairs that were compared, by their ids, which stay theirs as long as they are kept.
         self.pairs: dict[tuple[int, int], tuple[Any, Any]] = {}
-        #: How many of them were two objects that hold the same, and that nothing else calls equal.
+        #: How many times two objects held the same, and nothing else calls them equal.
         self.untold = 0
 
     def __call__(self, one: Any, other: Any) -> bool:
@@ -449,21 +456,24 @@ class _Alike:
             return True
         if kind is not type(other):
             return False
-        if kind in (str, bytes, int, float, complex, bool) or isinstance(one, type):
+        if kind in _PLAIN or isinstance(one, type):
             return bool(one == other)
         pair = id(one), id(other)
-        if pair in self.pairs:  # a cycle: what is beside it decides
+        says = kind.__eq__ is not object.__eq__
+        if pair in self.pairs:  # a cycle, or compared before: what is beside it decides
+            self.untold += not says
             return True
         self.pairs[pair] = one, other
         if kind is dict:
             return one.keys() == other.keys() and all(self(one[key], other[key]) for key in one)
         if kind in (list, tuple):
             return len(one) == len(other) and all(map(self, one, other))
-        says = kind.__eq__ is not object.__eq__
         if says and one == other:
             return True
-        untold, held = self.untold, _held_by(one)
-        if held is None or not self(held, _held_by(other)):
+        if not self.markers.isdisjoint(pair):
+            return False
+        untold = self.untold
+        if not self(_held_by(one), _held_by(other)):
             return False
         if says:  # its answer stands, unless it is for such an object that it holds
             return self.untold > untold
@@ -471,22 +481,44 @@ class _Alike:
         return True
 
 
-def _held_by(one: Any) -> list[Any] | None:
-    """What ``pickle`` would store of an object, if that is anything but its class."""
+_PLAIN = frozenset({str, bytes, int, float, complex, bool, type(None)})
+
+
+def _markers(one: Any, other: Any) -> set[int]:
+    """The ids of the objects that two reads of an item both gave: not made for each, as the members of an enum are."""
+    found: set[int] = set()
+    seen: dict[tuple[int, int], tuple[Any, Any]] = {}
+    waiting = [(one, other)]
+    while waiting:
+        one, other = pair = waiting.pop()
+        kind = type(one)
+        if kind is not type(other) or kind in _PLAIN or isinstance(one, type) or (id(one), id(other)) in seen:
+            continue
+        seen[id(one), id(other)] = pair
+        if kind is dict:
+            waiting += [(one[key], other[key]) for key in one.keys() & other.keys()]
+        elif kind in (list, tuple):
+            waiting += zip(one, other, strict=False)
+        elif one is other:
+            found.add(id(one))
+        else:
+            waiting.append((_held_by(one), _held_by(other)))
+    return found
+
+
+def _held_by(one: Any) -> list[Any]:
+    """What ``pickle`` would store of an object."""
     reduced = one.__reduce_ex__(2)
     if isinstance(reduced, str):  # the name of a global
-        return None
+        return [reduced]
     make, args, state, *more = (*reduced, None, None, None)[:5]
-    args = list(args or ())
-    items = [list(each or ()) for each in more]  # iterators, of a class of lists or dicts
-    holds = any(arg is not type(one) for arg in args) or state or any(items)
-    return [make, args, state, items] if holds else None
+    return [make, args, state, *(list(each or ()) for each in more)]  # iterators, of a class of lists or dicts
 
 
-def _is_given(name: str, value: Any, then: Mapping[str, Any]) -> bool:
-    """Whether the ``value`` of an attribute is what a read of the item gave: it may be of any kind."""
+def _is_given(name: str, value: Any, then: Mapping[str, Any], again: Mapping[str, Any]) -> bool:
+    """Whether the ``value`` of an attribute is what two reads of the item gave (``then``, ``again``), of any kind."""
     try:
-        return name in then and _Alike()(value, then[name])
+        return name in then and _Alike(_markers(then[name], again.get(name)))(value, then[name])
     except Exception:  # noqa: BLE001 - objects of any kind
         return False
 
@@ -3044,12 +3076,10 @@ class Repository[M]:
         seen = self._load_written(dict(item), operation, applied=False)
         for name, value in kept.items():
             schema.adapter.set(seen, name, value)
-        if first is not None and first.basis is not None and (beside := first.basis.beside) is not None:
-            state, read = schema.state(instance), None
-            if state is not None and state.last is not None and any(beside):
-                with contextlib.suppress(Exception):  # a hook of the application's
-                    read = _beside(schema, self._load(dict(state.last)))
-            _share_beside(beside, read, seen)
+        beside = first.basis.beside if first is not None and first.basis is not None else None
+        if beside is not None and any(beside):
+            last = state.last if (state := schema.state(instance)) is not None else None
+            _share_beside(beside, (lambda: self._load(dict(last))) if last is not None else None, schema, seen)
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
         return _View(seen, (earlier, *(view.found if view is not None else ())), held)
 

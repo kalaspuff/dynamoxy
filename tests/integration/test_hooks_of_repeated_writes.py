@@ -11,7 +11,10 @@ import collections
 import dataclasses
 import datetime as dt
 import enum
+import functools
+import random
 import threading
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from typing import Annotated, Any, NamedTuple
 
@@ -417,6 +420,7 @@ class Parsed:
     """What a text says, without an ``__eq__``."""
 
     def __init__(self, text: str) -> None:
+        self.codec = Marker()  # a helper that holds nothing
         self.parts = [Part(part) for part in text.split(",")]
         self.whole = self  # as a tree refers to its root
 
@@ -477,17 +481,17 @@ class Named(str):
 
 @dataclasses.dataclass
 class Holder:
-    parsed: Parsed
+    parsed: Any
 
 
 class Pair(NamedTuple):
-    parsed: Parsed
-    text: str
+    parsed: Any
+    text: Any
 
 
 class Tree(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
-    parsed: Parsed
+    parsed: Any
 
 
 class Marker:
@@ -522,9 +526,64 @@ class Rows(list[Any]):
 
 
 def test_a_marker_is_itself_only() -> None:
-    assert _is_given("name", Choice.KEEP, {"name": Choice.KEEP})
-    assert not _is_given("name", Choice.CLEAR, {"name": Choice.KEEP})
-    assert not _is_given("name", 1, {})
+    """The members of an enum are the same in two reads of the item, and what a hook makes for each read is not."""
+
+    def given(value: Any, make: Callable[[], Any]) -> bool:
+        return _is_given("name", value, {"name": make()}, {"name": make()})
+
+    keep, clear = object(), Marker()
+    for one, another in ((Choice.KEEP, Choice.CLEAR), (keep, object()), (clear, Marker()), (len, max)):
+        for wrap in (lambda each: each, lambda each: [each], lambda each: Pair(Parsed("x"), each), Holder):
+            assert given(wrap(one), functools.partial(wrap, one))
+            assert not given(wrap(another), functools.partial(wrap, one)), (wrap, one)
+    assert given(Marker(), Marker)
+    assert given([object()], lambda: [object()])
+    assert not _is_given("name", 1, {}, {})
+
+
+class Node:
+    """Of a tree, which knows its parent and holds a helper that holds nothing."""
+
+    def __init__(self, parent: Any, children: Sequence[Any] = ()) -> None:
+        self.parent, self.children, self.codec = parent, children, Marker()
+
+
+@dataclasses.dataclass
+class Leaf:
+    parent: Any = dataclasses.field(repr=False)
+    text: Any
+    codec: Marker = dataclasses.field(default_factory=Marker)
+
+
+def grown(seed: int, text: str, choice: Any = Choice.KEEP) -> Any:
+    """An object of objects of many kinds, the same ones for each ``seed``, that holds the ``text`` once."""
+    draw = random.Random(seed)
+    root = Node(None)
+    value: Any = text
+    for _ in range(draw.randint(1, 6)):
+        makes: Any = (lambda: 1, Marker, lambda: choice, lambda: root, lambda: Parsed("p"), lambda: Leaf(root, 2))
+        wraps: Any = (
+            lambda one, beside: [beside, one],
+            lambda one, beside: {"a": beside, "b": one},
+            lambda one, beside: Leaf(root, (one, beside)),
+            lambda one, beside: Pair(one, beside),
+            lambda one, beside: Rows([one, beside]),
+            lambda one, beside: Node(root, [beside, one]),
+            lambda one, beside: collections.deque([beside, one]),
+            lambda one, beside: Tree.model_construct(parsed=[beside, one]),
+        )
+        value = draw.choice(wraps)(value, draw.choice(makes)())
+    root.children = [value, choice]
+    return draw.choice((root, value, {"root": root}, [value, root]))
+
+
+def test_objects_of_objects_are_told_apart() -> None:
+    for seed in range(3000):
+        reads = {"name": grown(seed, "a")}, {"name": grown(seed, "a")}
+        assert _is_given("name", grown(seed, "a"), *reads), f"grown({seed}) is what the item gives"
+        assert not _is_given("name", grown(seed, "b"), *reads), f"grown({seed}) with another text was assigned"
+        if isinstance(grown(seed, "a"), Node):
+            assert not _is_given("name", grown(seed, "a", Choice.CLEAR), *reads), f"grown({seed}) has another marker"
 
 
 @pytest.mark.parametrize(
@@ -544,9 +603,6 @@ def test_a_marker_is_itself_only() -> None:
         (lambda text: collections.deque([Parsed(text)]), True),
         (lambda text: Rows([Parsed(text)]), True),
         (lambda text: Tree(parsed=Parsed(text)), True),
-        (lambda _: object(), False),
-        (lambda _: Marker(), False),
-        (lambda _: [Marker()], False),
         (Picky, False),
         (lambda _: threading.Lock(), False),
         (lambda _: lambda: None, False),
@@ -557,5 +613,5 @@ def test_objects_are_told_apart_by_what_they_hold(make: Any, says: bool) -> None
     texts = ["1", "2", "12"] if make in (Decimal, set) else ["a,b", "a,c", "a,b,c", "c,b"]
     for one in texts:
         for other in texts:
-            alike = _is_given("name", make(one), {"name": make(other)})
+            alike = _is_given("name", make(one), {"name": make(other)}, {"name": make(other)})
             assert alike == (says and one == other), (one, other)
