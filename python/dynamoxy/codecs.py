@@ -138,8 +138,8 @@ class Codec[T]:
         """Converts a stored value back.
 
         Raises:
-            ValueError: The stored value is of another type, or an ``int`` or ``date`` cannot hold it exactly (``float``,
-                ``datetime`` and ``timedelta`` round what is finer than they are).
+            ValueError: The stored value is of another type, or an ``int`` or ``date`` cannot hold it exactly
+                (``float``, ``datetime`` and ``timedelta`` round what is finer than they are).
         """
         return value
 
