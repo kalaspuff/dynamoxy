@@ -2890,7 +2890,7 @@ async def test_what_an_answer_gives_an_instance_during_its_delete_is_no_change(c
 
 
 @pytest.mark.parametrize("how", ["delete", "token", "delete_many", "transaction"])
-@pytest.mark.parametrize("clicks", [3, 0])  # another value, and the default
+@pytest.mark.parametrize("clicks", [3, 0, 8])  # another value, the default, and what is stored
 @pytest.mark.parametrize("earlier", ["answered", "refused", "cut"])
 async def test_what_is_assigned_during_a_delete_stays_a_change(
     client: dynamoxy.Client, how: str, clicks: int, earlier: str
@@ -2901,6 +2901,8 @@ async def test_what_is_assigned_during_a_delete_stays_a_change(
     await client.create_tables(NamedTally)
     tallies = client.model(NamedTally)
     tally = await tallies.create(NamedTally(tally_id="t1", name="a", views=7, clicks=8))
+    if clicks == 8:
+        tally.clicks = 2  # not saved, and set back during the delete (#558)
     key = NamedTally.tally_id.eq("t1")
     steps = [earlier] if earlier != "answered" else []
 

@@ -852,7 +852,7 @@ _PICKLED = 1
 
 
 #: What an instance held as a delete of it was called: how many writes of it had been called, and its values by field.
-type _Left = tuple[int, dict[str, Any]]
+type _Left = tuple[int, dict[str, Any], dict[str, Any] | None]
 
 
 class _Encoded(dict[str, Any]):
@@ -2556,7 +2556,7 @@ class ModelSchema:
 
     def leaves(self, instance: Any, state: ModelState) -> _Left:
         """What ``instance`` holds as a delete of it is called, for :meth:`end`: the values themselves, not copies."""
-        return state.calls, dict(instance.__dict__) if self._dict_backed else self.values(instance)
+        return state.calls, dict(instance.__dict__) if self._dict_backed else self.values(instance), state.last
 
     def end(self, instance: Any, state: ModelState, left: _Left | None = None) -> None:
         """Notes that the item of ``instance`` was deleted, by an answered delete of it.
@@ -2568,10 +2568,10 @@ class ModelSchema:
         get = instance.__dict__.get if self._dict_backed else functools.partial(self.adapter.get, instance)
         given = dict(zip(names, map(get, names), strict=True))
         if left is not None:
-            calls, held = left
+            calls, held, last = left
             if any(map(operator.is_not, map(held.get, names), given.values())):
                 since = {name for name in names if self.differs(name, get(name), held.get(name))}
-                if state.last is not None:  # an answer gave the instance the others since
+                if state.last is not None and state.last is not last:  # an answer gave the instance the others since
                     since &= self.unsaved(instance, state.last, self.gave(state))
                 given |= {name: held.get(name) for name in since}
         for name in self._other_names:  # the values of the others cannot change in place
