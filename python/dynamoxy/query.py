@@ -1309,7 +1309,7 @@ class _Reader[T]:
         return key
 
     async def page(self) -> Page[T]:
-        """One request: up to ``page_size`` (or ``limit``) evaluated items.
+        """One request (and those of ``hydrate()``): up to ``page_size`` (or ``limit``) evaluated items.
 
         A page can be empty while ``cursor`` is set (a filter removed every item read).
         """
@@ -1771,7 +1771,7 @@ class Query[T](_Reader[T]):
         With ``as_model=True`` (model queries), each item is an instance of the model that holds
         the attributes read (and the keys, always read), so its properties and methods work:
         the fields left out take what a missing attribute reads as (``None``, an empty set,
-        their default), and required ones stay unset (reading them raises ``AttributeError``).
+        their default), and required ones, and those whose default is made from other fields, stay unset (reading them raises ``AttributeError``).
         Such an instance is bound but not loaded: ``update()``, ``delete()`` and ``refresh()``
         work by the key it was read with (``update()`` and ``refresh()`` leave it complete),
         while ``create()``, ``put()``, ``save()``, upserts and ``copy()`` refuse it, since they

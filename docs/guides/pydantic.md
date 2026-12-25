@@ -38,7 +38,7 @@ with pyright, pyrefly, ty and mypy, but pydantic's mypy plugin refuses it). Pyda
 persistence. Everything else works the same: repositories, transactions, unique values,
 optimistic locking, hooks, single-table design (`entity=`), indexes. The class is still a pydantic
 model: `model_dump()`, JSON schema and FastAPI request and response models work as usual, and
-`==` compares values, so an instance read from DynamoDB equals a new one with the same values.
+`==` compares values, so an instance read from DynamoDB equals a new one with the same values (derived fields, which a write fills in, included).
 Stored items are read like those of native models: a missing attribute reads as `None` in an
 `X | None` field and as an empty set in a set field, which is how dynamoxy stores them, and as
 the field's default in other fields (see [modeling](modeling.md#fields-and-codecs)).

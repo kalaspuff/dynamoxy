@@ -998,7 +998,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     that are not fields (``by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(...)``;
     pydantic's mypy plugin refuses them unannotated).
     Instances compare like any pydantic model: an instance read from DynamoDB equals a new one
-    with the same values. Like native models, ``Model.create(client, ...)``,
+    with the same values (derived fields, which a write fills in, included). Like native models, ``Model.create(client, ...)``,
     ``Model.get(client, ...)``, ``Model.get_or_raise(client, ...)``, ``Model.exists(client, ...)``,
     ``Model.batch_get(client, keys)``, ``Model.query(client, ...)`` and ``Model.scan(client)``
     create and read items, and
