@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import enum
+import functools
 import json
 import operator
 import sys
@@ -138,9 +139,15 @@ class Codec[T]:
         """Converts a stored value back.
 
         Raises:
-            ValueError: The stored value is of another type, or the type cannot hold it exactly.
+            ValueError: The stored value is of another type, or an ``int`` or ``date`` cannot hold it exactly
+                (``float``, ``datetime`` and ``timedelta`` round what is finer than they are).
         """
         return value
+
+    @property
+    def by_model(self) -> bool:
+        """Whether a pydantic ``RootModel`` validates the values."""
+        return False
 
     def element(self) -> Codec[Any] | None:
         """The codec of collection elements (lists and sets), if any."""
@@ -823,7 +830,7 @@ class AnyCodec(Codec[Any]):
 
     Args:
         allowed: The types a value may have (a union such as ``int | str``; any when empty). A
-            number reads back as the first of them that holds it exactly (``float`` last).
+            number reads back as the first of ``int``, ``Decimal`` and ``float`` that is among them and holds it.
         numbers: ``"decimal"`` or ``"float"``: how numbers that are not whole read back in values
             of any type (``allowed`` empty).
 
@@ -905,19 +912,24 @@ class AnyCodec(Codec[Any]):
         return " | ".join(kind.__name__ for kind in self.allowed) if self.allowed else "Any"
 
 
-def _json_numbers(value: Any) -> Any:
+def _json_numbers(value: Any, *, strict: bool = False) -> Any:
     """A stored value with its numbers as JSON reads them: whole ones as ``int``, others as ``float``.
 
     Lists, maps and sets are converted element by element; the conversion of stored values gives
     whole numbers as ``int`` already, and ``Decimal`` for the others.
+
+    Raises:
+        ValueError: ``strict``, and the value holds a set or binary data, which JSON cannot.
     """
     kind = value.__class__
     if kind is Decimal:
         return int(value) if value == value.to_integral_value() else float(value)
     if kind is list:
-        return [_json_numbers(element) for element in value]
+        return [_json_numbers(element, strict=strict) for element in value]
     if kind is dict:
-        return {key: _json_numbers(element) for key, element in value.items()}
+        return {key: _json_numbers(element, strict=strict) for key, element in value.items()}
+    if strict and isinstance(value, (set, frozenset, bytes, bytearray, memoryview)):
+        raise _type_error("JsonValue", value)
     if kind is set:
         return {_json_numbers(element) for element in value}
     return value
@@ -946,6 +958,15 @@ class JsonValueCodec(AnyCodec):
     @override
     def validate(self, value: Any) -> Any:
         return _json_value(value, "")
+
+    @override
+    def decode(self, value: Any) -> Any:
+        """The stored value as JSON gives it.
+
+        Raises:
+            ValueError: It holds a set or binary data, which another writer stored: no JSON value.
+        """
+        return _json_numbers(value, strict=True)
 
     @override
     def describe(self) -> str:
@@ -1084,6 +1105,11 @@ class OptionalCodec[T](Codec[T | None]):
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """The inner codec's type."""
         return self.inner.dynamo_type
+
+    @property
+    @override
+    def by_model(self) -> bool:
+        return self.inner.by_model
 
     @override
     def validate(self, value: Any) -> T | None:
@@ -1442,7 +1468,13 @@ class DocumentCodec(Codec[Any]):
 
     @override
     def member(self, key: str) -> Codec[Any] | None:
-        field = self._schema().fields.get(key)
+        schema = self._schema()
+        field = schema.attributes.get(key)
+        if field is None and (named := schema.fields.get(key)) is not None:
+            raise ValueError(
+                f"{self.model.__name__}.{key} is stored as {named.attribute!r}, and a path names what is stored: "
+                f"write [{named.attribute!r}]"
+            )
         return field.codec if field is not None else None
 
     @override
@@ -1461,10 +1493,22 @@ class RootModelCodec(Codec[Any]):
         self.model = model
         self.inner = inner
 
+    @functools.cached_property
+    def rules(self) -> Any:
+        """What pydantic checks of the elements or members of the root value (``None``: unknown)."""
+        from dynamoxy._pydantic import root_rules
+
+        return root_rules(self.model)
+
     @property
     def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """The type of the root value."""
         return self.inner.dynamo_type
+
+    @property
+    @override
+    def by_model(self) -> bool:
+        return True
 
     def _model(self, value: Any) -> Any:
         from pydantic import ValidationError as PydanticValidationError
@@ -1525,6 +1569,19 @@ class RootModelCodec(Codec[Any]):
     @override
     def key_type(self) -> str | None:
         return self.inner.key_type()
+
+
+def root_as_given(codec: Any, value: Any) -> set[Any]:
+    """The elements of ``value``, given for a set that a ``RootModel`` holds, encoded without the model's validators.
+
+    None of those of an instance of the model, which has only what they returned.
+    """
+    while isinstance(codec, (OptionalCodec, RootModelCodec)):
+        codec = codec.inner
+    try:
+        return codec.encode(codec.validate(value)) or set()
+    except (ValueError, ValidationError):
+        return set()
 
 
 def _is_root_model(annotation: type[Any]) -> bool:

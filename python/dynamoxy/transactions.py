@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
     from dynamoxy.repository import Repository, _Basis, _View, _WritePlan
+    from dynamoxy.schema import _Left
 
 __all__ = ["Get", "Transaction", "transact_get"]
 
@@ -310,9 +311,15 @@ class Transaction:
         """
         resolved = model or _model_of(target, ())
         repository = self._repository(resolved, target)
+        return self._delete(repository, target, condition, repository._leaves(target))
+
+    def _delete(
+        self, repository: Repository[Any], target: Any, condition: Condition | None, left: _Left | None
+    ) -> Self:
+        """Adds a delete. ``left``: what the instance held as it was called (:meth:`Repository._leaves`)."""
         return self._add(
-            f"delete {resolved.__name__}",
-            lambda: repository._plan_delete(target, condition, hooked=self._hooked, view=self._view),
+            f"delete {repository.model_class.__name__}",
+            lambda: repository._plan_delete(target, condition, hooked=self._hooked, view=self._view, left=left),
         )
 
     def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:
@@ -433,6 +440,7 @@ class Transaction:
                 if self.token is None or not self._applied_before(error, owners):
                     if self.token is not None and self._outdated(error, owners):
                         self.client._used_up.used_up(self.token, sent)
+                    _undo_hooks(plans)
                     self._explain(error, owners)
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
@@ -463,8 +471,9 @@ class Transaction:
                 except BaseException:
                     self._keep_pending(plans)
                     raise
-            except DynamoxyError:
-                raise  # an answer: nothing was applied
+            except DynamoxyError:  # an answer: nothing was applied
+                _undo_hooks(plans)
+                raise
             except BaseException:
                 # Cut once the request may have been sent (cancelled): each instance keeps its
                 # write pending, which its next write settles (ADR 0046).
@@ -538,9 +547,20 @@ class Transaction:
 
     async def _plan(self) -> tuple[list[dict[str, Any]], list[tuple[int, _WritePlan | None, Any]], list[_WritePlan]]:
         """Plans every step (running ``before_*`` hooks): the operations, their owners and the plans."""
+        plans: list[_WritePlan] = []
+        try:
+            operations, owners = await self._plan_steps(plans)
+        except BaseException:
+            _undo_hooks(plans)
+            raise
+        return operations, owners, plans
+
+    async def _plan_steps(
+        self, plans: list[_WritePlan]
+    ) -> tuple[list[dict[str, Any]], list[tuple[int, _WritePlan | None, Any]]]:
+        """:meth:`_plan`, which adds to ``plans`` as it goes."""
         operations: list[dict[str, Any]] = []
         owners: list[tuple[int, _WritePlan | None, Any]] = []  # per operation: (step, plan, explain)
-        plans: list[_WritePlan] = []
         if len(self._steps) > _MAX_STEPS:  # before the hooks, and the reads that deletes and updates make
             raise validation_error(
                 f"the transaction has {len(self._steps)} steps, each of at least one operation; "
@@ -579,7 +599,7 @@ class Transaction:
                 f"the transaction has {len(operations)} operations (guard items of unique attributes included); "
                 f"DynamoDB allows {MAX_OPERATIONS}"
             )
-        return operations, owners, plans
+        return operations, owners
 
     async def _settle(self, error: DynamoxyError, plans: list[_WritePlan]) -> None:
         """Returns when an item the transaction writes holds its write id: the transaction was applied.
@@ -864,6 +884,12 @@ class Transaction:
     ) -> None:
         if exc_type is None:
             await self.commit()
+
+
+def _undo_hooks(plans: list[_WritePlan]) -> None:
+    """The transaction was not made: its puts leave nothing of their ``before_save`` hooks in the instances."""
+    for plan in plans:
+        plan.undo_hooks()
 
 
 def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type[Any]:

@@ -23,13 +23,13 @@ need escaping. :class:`ExpressionBuilder` compiles everything for one request.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, cast, overload, override
 
-from dynamoxy._utils import negated
+from dynamoxy._utils import MISSING, negated
 from dynamoxy.errors import ValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from datetime import timedelta
     from decimal import Decimal
 
@@ -264,6 +264,17 @@ class Value(Operand):
         return f"Value({self.value!r})"
 
 
+class ModelValue(Value):
+    """A value that a pydantic ``RootModel`` has validated: its validators must not run on it again."""
+
+    __slots__ = ()
+
+
+def encoded_value(encoder: object, encoded: Any) -> Value:
+    """The operand of a value that ``encoder`` has validated and encoded."""
+    return (ModelValue if getattr(encoder, "by_model", False) else Value)(encoded)
+
+
 class Size(Operand, Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """``size(path)``."""
 
@@ -331,6 +342,15 @@ class IfNotExists(Operand):
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"if_not_exists({builder.path(self.path)}, {self.default.compile(builder)})"
 
+    # What is added to the attribute's value, or to the default, is checked as ``path + n`` checks it.
+    @override
+    def __add__(self, other: Any) -> Operand:
+        return Arithmetic(self, "+", self.path._value(other))
+
+    @override
+    def __sub__(self, other: Any) -> Operand:
+        return Arithmetic(self, "-", self.path._value(other))
+
 
 class ListAppend(Operand):
     """``list_append(a, b)`` (``SET`` values only)."""
@@ -358,6 +378,26 @@ def stored_literals(operand: Operand | None) -> list[tuple[Any, bool]]:
         parts = stored_literals(operand.first) + stored_literals(operand.second)
         return [(value, True) for value, _ in parts if value != []]
     return []
+
+
+def with_literals(operand: Operand | None, change: Callable[[Any], Any], *, parts: bool) -> Operand | None:
+    """``operand`` with the values that :func:`stored_literals` gives replaced by what ``change`` makes of them.
+
+    ``parts``: they are parts of a list or set, whose elements a model has validated if it validated the part.
+    """
+    if parts and isinstance(operand, ModelValue):
+        return operand
+    if isinstance(operand, Value):
+        value = change(operand.value)
+        return operand if value is operand.value or value is MISSING else Value(value)
+    if isinstance(operand, IfNotExists):
+        return IfNotExists(operand.path, cast("Operand", with_literals(operand.default, change, parts=parts)))
+    if isinstance(operand, ListAppend):
+        first, second = (
+            cast("Operand", with_literals(one, change, parts=parts)) for one in (operand.first, operand.second)
+        )
+        return ListAppend(first, second)
+    return operand
 
 
 def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:
@@ -480,10 +520,30 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         return hash(self._elements)
 
     def _value(self, value: Any) -> Operand:
+        """``value`` validated and encoded as the codec of the path stores it.
+
+        ``None`` is DynamoDB's ``NULL`` in conditions, whatever the codec (see :meth:`_stored`).
+        """
+        encoder = self._encoder
+        if encoder is None or value is None or isinstance(value, (Operand, Condition)):
+            return _operand(value, None)
+        validate = getattr(encoder, "validate", None)  # not in the protocol: a codec may only encode
         try:
-            return _operand(value, self._encoder)
-        except ValidationError as error:
+            return encoded_value(encoder, encoder.encode(validate(value) if validate is not None else value))
+        except (ValueError, ValidationError) as error:
+            if isinstance(error, ValidationError) and error.errors:
+                raise  # it names the field of a nested document
             raise self._refused(value, error) from None
+
+    def _stored(self, value: Any) -> Operand:
+        """:meth:`_value` of a value that an update stores: ``None`` only where it reads back."""
+        decode = getattr(self._encoder, "decode", None)
+        if value is None and decode is not None:
+            try:
+                decode(None)
+            except (ValueError, TypeError, ArithmeticError):
+                raise self._refused(value, ValueError("must not be None: use remove()")) from None
+        return self._value(value)
 
     def _refused(self, value: Any, error: Exception) -> Exception:
         """``error`` of encoding ``value`` for this path, with the name of the model field it is in."""
@@ -503,7 +563,10 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def _amount(self, amount: Any, *, negate: bool) -> Operand:
         """The value ``increment()`` (``negate=False``) or ``decrement()`` adds."""
-        return Value(negated(amount) if negate else amount)
+        operand = self._value(amount)
+        if not isinstance(operand, Value):
+            raise TypeError(f"{self.shown()}: increment() and decrement() take a number, not {type(amount).__name__}")
+        return Value(negated(operand.value) if negate else operand.value)
 
     def __add__(self, other: Any) -> Operand:
         return Arithmetic(self, "+", self._value(other))
@@ -618,12 +681,8 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element."""
-        encoder = self._encoder.element() if self._encoder is not None else None
-        try:
-            operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
-        except ValidationError as error:
-            raise self._refused(value, error) from None
-        return Function("contains", self, operand)
+        element = self._encoder.element() if self._encoder is not None else None
+        return Function("contains", self, Path(*self._elements, encoder=element, field=self._field)._value(value))
 
     def exists(self) -> Condition[_O]:
         """``attribute_exists(path)``."""
@@ -654,7 +713,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         empty sets are not stored (as ``put()`` and ``save()`` do), never stored as DynamoDB's
         ``NULL``, and a missing attribute reads back as them.
         """
-        operand = self._value(value)
+        operand = self._stored(value)
         if self._stores_nothing(operand):
             return UpdateAction("REMOVE", self, None)
         return UpdateAction("SET", self, operand)
@@ -667,11 +726,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def set_if_not_exists(self, value: _T) -> UpdateAction[_O]: ...
     def set_if_not_exists(self, value: Any) -> UpdateAction:
         """``SET path = if_not_exists(path, value)``: set only when missing."""
-        operand = self._value(value)
-        if self._stores_nothing(operand):
-            what = "None" if value is None else "an empty set"
-            raise ValueError(f"{self.shown()}.set_if_not_exists() of {what} would store nothing: give a value")
-        return UpdateAction("SET", self, IfNotExists(self, operand))
+        return UpdateAction("SET", self, self._or(value, "set_if_not_exists"))
 
     @overload
     def if_not_exists(self: Path[Decimal, _O] | Path[Decimal | None, _O], default: Decimal | int) -> Operand: ...
@@ -679,7 +734,19 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def if_not_exists(self, default: _T) -> Operand: ...
     def if_not_exists(self, default: Any) -> Operand:
         """``if_not_exists(path, default)`` as a value (``User.n.set(User.n.if_not_exists(0) + 1)``)."""
-        return IfNotExists(self, self._value(default))
+        return self._or(default, "if_not_exists")
+
+    def _or(self, default: Any, method: str) -> IfNotExists:
+        """``if_not_exists(path, default)``, for ``method``.
+
+        Raises:
+            ValueError: ``default`` is stored as no attribute.
+        """
+        operand = self._stored(default)
+        if self._stores_nothing(operand):
+            what = "None" if default is None else "an empty set"
+            raise ValueError(f"{self.shown()}.{method}() of {what} would store nothing: give a value")
+        return IfNotExists(self, operand)
 
     @overload
     def add(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int) -> UpdateAction[_O]: ...
@@ -711,7 +778,12 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def delete(self, values: _T) -> UpdateAction[_O]:
         """``DELETE path values``: removes elements from a set."""
-        return UpdateAction("DELETE", self, self._value(values))
+        operand = self._value(values)
+        if isinstance(operand, ModelValue) and operand.value:  # as given too: another tool may have stored them so
+            from dynamoxy.codecs import root_as_given
+
+            operand = ModelValue({*operand.value, *root_as_given(self.encoder, values)})
+        return UpdateAction("DELETE", self, operand)
 
     def discard(self, values: _T) -> UpdateAction[_O]:
         """Alias of :meth:`delete` (set semantics: missing elements are ignored)."""
@@ -756,7 +828,8 @@ def F(name: str, *elements: str | int) -> Path[Any]:  # noqa: N802 - mirrors com
     """An untyped path: ``F("address", "city")`` or ``F("address")["city"]``.
 
     Values compared with untyped paths are stored as given (they must be DynamoDB-compatible:
-    str, int, float, Decimal, bytes, bool, None, list, dict or set).
+    str, int, float, Decimal, bytes, bool, None, list, dict or set). An ``update()`` of a model refuses those
+    that its field would not read back.
     """
     return Path(name, *elements)
 

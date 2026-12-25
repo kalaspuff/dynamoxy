@@ -82,9 +82,11 @@ Which model a record is:
   that was not given), are the model's without an entity type, at most one per table, and are
   skipped when there is none.
 - A record without images (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream, an `INSERT`
-  in an `OLD_IMAGE` stream) is the model's whose key it fits: key attributes and types, and the
-  prefixes of key templates (`CUSTOMER#{customer_id}` with `PROFILE` against `ORDER#{order_id}`).
-  A key that fits several models raises `StreamRecordError`.
+  in an `OLD_IMAGE` stream) is the model's that could have written its key: key attributes and types, and key
+  templates, whose values hold no separator (`ORDER#5#LINE#1` is not of `ORDER#{order_id}` when another model
+  of the table has `ORDER#{order_id}#LINE#{line}`; the record is skipped if that model was not given). A key that no
+  model of the table could have rendered, as of older items, is compared with the prefixes of the templates.
+  A key that fits several of the models given raises `StreamRecordError`.
 
 | Stream view type | `new` | `old` |
 | --- | --- | --- |
@@ -146,6 +148,7 @@ async def count(order: Order) -> None:
         marker = [reason.code for reason in error.cancellation_reasons if reason.step == 0]
         if marker != ["ConditionalCheckFailed"]:
             raise  # a conflict or throttling, or the customer's update: not counted yet, so try again
+        # else counted already, or the order is deleted: such orders are not counted
 
 
 def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:

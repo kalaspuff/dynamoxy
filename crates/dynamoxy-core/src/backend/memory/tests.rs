@@ -2195,6 +2195,12 @@ async fn fault_handles_count_calls_and_faults_are_checked() {
     assert!(error.to_string().contains("unknown operation \"GetItems\""), "{error}");
     let never = Fault { times: Some(0), ..Fault::new(throttling.clone()) };
     assert!(backend.inject_fault(never).unwrap_err().to_string().contains("at least 1"));
+    // So are faults that no call can meet.
+    let single = Fault { operation: Some("GetItem".into()), ..Fault::new(FaultKind::Unprocessed) };
+    assert!(backend.inject_fault(single).unwrap_err().to_string().contains("only BatchGetItem and BatchWriteItem"));
+    let tables =
+        Fault { operation: Some("ListTables".into()), table: Some("items".into()), ..Fault::new(throttling.clone()) };
+    assert!(backend.inject_fault(tables).unwrap_err().to_string().contains("names no table"));
     assert!(backend.pending_faults().is_empty());
 
     // `after` lets matching calls through, then `times` calls fail; other operations are not counted.

@@ -47,7 +47,7 @@ from pydantic import (
 )
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
-from pydantic_core import PydanticUndefined, SchemaValidator
+from pydantic_core import PydanticUndefined, SchemaError, SchemaValidator
 
 from dynamoxy._ambiguity import UNREAD
 from dynamoxy._declarations import check_pydantic_markers
@@ -141,6 +141,16 @@ class PydanticAdapter:
             return self.model.model_validate(values)
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
+
+    @functools.cached_property
+    def gives_private(self) -> bool:
+        """Whether an instance's private attributes may hold more than their defaults once it is made."""
+        model = self.model
+        return (
+            model.model_post_init not in (BaseModel.model_post_init, init_private_attributes)
+            or bool(model.__pydantic_custom_init__)
+            or bool(model.__pydantic_decorators__.model_validators)
+        )
 
     @functools.cached_property
     def validates_whole(self) -> bool:
@@ -758,12 +768,23 @@ class _FieldValidator:
     lacks (``info.data`` is ``None``), and so are model validators. Built on first use.
     """
 
-    __slots__ = ("_validate", "model", "name")
+    __slots__ = ("_rules", "_validate", "model", "name")
 
     def __init__(self, model: type[BaseModel], name: str) -> None:
         self.model = model
         self.name = name
         self._validate: Any = None
+        self._rules: dict[bool, _Rules | None] = {}
+
+    def rules(self, *, nested: bool) -> _Rules | None:
+        """The rules of the field's schema, to follow to those of what its value holds (``None``: unknown).
+
+        ``nested``: the model is one of a nested document, whose own validators run when the item is read. Those that
+        run before the fields may correct what a field refuses, so nothing is known then.
+        """
+        if nested not in self._rules:
+            self._rules[nested] = _field_rules(self.model, self.name, nested=nested)
+        return self._rules[nested]
 
     def __call__(self, value: Any) -> Any:
         validate = self._validate
@@ -776,15 +797,7 @@ class _FieldValidator:
         try:
             return validate(value)
         except PydanticValidationError as error:
-            # Without the input, which pydantic's messages quote (values may be personal data).
-            # Map keys left out too (see _location).
-            annotation = self.model.model_fields[self.name].annotation
-            raise ValueError(
-                "; ".join(
-                    f"{_location(annotation, problem['loc'])}: {problem['msg']}" if problem["loc"] else problem["msg"]
-                    for problem in error.errors(include_url=False)
-                )
-            ) from None
+            raise ValueError(_problems(error, self.model.model_fields[self.name].annotation)) from None
 
     def limits(self) -> Constraints:
         """The constraints that pydantic checks of every value of the field, where they are all that it does.
@@ -810,6 +823,18 @@ class _FieldValidator:
         if "pattern" in given:
             given["pattern"] = UNREAD
         return Constraints(**given)
+
+
+def _problems(error: PydanticValidationError, annotation: Any) -> str:
+    """What pydantic refused of a value of ``annotation``.
+
+    Without the input, which pydantic's messages quote (values may be personal data), and without
+    map keys (see :func:`_location`).
+    """
+    return "; ".join(
+        f"{_location(annotation, problem['loc'])}: {problem['msg']}" if problem["loc"] else problem["msg"]
+        for problem in error.errors(include_url=False)
+    )
 
 
 _LIMITS = frozenset({"min_length", "max_length", "pattern", "ge", "gt", "le", "lt"})
@@ -862,6 +887,178 @@ def _field_validation(model: type[BaseModel], name: str) -> Any:
     if definitions:
         schema = {"type": "definitions", "schema": schema, "definitions": definitions}
     return SchemaValidator(cast("CoreSchema", schema), node.get("config")).validate_python
+
+
+class _Rules:
+    """What pydantic checks of a value inside a field: an element of a list or set, or a member of a map.
+
+    Updates write such values by their path, without the value that holds them. Each step to one gives rules of its own
+    (:meth:`inside`), kept with those it was made from, and the validator of a schema is built on first use.
+    """
+
+    __slots__ = ("_annotation", "_config", "_definitions", "_inside", "_keys", "_nested", "_node", "_validate")
+
+    def __init__(self, node: Any, config: Any, definitions: list[Any], annotation: Any, *, nested: bool) -> None:
+        self._node = node
+        self._config = config
+        self._definitions = definitions
+        self._annotation = annotation
+        self._nested = nested
+        self._validate: Any = None
+        self._keys: _Rules | None = None  # those of the keys, of a map
+        #: By the name of a field of a TypedDict; None: whatever else it holds. Filled on first use.
+        self._inside: dict[str | None, _Rules | None] | None = None
+
+    def inside(self, step: str | int) -> _Rules | None:
+        """The rules of what ``step`` leads to (``None``: unknown, so that nothing can be said of it).
+
+        Raises:
+            ValueError: It is the key of a map that refuses it.
+        """
+        inside = self._inside
+        if inside is None:
+            try:
+                inside = self._inside = self._follow()
+            except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+                inside = self._inside = {}
+        if isinstance(step, int):
+            return inside.get(None) if self._keys is None else None
+        if self._keys is None:
+            return inside.get(step)
+        self._keys(step)
+        return inside.get(None)
+
+    def _follow(self) -> dict[str | None, _Rules | None]:
+        node = _container(self._node, self._definitions, self._config)
+        if node is None:
+            return {}
+        kind = node["type"]
+        if kind == "typed-dict":
+            config = node.get("config") or self._config
+            return {
+                name: self._of(field["schema"], None, config)
+                for name, field in node["fields"].items()
+                if field.get("validation_alias") is None
+            }
+        if kind == "dict":
+            self._keys = self._of(node.get("keys_schema") or {"type": "any"}, str)
+            return {None: self._of(node.get("values_schema") or {"type": "any"}, _held(self._annotation))}
+        if kind not in ("list", "set", "frozenset", "tuple"):
+            return {}
+        schema: Any = node.get("items_schema") or {"type": "any"}
+        if kind == "tuple":
+            if len(schema) != 1 or node.get("variadic_item_index") != 0:
+                return {}
+            schema = schema[0]
+        return {None: self._of(schema, _held(self._annotation))}
+
+    def _of(self, node: Any, annotation: Any, config: Any = None) -> _Rules:
+        return _Rules(node, config or self._config, self._definitions, annotation, nested=self._nested)
+
+    def __call__(self, value: Any) -> Any:
+        """``value`` as the validators return it.
+
+        Raises:
+            ValueError: They refuse it.
+        """
+        if self._validate is None:
+            self._validate = self._build() or _unchanged
+        try:
+            return self._validate(value)
+        except PydanticValidationError as error:
+            raise ValueError(_problems(error, self._annotation)) from None
+
+    def _build(self) -> Any:
+        """``validate_python`` of the schema, or ``None`` when a value alone cannot be judged."""
+        node = self._node
+        while isinstance(node, dict):
+            if node.get("on_error", "raise") != "raise":
+                return None  # a value it refuses is left out, or replaced
+            node = node.get("schema")
+        if self._nested and (_takes_info(self._node) or _takes_info(self._definitions)):
+            return None  # it runs when the item is read, with the other fields
+        try:
+            schema = _without_info_validators(self._node)
+            if self._definitions:
+                schema = {"type": "definitions", "schema": schema, "definitions": self._definitions}
+            return SchemaValidator(cast("CoreSchema", schema), self._config).validate_python
+        except (_InfoValidatorError, SchemaError, KeyError, TypeError, AttributeError):
+            return None
+
+
+def _container(node: Any, definitions: list[Any], config: Any = None) -> Any:
+    """The core schema of a list, set or map, without what surrounds it.
+
+    ``None`` when a validator runs before it, which may correct what an element's schema refuses.
+    """
+    while True:
+        kind = node["type"]
+        if node.get("on_error", "raise") != "raise":
+            return None
+        if kind in ("function-before", "function-wrap"):
+            # Pydantic's own only convert the container (a Sequence).
+            if not (getattr(node["function"]["function"], "__module__", None) or "").startswith("pydantic."):
+                return None
+            node = node["schema"]
+        elif kind in ("nullable", "default", "function-after"):
+            node = node["schema"]
+        elif kind == "json-or-python":
+            node = node["python_schema"]
+        elif kind == "lax-or-strict":
+            if node.get("strict", (config or {}).get("strict")):
+                return None  # a strict Mapping of pydantic 2.11.0 takes any
+            node = node["lax_schema"]
+        elif kind == "chain":
+            if any(step["type"] != "is-instance" for step in node["steps"][:-1]):
+                return None
+            node = node["steps"][-1]
+        elif kind == "definitions":
+            definitions.extend(entry for entry in node["definitions"] if entry not in definitions)
+            node = node["schema"]
+        elif kind == "definition-ref":
+            reference = node["schema_ref"]
+            node = next(entry for entry in definitions if entry.get("ref") == reference)
+        else:
+            return node
+
+
+def _held(annotation: Any) -> Any:
+    """The annotation of what a list, set or map of ``annotation`` holds (``None``: unknown)."""
+    arguments = [entry for entry in typing.get_args(_unwrapped(annotation)) if entry is not Ellipsis]
+    return arguments[-1] if arguments else None
+
+
+def _field_rules(model: type[BaseModel], name: str, *, nested: bool) -> _Rules | None:
+    try:
+        node, fields, definitions = _model_node(model)
+        if nested and _corrects(model.__pydantic_core_schema__, definitions):
+            return None
+        schema = fields["fields"][name]["schema"]
+    except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+        return None
+    return _Rules(schema, node.get("config"), definitions, model.model_fields[name].annotation, nested=nested)
+
+
+def root_rules(model: type[BaseModel]) -> _Rules | None:
+    """The rules of what a ``RootModel`` holds (``None``: unknown)."""
+    definitions: list[Any] = []
+    try:
+        if _corrects(model.__pydantic_core_schema__, definitions):
+            return None
+        node = _container(model.__pydantic_core_schema__, definitions)
+        return _Rules(
+            node["schema"], node.get("config"), definitions, model.model_fields["root"].annotation, nested=True
+        )
+    except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+        return None
+
+
+def _corrects(node: Any, definitions: list[Any]) -> bool:
+    """Whether a model has validators that run before its fields', or an ``__init__`` of its own."""
+    model = _container(node, definitions)
+    if model is None or model["type"] != "model" or model.get("custom_init"):
+        return True
+    return not model.get("root_model") and _container(model["schema"], definitions) is None
 
 
 def part_validator(model: type[BaseModel]) -> SchemaValidator:
@@ -998,7 +1195,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     that are not fields (``by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(...)``;
     pydantic's mypy plugin refuses them unannotated).
     Instances compare like any pydantic model: an instance read from DynamoDB equals a new one
-    with the same values. Like native models, ``Model.create(client, ...)``,
+    with the same values (derived fields, which a write fills in, included). Like native models,
+    ``Model.create(client, ...)``,
     ``Model.get(client, ...)``, ``Model.get_or_raise(client, ...)``, ``Model.exists(client, ...)``,
     ``Model.batch_get(client, keys)``, ``Model.query(client, ...)`` and ``Model.scan(client)``
     create and read items, and

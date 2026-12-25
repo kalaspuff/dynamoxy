@@ -32,7 +32,9 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`. A PATCH body or
    form: `users.patch(key, body.model_dump(exclude_unset=True), fields=[User.name, ...])`, never
    `setattr()`/`getattr()` over request names (`upsert=`/`token=` raise `TypeError` for models with `before_save` hooks or
-   rules of the whole item, whose patches are a `save()` of the item as read). Only what changed on a loaded instance:
+   rules of the whole item, whose patches are a `save()` of the item as read). A `before_save` hook only changes its instance: it may run
+   twice in one call, so messages are sent in `after_save`. After a cut `update()`, a `save()` may refuse an attribute that is no field and that an
+   `after_load` hook sets too (`ConditionalCheckFailedError`): `refresh()`, assign it again, repeat. Only what changed on a loaded instance:
    `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update). An `update()` leaves what was assigned to other
    fields unsaved in the instance (`save()` stores it), and refuses to `add()` to a value that was assigned and not saved.
 5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,
@@ -50,7 +52,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `.on_decode_error(handler)` (`batch_get(keys, on_decode_error=handler)`).
 7. **Invariants** (6-8): `field(unique=True)`, `version()` for concurrent edits, `condition=` for
    business rules, `client.transaction()` for multi-item changes. After making a field with stored
-   items unique, run `verify_unique()` and `repair_unique()`. Delete many items of a model with unique fields with
+   items unique, run `repair_unique(skip_duplicates=True)`, resolve the `duplicates` of `verify_unique()`, then run `repair_unique()`. Delete many items of a model with unique fields with
    `delete_many()` (guard items included; `ItemsNotDeletedError.failed` says what is left), never one by one or raw. Backfills and migrations of stored
    items (12): `repository.rewrite(transform, on_decode_error=..., on_progress=...)`, never a scan
    loop that saves (on a model without a version it loses updates and brings deleted items back).
@@ -64,7 +66,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `after_*` hook of it failed, so never make it again (500). Other errors
    are a 503 when `.retryable`. A request that may be retried (web handlers, queue consumers) creates a record
    keyed by its idempotency key in the transaction of its writes, and answers a repeat from it (12);
-   `token=` does that for 10 minutes only, and its `IdempotentParameterMismatchError` does not say whether the
+   `token=` does that for 10 minutes only (one token for each request, made outside the code that retries; a new one for each attempt counts twice), and its `IdempotentParameterMismatchError` does not say whether the
    write was made or refused. Bound its calls with `dynamoxy.deadline()`.
    `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or

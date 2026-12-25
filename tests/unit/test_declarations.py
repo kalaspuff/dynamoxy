@@ -227,6 +227,13 @@ def test_constraints_that_nothing_checks_are_refused(annotation: Any, option: di
         native(annotation, field(**option))
 
 
+@pytest.mark.parametrize("name", ["min_length", "max_length"])
+def test_lengths_must_be_counts(name: str) -> None:
+    for value, error in ((1.5, TypeError), (True, TypeError), ("3", TypeError), (-1, ValueError)):
+        with pytest.raises(error, match=rf"Native\.x: {name} must be "):
+            native(str, field(**{name: value}))  # type: ignore[arg-type]
+
+
 def test_constraints_that_are_checked_are_accepted() -> None:
     for annotation in (str, Color, Any, Annotated[str, UseCodec(StrCodec())]):
         native(annotation, field(min_length=1, max_length=3, pattern="red"))

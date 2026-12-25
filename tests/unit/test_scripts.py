@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import fnmatch
 import importlib
 import importlib.util
 import json
@@ -21,6 +23,7 @@ from types import ModuleType
 import pytest
 
 import dynamoxy
+from dynamoxy.testing import memory_client
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 
@@ -332,6 +335,53 @@ def test_probe_backends_runs_on_the_memory_backend(
     assert probe.main(["compare", str(out), str(out)]) == 0
     assert "no differences" in capsys.readouterr().out
     assert '"dynamodb:ListTables"' in json.dumps(probe.iam_policy("123456789012"))
+
+
+def test_the_probe_asks_every_open_question_of_the_parity_documentation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(SCRIPTS)
+    probe = importlib.import_module("probe_backends")
+    text = (SCRIPTS.parent / "docs/parity/README.md").read_text(encoding="utf-8")
+    questions = text.partition("### Open questions\n")[2].partition("\n### ")[0]
+    bullets = questions.split("\n- ")[1:]
+    asked = [re.findall(rf"`((?:{'|'.join(probe.SCENARIOS)})\.[\w*]+)`", bullet) for bullet in bullets]
+    assert bullets, "remove this test when no question is open"
+    assert all(asked), "each open question names the facts that answer it"
+    patterns = {pattern for names in asked for pattern in names}
+    out = tmp_path / "probe-memory.json"
+    scenarios = sorted({pattern.partition(".")[0] for pattern in patterns})
+    assert probe.main(["run", "--target", "memory", "--only", *scenarios, "--out", str(out)]) == 0
+    facts = {f"{name}.{fact}" for name, held in json.loads(out.read_text())["facts"].items() for fact in held}
+    assert not [fact for fact in facts if fact.endswith("scenario_failed")]
+    for pattern in patterns:
+        assert fnmatch.filter(facts, pattern), f"no fact answers {pattern}"
+    # The scenarios of open questions alone: each of their facts belongs to one.
+    for fact in facts:
+        if fact.startswith(("partiql_open.", "restore_backups.")):
+            assert any(fnmatch.fnmatch(fact, pattern) for pattern in patterns), f"{fact} is on no list"
+
+
+def test_the_probe_deletes_the_backups_it_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(SCRIPTS)
+    probe = importlib.import_module("probe_backends")
+
+    async def check() -> None:
+        async with memory_client(logging=None) as client:
+            for name in ("dynamoxy-probe-1-a", "dynamoxy-probe-1-b", "others"):
+                table = client.table(name)
+                await table.create(partition_key=("pk", "S"))
+                await table.create_backup("nightly")
+            left = client.table("others")
+            await probe.delete_tables(client, probe.PREFIX)
+            assert sorted(await probe.delete_backups(client, probe.PREFIX)) == [
+                "dynamoxy-probe-1-a",
+                "dynamoxy-probe-1-b",
+            ]
+            assert len(await left.backups()) == 1, "a backup of another table is nobody's to delete"
+            assert await probe.delete_backups(client, probe.PREFIX) == []
+
+    asyncio.run(check())
 
 
 def _cliff_commit(message: str, group: str, pr_number: int | None) -> dict[str, object]:

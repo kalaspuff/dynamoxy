@@ -42,11 +42,11 @@ from dynamoxy.codecs import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from dynamoxy.schema import Constraints, FieldSpec, KeyTemplate
 
-__all__ = ["UNREAD", "Collision", "collision", "punctuation"]
+__all__ = ["UNREAD", "Collision", "collision", "punctuation", "renders"]
 
 #: A pattern that counts as any text, and keeps examples out of messages, which might not match the real one.
 UNREAD = "(?i)"
@@ -499,6 +499,12 @@ def _inner(codec: Codec[Any]) -> Codec[Any]:
 
 def _texts(codec: Codec[Any], spec: str, limits: Constraints, refused: str) -> _Language:
     """The texts that the values of a field have in a key: no fewer, and more only where that says it."""
+    texts = _known_texts(codec, spec, limits, refused)
+    return _unknown(refused) if texts is None else texts
+
+
+def _known_texts(codec: Codec[Any], spec: str, limits: Constraints, refused: str) -> _Language | None:
+    """:func:`_texts`, or ``None`` for a codec that this module does not know."""
     codec = _inner(codec)
     kind = type(codec)
     if isinstance(codec, EnumCodec) and kind is EnumCodec:
@@ -534,7 +540,7 @@ def _texts(codec: Codec[Any], spec: str, limits: Constraints, refused: str) -> _
         return _form("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
     if isinstance(codec, AnyCodec) and kind in (AnyCodec, JsonValueCodec):
         return _any_of(codec, refused)
-    return _unknown(refused)
+    return None
 
 
 def _any_of(codec: AnyCodec, refused: str) -> _Language:
@@ -784,3 +790,42 @@ def collision(template: KeyTemplate, fields: Mapping[str, FieldSpec]) -> Collisi
     except _TooLargeError:
         return Collision()
     return Collision() if len({name for name, spec in values.values() if (name, spec) not in known}) > 1 else None
+
+
+# ---- whether a template rendered a key ------------------------------------------------------
+
+
+def renders(template: KeyTemplate, fields: Mapping[str, FieldSpec]) -> Callable[[str], bool]:
+    """A function that tells whether ``template`` could have rendered a stored key from values that its fields take.
+
+    Unlike :meth:`KeyTemplate.fits`, it knows that a value holds no separator (but where the field allows it), that a
+    number is one, and so on. It never says no to a key of today's declaration: what is not known counts as any text.
+    """
+    parts: list[_Language] = []
+    placeholders = template.placeholders
+    try:
+        for number, literal in enumerate(template.literals):
+            parts.append(_words((literal,)))
+            if number < len(placeholders):
+                name, spec = placeholders[number]
+                field = fields[name]
+                refused = "".join(chars for chars, _ in field.separators)
+                texts = _known_texts(field.codec, spec, field.text_limits(), refused)
+                parts.append(_anything() if texts is None else texts)
+        whole = _joined(parts)
+    except _TooLargeError:
+        return template.fits
+
+    def rendered(key: str) -> bool:
+        if not key:
+            return whole.empty
+        reached: Iterable[int] = whole.first
+        at: set[int] = set()
+        for char in key:
+            at = {position for position in reached if char in whole.chars[position]}
+            if not at:
+                return False
+            reached = set().union(*(whole.follow[position] for position in at))
+        return not whole.last.isdisjoint(at)
+
+    return rendered

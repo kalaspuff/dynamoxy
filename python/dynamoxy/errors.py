@@ -304,11 +304,19 @@ class ItemNotFoundError(DynamoxyError):
         key: The key that was looked up.
     """
 
-    def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: type[Any] | None = None,
+        key: dict[str, Any] | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
         super().__init__(message)
         self.model = model
         self.key = key
         self.message: str | None = message
+        _copy_service_fields(self, cause)
 
 
 def condition_failed(
@@ -568,9 +576,9 @@ class ItemsNotDeletedError(DynamoxyError):
         failed: A :class:`FailedDelete` for each item that was not deleted, or may not have been
             (:class:`WriteOutcomeUnknownError`).
         deleted: How many items were deleted.
-        error: What stopped the call before every item was tried (throttling after the retries, a transport error, a
+        error: What stopped the call or its last request (throttling after the retries, a transport error, a
             missing permission), also the exception's ``__cause__`` unless an ``after_delete`` hook failed, whose error
-            is the cause then. ``None``: every item was tried, and each one's own error says why it stays.
+            is the cause then. ``None``: each item's own error says why it stays.
     """
 
     def __init__(

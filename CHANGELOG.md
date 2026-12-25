@@ -31,8 +31,49 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
     you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
     without your name before. The error names the fields. Set each with an `update()`, or `refresh()` the instance, change it again and repeat the `save()`.
     One such instance refuses its whole `batch_put()`, before anything is sent.
+  - After an answered `delete()`, only what you assigned since you called it is a change. An `update()` replaces the rest with the stored item. A `put()`, or a `save()`
+    without a `version()`, directly after the `delete()` stores the whole instance, as before.
+- **Two updates with the same actions and different tokens count twice** ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)). When the first `update(token=)` of an instance
+  was cut, the second one was answered as the first before, whatever its token was. Look for code that makes a token for each attempt instead of one for each request:
+
+  ```python
+  # Wrong: each attempt is an update of its own, and two of them can count.
+  for _ in range(3):
+      with contextlib.suppress(TimeoutError):
+          async with asyncio.timeout(1):
+              return await users.update(user, User.credits.add(10), token=str(uuid.uuid4()))
+
+  # Right: one token for the request, made before the first attempt. The caller's idempotency key is better still.
+  token = str(uuid.uuid4())
+  for _ in range(3):
+      with contextlib.suppress(TimeoutError):
+          async with asyncio.timeout(1):
+              return await users.update(user, User.credits.add(10), token=token)
+  ```
+
+  An update by key always counted twice in the first form.
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
+
+### Values refused that were stored or converted before
+
+What the guides promised, and the code did not keep. Each raises an error now, before any request unless it says otherwise:
+
+- `update()` of a path into a map, a list or a document (`User.limits["tries"].set(...)`, or untyped, `F("limits", "tries").set(...)`), and arithmetic on `if_not_exists()`, check the value as an `update()` of the whole field does
+  (`ValidationError`). `None` for a member that does not take it stored a `NULL` that no read could decode. A path that names a document's field by its Python name, where `attribute_name=`
+  stores it under another, is refused. So is, through an untyped path of a whole field, a `None`, an appended element or an added number that the field cannot read back
+  (`F("score").set(None)`, `F("names").append([5])`).
+- `update()` checks what it writes inside a field against pydantic's constraints and validators of the element, as a set of the whole field does ([#568](https://github.com/kalaspuff/dynamoxy/issues/568)):
+  with `scores: list[Annotated[int, Field(ge=0)]]`, `attr(Player.scores)[0].set(-1)` and `append([-1])` stored an item that no read could decode. A value that a validator changes is stored changed.
+- An upsert by key refuses a key value that holds a separator of a template that reads it, as `create()` and `save()` do ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **Reads of a `JsonValue` field** raise `ItemDecodeError` for a set or binary data that another writer stored. A `PydanticModel` turned them into a list and text, and the next `save()`
+  stored that. Declare the field `Any` to read them.
+- A model with `entity=FieldValue(...)` leaves the items of models that a `_type` names to them: `get()` returns `None` for one, and an `update()` by key raises `ItemDecodeError`. Scans, counts, `rewrite()` and
+  `delete_many()` of a model without an entity leave out the guard items of the other models' unique values, which they returned as items.
+- An unsealed cursor whose key values are of another type raises `InvalidCursorError`, and an empty key value in a read `ValidationError`.
+- **`streams.changes()` of records without images** (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream) gives a record to the model whose key templates could have rendered its key, and skips it when that model was not given:
+  with `ORDER#{order}` and `ORDER#{order}#LINE#{n}` in one table, a handler of orders got the removals of lines as removals of orders ([#563](https://github.com/kalaspuff/dynamoxy/issues/563)).
+- `field(min_length=1.5)`, and `inject_fault(unprocessed=True)` for an operation that is no batch, raise when they are called.
 
 ### Ambiguous key templates
 
@@ -104,6 +145,11 @@ under the old ones, which only scans return. Stop the writers while you move the
 
 ### Fixed
 
+- **A `unique` value that several items hold can be resolved when the guard item's owner is gone** ([#555](https://github.com/kalaspuff/dynamoxy/issues/555)): deleted by another tool or
+  Time to Live, or changed by another tool. Every write that would change one of these items raised `UniqueConstraintError`, and no repair helped.
+  `repair_unique(skip_duplicates=True)` deletes such a guard now, and `verify_unique()` lists it as `orphaned`, so an alert on `.orphaned` may see more than before.
+  [The guide's steps](docs/guides/constraints-and-concurrency.md#unique-values) start with that call. A guard whose `_owner` is no key of the table is repaired too:
+  one with a value of another type failed the whole repair, and one with more than the key was always `skipped`.
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
   ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
@@ -114,7 +160,6 @@ under the old ones, which only scans return. Stop the writers while you move the
   was lost. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. Where nothing tells which is newer, `save()` and `put()` are refused until a `refresh()`.
 - With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the
   item had been deleted and created again since the first attempt. The item is read back now.
-- An `update(token=)` after a cut `update(token=)` of the instance with the same actions and another token is an update of its own, and counts. It was answered as the cut one before.
 - An `update()` made again after it was cut counts once also when another task calls `refresh()` of the instance while it is made again and, with a `version()`, when another task's `update(token=)` is answered then.
   [What an instance cannot see](docs/guides/errors-and-retries.md#what-an-instance-cannot-see) lists the cases that are left.
 - A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` also after an `update()`, and when an earlier `put()` that was cut had stored the item: the item may hold another one.
@@ -138,7 +183,10 @@ under the old ones, which only scans return. Stop the writers while you move the
 - A `save()` or `put()` that finds an earlier write of its instance stored, which was cut, runs the `before_save` hooks on what it stores. They only ran on the instance, before that write was
   found: a field that a hook makes from another was stored as made from the older value (`name="Bob"` with `search="ada"`), and a value that a hook had only tidied or encrypted
   replaced the one that a cut `patch()` had stored. The hooks may so run twice in one call, as they do for a `patch()` that starts over; the second time they get an instance of
-  the item with the changes, not the caller's own.
+  the item with the changes, not the caller's own. An attribute that no field declares goes along; if an `after_load` hook makes another value of it from the item that a cut
+  `update()` or `patch()` left, the call is refused before anything is sent.
+- A `save()`, `put()`, `create()` or transaction that is refused or fails before anything is stored puts back what its `before_save` hooks changed in the instance. They ran on
+  their own results in the next call: a counter counted twice, and a value made from an older one replaced what a cut `patch()` had stored.
 - `dynamoxy.changes()` raises `ValueError` when a `before_save` hook changes the key, as `save()` and `patch()` do. It left that change out, and gave the others.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
@@ -151,7 +199,7 @@ under the old ones, which only scans return. Stop the writers while you move the
   query failed with an error about the partition key.
 - **`hydrate()` on a `KEYS_ONLY` or `INCLUDE` index, and queries of such a local index, returned items of a `SortKeyPrefix` model as instances of a model with an
   entity name** (or a `FieldValue`) in the same table, if the index did not hold the type attribute. A `save()` of one wrote over the other model's item and made it the
-  querying model's. They are left out now, as `get()` leaves them out. `project()` leaves them out too, and so does `count()`, except in a query of an index whose sort key is the table's.
+  querying model's. They are left out now, as `get()` leaves them out. So do `project()`, `count()` and `exists()`, except in a query of an index whose sort key is the table's.
 - `streams.changes(event, user)` with an instance instead of a model class says so. It raised `TypeError` about an unhashable dict key.
 - **The in-memory backend refuses PartiQL that DynamoDB refuses**, where a test passed and the statement failed in production: a reserved word in a path
   without quotes (`m.date`, `m.count`, `m.value`; write `m."date"`), a comma with nothing after it (`[1,]`, `IN ('a',)`), `REMOVE a, b`, which needs a `REMOVE` for each
@@ -175,6 +223,8 @@ under the old ones, which only scans return. Stop the writers while you move the
   - Tags with a key that is empty, too long, reserved (`aws:`) or of other characters, a value that is too long, and a call without tags.
   - A restore of an on-demand table as a provisioned one without a capacity for the table or for one of its global indexes.
   - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
+- `execute_transaction()` with a token that another transaction used raises `IdempotentParameterMismatchError` in the in-memory backend also when the two differ in the
+  bytes of a binary value alone. It took the second for a repeat of the first, and wrote nothing.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 - Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name before the request; it was sent, and

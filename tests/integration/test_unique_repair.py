@@ -530,3 +530,240 @@ async def test_no_fix_starts_once_one_has_failed() -> None:
         with pytest.raises(dynamoxy.AccessDeniedError):
             await client.model(Current).repair_unique()
         assert 1 <= fault.triggered <= 16, "those that ran alongside it"
+
+
+# ---- values that several items hold, whose guard's owner is gone (#555) ----------------------
+
+
+class Desk(Model, table="unique-desks", entity="Desk"):
+    """A plain unique value, and one that is rendered from two fields."""
+
+    office: Attr[str] = partition_key()
+    number: Attr[int] = sort_key()
+    floor: Attr[int] = field(default=0)
+    name: Attr[str] = field(default="")
+    place: Attr[str] = field(template="{floor}#{name}", unique=True)
+    code: Attr[str | None] = field(default=None, unique=True)
+
+
+def desk_key(number: int) -> dict[str, Any]:
+    return {"office": "o", "number": number}
+
+
+async def store_desk(desks: dynamoxy.Repository[Desk], number: int, code: str, name: str) -> None:
+    """Stores a desk as another tool does, without guards."""
+    item = {**desk_key(number), "_type": "Desk", "floor": 1, "name": name, "place": f"1#{name}", "code": code}
+    await desks.table.put(item)
+
+
+async def desk_guards(desks: dynamoxy.Repository[Desk]) -> dict[str, Any]:
+    items = await desks.table.scan(consistent=True).all()
+    return {item["office"]: item.get("_owner") for item in items if item["office"].startswith("_unique#")}
+
+
+async def owned(desks: dynamoxy.Repository[Desk]) -> dict[str, Any]:
+    """The guards whose owner holds their value: no repair may free one, or give it to another item."""
+    items = await desks.table.scan(consistent=True).all()
+    values = {
+        (f"_unique#Desk#{name}#{item[name]}", item["number"])
+        for item in items
+        for name in ("place", "code")
+        if item.get("_type") == "Desk" and item.get(name) is not None
+    }
+    return {
+        guard: owner
+        for guard, owner in (await desk_guards(desks)).items()
+        if isinstance(owner, dict) and owner.get("office") == "o" and (guard, owner.get("number")) in values
+    }
+
+
+async def repair(desks: dynamoxy.Repository[Desk], **options: Any) -> dynamoxy.UniqueRepair:
+    before = await owned(desks)
+    done = await desks.repair_unique(**options)
+    after = await owned(desks)
+    assert before.items() <= after.items(), "it took a guard from the item that owned it"
+    return done
+
+
+async def follow_the_guide(desks: dynamoxy.Repository[Desk], how: str) -> None:
+    """The steps of docs/guides/constraints-and-concurrency.md, from the second one on."""
+    await repair(desks, skip_duplicates=True)
+    changes = 0
+    for duplicate in (await desks.verify_unique()).duplicates:
+        keys = sorted(duplicate.keys, key=lambda key: (key != duplicate.owner, key["number"]))  # the owner first
+        for key in keys[:-1]:
+            changes += 1
+            desk = await desks.get(Desk.office.eq("o"), Desk.number.eq(key["number"]), consistent=True)
+            if desk is None or getattr(desk, duplicate.field) != duplicate.value:
+                continue  # changed with its other value
+            name = {"place": "name", "code": "code"}[duplicate.field]
+            match how:
+                case "delete":
+                    await desks.delete(desk)
+                case "save":
+                    setattr(desk, name, f"new{changes}")
+                    await desks.save(desk)
+                case _:
+                    await desks.update(key, getattr(Desk, name).set(f"new{changes}"))
+    for _ in range(3):
+        done = await repair(desks)
+        if not done.skipped and not done.duplicates:
+            break
+    assert (await desks.verify_unique()).ok
+    guarded = await desk_guards(desks)
+    assert await owned(desks) == guarded
+    for number, item in enumerate(await desks.scan(consistent=True).all()):
+        with pytest.raises(dynamoxy.UniqueConstraintError):
+            await desks.create(Desk(office="o", number=900 + number, name=f"x{number}", code=item.code))
+        with pytest.raises(dynamoxy.UniqueConstraintError):
+            await desks.create(Desk(office="o", number=900 + number, floor=item.floor, name=item.name))
+
+
+UNREADABLE: dict[str, Any] = {
+    "missing": None,
+    "text": "desk 0",
+    "empty": {},
+    "half a key": {"office": "o"},
+    "another key": {"id": "o"},
+    "another type": {"office": "o", "number": "0"},
+    "an empty text": {"office": "", "number": 0},
+    "more than a key": {"office": "o", "number": 0, "floor": 1},
+}
+
+
+@pytest.mark.parametrize("how", ["update", "save", "delete"])
+@pytest.mark.parametrize("holders", [1, 2, 3])
+@pytest.mark.parametrize("state", ["owner gone", "owner changed", "owner holds it", *UNREADABLE])
+async def test_the_steps_of_the_guide_resolve_duplicates_from_every_state(
+    client: dynamoxy.Client, state: str, holders: int, how: str
+) -> None:
+    await client.create_tables(Desk)
+    desks = client.model(Desk)
+    await desks.create(Desk(office="o", number=0, floor=1, name="a", code="a"))
+    match state:
+        case "owner gone":  # by Time to Live, or another tool
+            await desks.table.delete(desk_key(0))
+        case "owner changed":
+            await store_desk(desks, 0, "other", "other")
+        case "owner holds it":
+            pass
+        case _:
+            await desks.table.delete(desk_key(0))
+            for guard in await desk_guards(desks):
+                owner = dynamoxy.F("_owner")
+                key = {"office": guard, "number": 0}
+                recorded = UNREADABLE[state]
+                await desks.table.update(key, owner.remove() if recorded is None else owner.set(recorded))
+    for number in range(1, holders + 1):
+        await store_desk(desks, number, "a", "a")
+    report = await desks.verify_unique()
+    several = holders > 1 or state == "owner holds it"
+    assert len(report.duplicates) == (2 if several else 0)
+    if state == "owner holds it":
+        assert not report.orphaned
+        assert all(duplicate.owner == desk_key(0) for duplicate in report.duplicates)
+    else:
+        reasons = {"owner gone": "owner missing", "owner changed": "owner changed"}
+        assert {one.field: (one.reason, one.holder) for one in report.orphaned} == {
+            name: (reasons.get(state, "no owner"), None if several else desk_key(1)) for name in ("place", "code")
+        }
+        if several:
+            with pytest.raises(dynamoxy.UniqueConstraintError, match=r"repair_unique\(skip_duplicates=True\)"):
+                await desks.delete((Desk.office.eq("o"), Desk.number.eq(1)))
+            with pytest.raises(ValueError, match="skip_duplicates=True"):
+                await desks.repair_unique()
+    await follow_the_guide(desks, how)
+
+
+@pytest.mark.parametrize("late", [False, True])  # after the scan, or as the first fix is on its way
+@pytest.mark.parametrize(
+    "meanwhile",
+    [
+        "owner returns",
+        "owner is deleted",
+        "holder frees it",
+        "holder is deleted",
+        "another holder",
+        "guard deleted",
+        "value taken",
+    ],
+)
+@pytest.mark.parametrize("state", ["owner gone", "owner changed"])
+@pytest.mark.parametrize("holders", [1, 2])
+async def test_a_repair_next_to_other_writers_takes_no_value_from_its_owner(
+    client: dynamoxy.Client, state: str, holders: int, meanwhile: str, *, late: bool
+) -> None:
+    await client.create_tables(Desk)
+    desks = client.model(Desk)
+    await desks.create(Desk(office="o", number=0, floor=1, name="a", code="a"))
+    if state == "owner gone":
+        await desks.table.delete(desk_key(0))
+    else:
+        await store_desk(desks, 0, "other", "other")
+    for number in range(1, holders + 1):
+        await store_desk(desks, number, "a", "a")
+    report = await desks.verify_unique()
+
+    async def write() -> dict[str, Any]:
+        """Another writer's change; the guards that are owned by the item that holds their value then."""
+        match meanwhile:
+            case "owner returns":
+                await store_desk(desks, 0, "a", "a")
+            case "owner is deleted":
+                await desks.table.delete(desk_key(0))
+            case "holder frees it":
+                await store_desk(desks, 1, "free", "free")
+            case "holder is deleted":
+                await desks.table.delete(desk_key(1))
+            case "another holder":
+                await store_desk(desks, 9, "a", "a")
+            case _:
+                for guard in await desk_guards(desks):
+                    await desks.table.delete({"office": guard, "number": 0})
+                if meanwhile == "value taken":
+                    await desks.create(Desk(office="o", number=5, floor=1, name="a", code="a"))
+        return await owned(desks)
+
+    before: dict[str, Any] = {}
+    written = False
+
+    async def between(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal before, written
+        if request.operation == "TransactWriteItems" and not written:
+            written = True
+            before = await write()
+        return await call_next(request)
+
+    if late:
+        remove = client.use(between)
+        await desks.repair_unique(report, skip_duplicates=True)
+        remove()
+        assert written
+    else:
+        before = await write()
+        await desks.repair_unique(report, skip_duplicates=True)
+    after = await owned(desks)
+    assert before.items() <= after.items()
+    assert len(before) == (2 if meanwhile in ("owner returns", "value taken") else 0)
+    await follow_the_guide(desks, "update")
+
+
+async def test_a_new_item_may_take_a_value_whose_stale_guard_is_gone(client: dynamoxy.Client) -> None:
+    """Then it owns the value: the others give theirs up, or it does."""
+    await client.create_tables(Desk)
+    desks = client.model(Desk)
+    await desks.create(Desk(office="o", number=0, floor=1, name="a", code="a"))
+    await desks.table.delete(desk_key(0))
+    for number in (1, 2):
+        await store_desk(desks, number, "a", "a")
+    planned = await desks.repair_unique(skip_duplicates=True, dry_run=True)
+    assert (len(planned.deleted), len(await desk_guards(desks))) == (2, 2)
+    done = await repair(desks, skip_duplicates=True)
+    assert (len(done.deleted), done.created, done.reassigned, done.skipped) == (2, (), (), ())
+    assert len(done.duplicates) == 2
+    assert not await desk_guards(desks), "none of the holders owns it"
+    await desks.create(Desk(office="o", number=3, floor=1, name="a", code="a"))
+    report = await desks.verify_unique()
+    assert [duplicate.owner for duplicate in report.duplicates] == [desk_key(3)] * 2
+    assert (await repair(desks, skip_duplicates=True)).deleted == ()
+    await follow_the_guide(desks, "update")

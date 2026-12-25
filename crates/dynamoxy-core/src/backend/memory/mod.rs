@@ -271,7 +271,7 @@ impl Fault {
     }
 
     /// Checks what the fault names: an operation of the [`Backend`] trait (as the metrics name
-    /// them), a count of at least 1.
+    /// them) that can have it, a count of at least 1.
     fn check(&self) -> Result<()> {
         if let Some(operation) = &self.operation
             && !crate::metrics::Operation::ALL.iter().any(|known| known.as_str() == operation)
@@ -281,6 +281,19 @@ impl Fault {
                  (`dynamoxy operations` lists them)"
             )));
         }
+        if let Some(operation) = &self.operation {
+            if matches!(self.kind, FaultKind::Unprocessed) && !BATCHES.contains(&operation.as_str()) {
+                return Err(Error::Validation(format!(
+                    "inject_fault: only BatchGetItem and BatchWriteItem return requests unprocessed, not {operation}"
+                )));
+            }
+            if self.table.is_some() && WITHOUT_A_TABLE.contains(&operation.as_str()) {
+                return Err(Error::Validation(format!(
+                    "inject_fault: a {operation} call names no table, so a fault for a table never affects one: \
+                     leave out table"
+                )));
+            }
+        }
         if self.times == Some(0) {
             return Err(Error::Validation(
                 "inject_fault: times must be at least 1 (or None for every matching call until cleared)".into(),
@@ -289,6 +302,13 @@ impl Fault {
         Ok(())
     }
 }
+
+/// The operations that return requests unprocessed ([`FaultKind::Unprocessed`]).
+const BATCHES: [&str; 2] = ["BatchGetItem", "BatchWriteItem"];
+
+/// The operations whose requests name no table, but an ARN or nothing: no fault for a table matches.
+const WITHOUT_A_TABLE: [&str; 6] =
+    ["ListTables", "TagResource", "UntagResource", "ListTagsOfResource", "DescribeBackup", "DeleteBackup"];
 
 /// How far an injected fault got, shared by the backend and the handles of the fault.
 #[derive(Debug, Default)]
@@ -677,6 +697,7 @@ impl MemoryBackend {
             let position = state.faults.iter().position(|pending| {
                 let fault = &pending.fault;
                 let matches = fault.operation.as_deref().is_none_or(|name| name == operation)
+                    && (!matches!(fault.kind, FaultKind::Unprocessed) || BATCHES.contains(&operation))
                     && fault.table.as_deref().is_none_or(|name| tables.contains(&name));
                 if !matches {
                     return false;

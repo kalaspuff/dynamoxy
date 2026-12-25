@@ -197,13 +197,12 @@ async def test_every_read_returns_the_items_of_its_model(client: dynamoxy.Client
 
             items = keys(is_found_by_key if local or hydrated else lambda model, row: type(row) is model)
             entries = keys(is_told_in_an_index) if local or partial or hydrated else items
-            counted = len(entries)
             if model in {Named, Valued} and name.startswith("query of keys_only_sk"):
-                # DynamoDB counts, and takes no filter on the sort key of what a query reads.
-                counted += sum(in_lane(row) for row in rows if type(row) in {Short, Long})
+                # DynamoDB takes no filter on the sort key of what a query reads, nor says the type of an entry.
+                entries = keys(lambda model, row: is_found_by_key(model, row) or row.sk[:2] == "p#")
             made = read(repository, model)
             answers: dict[str, tuple[Any, Any]] = {
-                "count": (await made.count(), counted),
+                "count": (await made.count(), len(entries)),
                 "exists": (await made.exists(), bool(entries)),
             }
             if not partial:
@@ -236,3 +235,17 @@ async def test_an_index_of_keys_gives_no_model_the_items_under_the_prefix_of_ano
     assert await named.query(value, index=spec).hydrate().all() == []
     assert await named.scan(index=spec).hydrate().all() == []
     assert [row.note for row in await client.model(Short).scan().all()] == ["theirs"]
+
+
+async def test_an_index_of_keys_gives_a_model_its_own_items_under_the_prefix_of_another(
+    client: dynamoxy.Client,
+) -> None:
+    """The entry read says no type where it was not asked for: ``project()`` and ``exists()`` missed the item."""
+    await client.create_tables(Named, Short)
+    named = client.model(Named)
+    await named.create(Named(pk="t1", sk="p#9"))
+    for index in (Named.keys_only, Named.keys_only_sk):
+        read = named.query(Named.lane.eq("l"), index=index)
+        assert [row.sk for row in await read.hydrate().all()] == ["p#9"]
+        assert await read.project("sk").all() == [{"sk": "p#9"}]
+        assert (await read.exists(), await read.count()) == (True, 1)

@@ -292,6 +292,8 @@ async def test_faults_name_a_model_or_a_physical_table() -> None:
             r"unknown operation 'PutItems'; did you mean 'PutItem'\?",
         ),
         ({"operation": "Frobnicate", "error": "throttling"}, ValueError, r"unknown operation 'Frobnicate'\. Use"),
+        ({"operation": "GetItem", "unprocessed": True}, ValueError, r"only BatchGetItem and BatchWriteItem .* GetItem"),
+        ({"operation": "ListTables", "table": "users", "latency": 0.0}, ValueError, r"ListTables call names no table"),
         ({"error": "throttle"}, ValueError, r"unknown error 'throttle'; did you mean 'throttling'\?"),
         ({"error": "Throttling Exception"}, ValueError, r"did you mean 'ThrottlingException'\?"),
         ({"error": "throttling", "times": 0}, ValueError, r"times must be at least 1 .*not 0"),
@@ -642,6 +644,14 @@ async def test_slow_operations_emit_events() -> None:
             await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert len(events) == 1
         assert events[0].fields["operation"] == "GetItem"
+
+
+async def test_a_fault_of_unprocessed_items_waits_for_a_batch(client: dynamoxy.Client) -> None:
+    fault = testing.inject_fault(client, unprocessed=True)
+    assert await client.model(User).get(User.user_id.eq("u1")) is None
+    assert (fault.triggered, fault.pending) == (0, True), "a single read has nothing to leave unprocessed"
+    await client.model(User).batch_get([User.key(User.user_id.eq("u1"))])
+    assert (fault.triggered, fault.pending) == (1, False)
 
 
 async def test_unprocessed_batch_items_are_sent_again(client: dynamoxy.Client) -> None:
