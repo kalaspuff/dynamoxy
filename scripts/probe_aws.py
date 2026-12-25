@@ -622,6 +622,8 @@ class Session:
                     async with probe_workload.make_client(self.job("checks", "contend", 0), self.store) as client:
                         left = await probe_backends.delete_tables(client, self.prefix, self.tables)
                         left += [name for name in await client.list_tables() if name.startswith(self.prefix)]
+                        if not left and quiet == 0:  # nothing is being restored any longer
+                            await probe_backends.delete_backups(client, self.prefix)
             quiet = quiet + 1 if left == [] else 0
             if quiet == 2:
                 return True

@@ -16,10 +16,10 @@ outcomes, exception classes, error codes and messages, cancellation reasons, siz
 
 ``scripts/probe_aws.py`` runs these scenarios on AWS together with a workload that checks its results.
 
-Every table is named ``dynamoxy-probe-<random>-<name>`` and deleted at the end (``cleanup``
-deletes what an interrupted run left). A run on AWS takes 15 to 35 minutes, most of it waiting for
-restores, global indexes, billing switches and the ten minutes of an idempotency token (``--fast`` leaves those
-scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The facts hold no
+Every table is named ``dynamoxy-probe-<random>-<name>`` and deleted at the end, as are the two backups that a
+run makes (``cleanup`` deletes what an interrupted run left). A run on AWS takes 15 to 35 minutes, most of
+it waiting for restores, global indexes, billing switches and the ten minutes of an idempotency
+token (``--fast`` leaves those scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The facts hold no
 account ids, credentials or request ids; table names appear without the random prefix.
 """
 
@@ -53,10 +53,12 @@ if TYPE_CHECKING:
 PREFIX = "dynamoxy-probe-"
 WAIT = 1500  # seconds: DynamoDB took up to 506 s to backfill a global index of one item
 KB = 1024
-#: What a run may cost at most: 0.20 USD at the prices of ``probe_budget.py``.
-BUDGET = Budget(writes=90_000, reads=70_000, requests=5_000, received=600e6)
+#: What a run may cost at most: 0.22 USD at the prices of ``probe_budget.py``.
+BUDGET = Budget(writes=110_000, reads=90_000, requests=5_000, received=600e6)
 #: The size in KB that no item of a table reaches; 4 for the others.
-LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "throttled": 160, "pqr": 410}
+LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "partition": 310, "throttled": 160, "pqr": 410}
+#: Characters asked for in tags: DynamoDB's documentation names letters, spaces, digits and ``+-=._:/`` alone.
+TAG_CHARACTERS = " +-=._:/@,;!?\"'`#$%&*()<>[]{}|\\^~\t\n\u00e9\u65e5\u20ac\U0001f600"
 DEFAULT_ENDPOINTS = {"localstack": "http://127.0.0.1:4566"}
 
 
@@ -560,6 +562,15 @@ async def sizes(probe: Probe) -> None:
             f"payload_updates_{label}",
             probe.call("transact_write_items", "TransactWriteItems", transact_items=operations),
         )
+    # Open after run 6: whether that name counts as often as it is used, or once. It is long, so that the size says it.
+    for times in (1, 2, 3):
+        operations = updates(11, condition=" AND ".join(["attribute_exists(#n)"] * times))
+        for operation in operations:
+            operation["expression_attribute_names"] = {"#n": "n" * 1000}
+        await probe.fact(
+            f"payload_updates_placeholder_used_{times}",
+            probe.call("transact_write_items", "TransactWriteItems", transact_items=operations),
+        )
     await probe.fact(
         "payload_updates_10", probe.call("transact_write_items", "TransactWriteItems", transact_items=updates(10))
     )
@@ -880,6 +891,106 @@ async def partiql_rules(probe: Probe) -> None:
     )
 
 
+async def partiql_open(probe: Probe) -> None:
+    """What run 6 left open of PartiQL, and of what reads cost (docs/parity, open questions)."""
+    await probe.table(
+        "pqo",
+        partition_key=("pk", "S"),
+        sort_key=("sk", "S"),
+        indexes=[
+            IndexDefinition("lsi", "local", ("pk", "S"), ("lsk", "S"), projection=Projection.all()),
+            IndexDefinition("gsi", "global", ("gk", "S"), projection=Projection.all()),
+        ],
+    )
+    await probe.table("pqbinary", partition_key=("pk", "S"), sort_key=("sk", "B"))
+    name = probe.name("pqo")
+    here, binary = f'"{name}"', f'"{probe.name("pqbinary")}"'
+    one = "WHERE pk = 'a' AND sk = '1'"
+
+    def units(output: Any) -> Any:
+        return output["consumed_capacity"]["capacity_units"] if output["consumed_capacity"] else None
+
+    def seen(output: Any) -> Any:
+        return {"found": len(output["items"]), "units": units(output)}
+
+    async def ask(fact: str, text: str, *parameters: Any) -> None:
+        call = probe.call(
+            "execute_statement",
+            "ExecuteStatement",
+            statement=text,
+            parameters=list(parameters) or None,
+            return_consumed_capacity="TOTAL",
+        )
+        await probe.fact(fact, call, seen)
+
+    async def stored(fact: str, *names: str) -> None:
+        item = await probe.client.table("pqo").get({"pk": "a", "sk": "1"}, consistent=True)
+        probe.note(fact, {each: (item or {}).get(each) for each in names})
+
+    for pk, sk in (("a", "1"), ("a", "2"), ("a", "3"), ("b", "1"), ("b", "2")):
+        item = {"pk": pk, "sk": sk, "lsk": sk, "gk": "g", "l": ["x"], "m": {"x": "y"}}
+        await probe.call("put_item", "PutItem", table_name=name, item=item)
+
+    # A parameter in a list or a map, which SET l = [?] and SET m = {'x': ?} refuse, elsewhere.
+    await ask("list_append_of_parameter", f"UPDATE {here} SET l = list_append(l, [?]) {one}", "z")
+    await ask("list_append_of_whole_list", f"UPDATE {here} SET l = list_append(l, ?) {one}", ["w"])
+    await ask("if_not_exists_of_parameter", f"UPDATE {here} SET q = if_not_exists(q, [?]) {one}", "z")
+    await stored("list_append_stored", "l", "q")
+    await ask("list_of_parameter_compared", f"SELECT * FROM {here} WHERE pk = 'b' AND l = [?]", "x")
+    await ask("map_of_parameter_compared", f"SELECT * FROM {here} WHERE pk = 'b' AND m = {{'x': ?}}", "y")
+    await ask("list_of_parameter_in_update", f"UPDATE {here} SET n = 1 WHERE pk = 'b' AND sk = '1' AND l = [?]", "x")
+    # A map with a key given twice.
+    await ask("set_map_key_twice", f"UPDATE {here} SET twice = {{'a': 1, 'a': 2}} {one}")
+    await stored("set_map_key_twice_stored", "twice")
+    await ask("map_key_twice_compared", f"SELECT * FROM {here} WHERE pk = 'a' AND m = {{'x': 'z', 'x': 'y'}}")
+
+    # Whether sort key values count toward the 50 reads.
+    def listed(many: int, prefix: str = "") -> str:
+        return ", ".join(f"'{prefix}{number}'" for number in range(many))
+
+    await ask("reads_50_sort_keys", f"SELECT * FROM {here} WHERE pk = 'a' AND sk IN [{listed(50)}]")
+    await ask("reads_51_sort_keys", f"SELECT * FROM {here} WHERE pk = 'a' AND sk IN [{listed(51)}]")
+    for sorts in (5, 6):
+        text = f"SELECT * FROM {here} WHERE pk IN [{listed(10, 'k')}] AND sk IN [{listed(sorts)}]"
+        await ask(f"reads_10_by_{sorts}_keys", text)
+    # Empty bounds and prefixes, empty binary keys, and an empty key that a transaction or a batch reads.
+    await ask("empty_bound_above", f"SELECT * FROM {here} WHERE pk = 'a' AND sk > ''")
+    await ask("empty_bound_below", f"SELECT * FROM {here} WHERE pk = 'a' AND sk < ''")
+    await ask("empty_bound_between", f"SELECT * FROM {here} WHERE pk = 'a' AND sk BETWEEN '' AND '2'")
+    await ask("empty_prefix", f"SELECT * FROM {here} WHERE pk = 'a' AND begins_with(sk, '')")
+    key = "WHERE pk = 'a' AND sk = ?"
+    await ask("empty_binary_select", f"SELECT * FROM {binary} {key}", b"")
+    await ask("empty_binary_update", f"UPDATE {binary} SET n = 1 {key}", b"")
+    await ask("empty_binary_delete", f"DELETE FROM {binary} {key}", b"")
+    await ask("empty_binary_insert", f"INSERT INTO {binary} VALUE {{'pk': 'a', 'sk': ?}}", b"")
+    await ask("empty_binary_bound", f"SELECT * FROM {binary} WHERE pk = 'a' AND sk > ?", b"")
+    read = [(f"SELECT * FROM {here} WHERE pk = 'a' AND sk = ''", [])]
+    await probe.fact("empty_key_transaction_select", probe.client.execute_transaction(read))
+    await probe.fact(
+        "empty_key_batch_select",
+        probe.client.batch_execute(read),
+        lambda rows: [row["error"][:2] if row["error"] else None for row in rows],
+    )
+    # What reads without a key cost of a small on-demand table and its indexes.
+    for _ in range(100):  # the global index follows the table
+        if await probe.client.table("pqo").query(dynamoxy.F("gk") == "g", index="gsi").count() == 5:
+            break
+        await asyncio.sleep(0.2)
+    for index in ("lsi", "gsi"):
+        await ask(f"units_select_of_{index}", f'SELECT * FROM {here}."{index}"')
+        await ask(f"units_select_of_{index}_filter", f'SELECT * FROM {here}."{index}" WHERE l = 5')
+    scans: dict[str, dict[str, Any]] = {
+        "table": {},
+        "table_consistent": {"consistent_read": True},
+        "table_one_of_4_segments": {"segment": 0, "total_segments": 4},
+        "lsi": {"index_name": "lsi"},
+        "gsi": {"index_name": "gsi"},
+    }
+    for label, options in scans.items():
+        scan = probe.call("scan", "Scan", table_name=name, return_consumed_capacity="TOTAL", **options)
+        await probe.fact(f"units_scan_of_{label}", scan, units)
+
+
 async def table_settings(probe: Probe) -> None:
     table = await probe.table("ttl", partition_key=("pk", "S"))
     await table.enable_time_to_live("expires")
@@ -887,7 +998,7 @@ async def table_settings(probe: Probe) -> None:
     await table.create(partition_key=("pk", "S"))
     probe.note("ttl_after_created_again", (await table.time_to_live()).status)
     # Tags that DynamoDB's documentation rules out, one by one: the code and the message of each.
-    for label, tags in (
+    refused: tuple[tuple[str, dict[str, str]], ...] = (
         ("reserved", {"aws:team": "a"}),
         ("empty_key", {"": "a"}),
         ("empty_value", {"team": ""}),
@@ -895,8 +1006,28 @@ async def table_settings(probe: Probe) -> None:
         ("long_key", {"k" * 129: "a"}),
         ("long_value", {"team": "v" * 257}),
         ("none", {}),
-    ):
+    )
+    for label, tags in refused:
         await probe.fact(f"tag_{label}", table.tag(tags))
+    # Open after run 6: the same tags of a new table, and which characters a value may hold.
+    for label, tags in refused[:-1]:
+        new = probe.client.table(f"tagged-{label.replace('_', '-')}")
+        await probe.fact(f"create_tag_{label}", new.create(partition_key=("pk", "S"), tags=tags, wait=False))
+    for part in ("key", "value"):
+        taken, not_taken = "", dict[str, str | None]()
+        for character in TAG_CHARACTERS:
+            tag = {f"k{character}k": "a"} if part == "key" else {"team": f"a{character}a"}
+            try:
+                await table.tag(tag)
+            except dynamoxy.ValidationError as error:
+                not_taken[character] = probe.error(error)["message"]
+            else:
+                taken += character
+                if part == "key":  # a table holds 50 tags
+                    await table.untag(*tag)
+            if probe.target == "aws":  # which takes five of these a second
+                await asyncio.sleep(0.5)
+        probe.note(f"tag_{part}_characters", {"taken": taken, "refused": not_taken})
     await probe.table(
         "icm",
         partition_key=("pk", "S"),
@@ -1226,6 +1357,50 @@ async def batch_get(probe: Probe) -> None:
     wide = [{"pk": f"wide{number:02}", "sk": "0"} for number in range(60)]
     await asyncio.gather(*(put({**key, "fill": "w" * 300_000}) for key in wide))
     probe.note("60_items_of_300_kb", dict(zip(("found", "left", "units"), await ask(wide), strict=True)))
+    # Open after run 6, which was charged for 19 of 39 keys left, as run 5 for 24 of 38: which they are. Whether the
+    # answer repeats; which keys are read of each quarter of the hashes (a new on-demand table has four partitions, and
+    # so has a scan of four segments), in the order of the request; what the keys of each quarter cost alone; and the
+    # same of one partition key, whose items are together for certain.
+    held: list[list[dict[str, str]]] = []
+    for segment in range(4):
+        rows = await table.scan(consistent=True).project("pk", "sk").segment(segment, 4).all()
+        here = {row["pk"] for row in rows}
+        held.append([key for key in wide if key["pk"] in here])
+
+    async def ask_which(keys: list[dict[str, str]], within: dynamoxy.table.Table) -> dict[str, Any]:
+        output = await probe.call(
+            "batch_get_item",
+            "BatchGetItem",
+            request_items={within.physical_name: {"keys": keys}},
+            return_consumed_capacity="TOTAL",
+        )
+        capacity = output["consumed_capacity"]
+        return {
+            "read": {(item["pk"], item["sk"]) for item in output["responses"].get(within.physical_name, ())},
+            "units": capacity[0]["capacity_units"] if capacity else None,
+        }
+
+    def marked(keys: list[dict[str, str]], answer: dict[str, Any]) -> str:
+        return "".join("r" if (key["pk"], key["sk"]) in answer["read"] else "-" for key in keys)
+
+    probe.note(
+        "60_items_by_quarter",
+        [
+            {"read": [marked(keys, answer) for keys in held], "units": answer["units"]}
+            for answer in [await ask_which(wide, table) for _ in range(4)]
+        ],
+    )
+    alone = [(keys, await ask_which(keys, table)) for keys in held if keys]
+    probe.note("each_quarter_alone", [{"read": marked(keys, one), "units": one["units"]} for keys, one in alone])
+    single = await probe.table("partition", partition_key=("pk", "S"), sort_key=("sk", "S"))
+    together = [{"pk": "one", "sk": f"{number:02}"} for number in range(34)]
+    for key in together:  # one after the other: a partition takes 1,000 write units a second
+        await probe.call("put_item", "PutItem", table_name=single.physical_name, item={**key, "fill": "w" * 300_000})
+    asked = {}
+    for many in (3, 4, 5, 8, 16, 17, 34):
+        answer = await ask_which(together[:many], single)
+        asked[str(many)] = {"read": marked(together[:many], answer), "units": answer["units"]}
+    probe.note("one_partition", asked)
     # Four items that come to so many bytes together, and a small one: which is read last is arbitrary, so ask often.
     for label, extra in (("1_mib_less_1", -1), ("1_mib", 0), ("1_mib_and_1", 1)):
         size = 1_048_576 // 4 - len("pk") - len(label) - len("sk") - len("b0") - len("fill")
@@ -1325,6 +1500,126 @@ async def restore_provisioned(probe: Probe) -> None:
     async with asyncio.TaskGroup() as group:
         for name, (source, throughput) in sources.items():
             group.create_task(one(name, source, throughput))
+
+
+async def restore_backups(probe: Probe) -> None:
+    """Open after run 6: whether DynamoDB restores a backup as provisioned with a capacity for each global index.
+
+    That is what ``restore_backup(billing=...)`` sends since #552. And what it says of an index that the backup
+    lacks, one that is left out, and a table that is provisioned already.
+    """
+
+    def index(name: str, key: str, capacity: dynamoxy.table.Throughput | None = None) -> IndexDefinition:
+        return IndexDefinition(name, "global", (key, "S"), projection=Projection.keys_only(), throughput=capacity)
+
+    def capacity(description: Any) -> Any:
+        globals_ = description["global_secondary_indexes"]
+        return {
+            "billing": description["billing_mode"],
+            "indexes": {each["index_name"]: each["provisioned_throughput"] for each in globals_},
+        }
+
+    backups: list[tuple[dynamoxy.table.Table, str]] = []
+
+    async def backup_of(name: str, billing: dynamoxy.Billing) -> str:
+        indexes = [index("gsi", "gk", dynamoxy.table.Throughput(1, 2) if billing.throughput else None)]
+        indexes.append(index("other", "ok"))
+        source = await probe.table(name, partition_key=("pk", "S"), indexes=indexes, billing=billing)
+        await source.put({"pk": "a", "gk": "g", "ok": "o"})
+        backup = await source.create_backup(f"{PREFIX}{name}")
+        backups.append((source, backup.arn))
+        for _ in range(100):  # a backup is AVAILABLE some seconds after it was made
+            described = await probe.call("describe_backup", "DescribeBackup", backup_arn=backup.arn)
+            if described["backup_status"] != "CREATING":
+                break
+            await asyncio.sleep(3)
+        probe.note(f"describe_{name}", {**capacity(described), "status": described["backup_status"]})
+        return backup.arn
+
+    async def one(fact: str, restore: Callable[[dynamoxy.table.Table], Awaitable[Any]]) -> None:
+        target = probe.client.table(f"r-{fact.replace('_', '-')}")
+        until = time.monotonic() + WAIT
+        while True:  # DynamoDB may restore one table at a time from a backup: the question is another one
+            try:
+                await restore(target)
+            except dynamoxy.DynamoxyError as error:
+                if getattr(error, "code", None) in ("BackupInUseException", "LimitExceededException"):
+                    probe.note(f"{fact}_waited_for", getattr(error, "code", None))
+                    if time.monotonic() < until:
+                        await asyncio.sleep(15)
+                        continue
+                probe.note(fact, probe.error(error))
+                return
+            break
+        await target.wait_until_active(timeout=WAIT)
+        described = await probe.call("describe_table", "DescribeTable", table_name=target.physical_name)
+        probe.note(fact, {"ok": {**capacity(described), "table": described["provisioned_throughput"]}})
+        held = {"table": await target.scan(consistent=True).count()}
+        for name, key, value in (("gsi", "gk", "g"), ("other", "ok", "o")):
+            if any(each["index_name"] == name for each in described["global_secondary_indexes"]):
+                held[name] = await target.query(dynamoxy.F(key) == value, index=name).count()
+        probe.note(f"{fact}_items", held)
+
+    def override(name: str, key: str = "gk", kind: str = "KEYS_ONLY") -> dict[str, Any]:
+        attributes = ["pk"] if kind == "INCLUDE" else []
+        return {
+            "index_name": name,
+            "key_schema": (key, None),
+            "projection": (kind, attributes),
+            "provisioned_throughput": (3, 4),
+        }
+
+    try:
+        on_demand = await backup_of("ondemandbackup", dynamoxy.Billing.on_demand())
+        provisioned = await backup_of("provisionedbackup", dynamoxy.Billing.provisioned(1, 1))
+
+        def native(arn: str, **params: Any) -> Callable[[dynamoxy.table.Table], Awaitable[Any]]:
+            return lambda target: probe.call(
+                "restore_table_from_backup",
+                "RestoreTableFromBackup",
+                target_table_name=target.physical_name,
+                backup_arn=arn,
+                billing_mode="PROVISIONED",
+                **params,
+            )
+
+        def through_dynamoxy(arn: str) -> Callable[[dynamoxy.table.Table], Awaitable[Any]]:
+            billing = dynamoxy.Billing.provisioned(2, 1)
+            return lambda target: target.restore_backup(arn, billing=billing, wait=False)
+
+        both = [override("gsi"), override("other", "ok")]
+        asked = {
+            "as_provisioned": through_dynamoxy(on_demand),
+            "index_unknown": native(
+                on_demand, provisioned_throughput=(2, 1), global_secondary_indexes=[*both, override("lacking")]
+            ),
+            "index_of_another_key": native(
+                on_demand, provisioned_throughput=(2, 1), global_secondary_indexes=[override("gsi", "ok"), both[1]]
+            ),
+            "index_of_another_projection": native(
+                on_demand,
+                provisioned_throughput=(2, 1),
+                global_secondary_indexes=[override("gsi", kind="ALL"), both[1]],
+            ),
+            "index_left_out": native(
+                on_demand, provisioned_throughput=(2, 1), global_secondary_indexes=[override("gsi")]
+            ),
+            "every_index_left_out": native(on_demand, provisioned_throughput=(2, 1), global_secondary_indexes=[]),
+            "provisioned_without_capacity": native(provisioned),
+            "provisioned_with_capacity": through_dynamoxy(provisioned),
+        }
+        if probe.target == "memory":
+            for fact, restore in asked.items():
+                await one(fact, restore)
+        else:
+            async with asyncio.TaskGroup() as group:
+                for fact, restore in asked.items():
+                    group.create_task(one(fact, restore))
+    finally:
+        # A backup outlives its table. What is still being restored keeps it: ``delete_backups`` comes for it later.
+        for source, arn in backups:
+            with contextlib.suppress(dynamoxy.DynamoxyError):
+                await source.delete_backup(arn)
 
 
 async def edits(probe: Probe) -> None:
@@ -1486,6 +1781,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "tables": tables,
     "partiql": partiql,
     "partiql_rules": partiql_rules,
+    "partiql_open": partiql_open,
     "table_settings": table_settings,
     "settling": settling,
     "tokens": tokens,
@@ -1494,6 +1790,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "batch_get": batch_get,
     "restore": restore,
     "restore_provisioned": restore_provisioned,
+    "restore_backups": restore_backups,
     "edits": edits,
     "delete_many": delete_many,
     "cursors": cursors,
@@ -1502,7 +1799,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
 }
 
 #: Scenarios that wait for most of their time, and run beside the others.
-WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore", "restore_provisioned")
+WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore", "restore_provisioned", "restore_backups")
 
 
 # ---- commands --------------------------------------------------------------------------------
@@ -1591,6 +1888,35 @@ async def delete_tables(client: dynamoxy.Client, prefix: str, asked: Iterable[st
     return [name for name in await asyncio.gather(*map(delete, names)) if name is not None]
 
 
+async def delete_backups(client: dynamoxy.Client, prefix: str) -> list[str]:
+    """Deletes the backups of tables named with ``prefix``, which outlive the tables; the names of those tables.
+
+    One that cannot be deleted, or a target without backups, is reported on stderr.
+    """
+    deleted: list[str] = []
+    try:
+        start: str | None = None
+        while True:
+            page = await client.call("list_backups", "ListBackups", exclusive_start_backup_arn=start)
+            for backup in page["backups"]:
+                name = backup["table_name"]
+                if not name.startswith(prefix) or backup["backup_status"] == "DELETED":
+                    continue
+                try:
+                    await client.call("delete_backup", "DeleteBackup", backup_arn=backup["backup_arn"])
+                except dynamoxy.DynamoxyError as error:
+                    if getattr(error, "code", None) != "BackupNotFoundException":  # deleted meanwhile
+                        say(f"could not delete the backup {backup['backup_arn']} ({error}): run cleanup later")
+                    continue
+                deleted.append(name)
+            start = page["last_evaluated_backup_arn"]
+            if start is None:
+                return deleted
+    except dynamoxy.DynamoxyError as error:
+        say(f"could not list the backups ({error}): the scenarios delete their own")
+        return deleted
+
+
 class Run:
     """The scenarios of one run, all held to one budget."""
 
@@ -1671,6 +1997,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         try:
             await delete_tables(one.client, prefix)
+            if "restore_backups" in selected:
+                await delete_backups(one.client, prefix)
         finally:
             await one.client.close()
     say(f"spent: {json.dumps(one.spent.summary())}")
@@ -1702,13 +2030,13 @@ def compare(reference: dict[str, Any], other: dict[str, Any]) -> tuple[list[str]
 
 
 def iam_policy(account: str) -> dict[str, Any]:
-    """The least a run on AWS needs: everything on the probe's tables, and listing tables."""
+    """The least a run on AWS needs: everything on the probe's tables and their backups, and listing both."""
     tables = f"arn:aws:dynamodb:*:{account}:table/{PREFIX}*"
     return {
         "Version": "2012-10-17",
         "Statement": [
             {"Effect": "Allow", "Action": "dynamodb:*", "Resource": [tables, f"{tables}/index/*"]},
-            {"Effect": "Allow", "Action": "dynamodb:ListTables", "Resource": "*"},
+            {"Effect": "Allow", "Action": ["dynamodb:ListTables", "dynamodb:ListBackups"], "Resource": "*"},
         ],
     }
 
@@ -1728,7 +2056,7 @@ def main(argv: list[str] | None = None) -> int:
     compare_parser.add_argument("other", type=Path)
     policy_parser = commands.add_parser("iam-policy", help="print the IAM policy a run on AWS needs")
     policy_parser.add_argument("--account", default="<account-id>")
-    cleanup_parser = commands.add_parser("cleanup", help="delete the tables interrupted runs left")
+    cleanup_parser = commands.add_parser("cleanup", help="delete the tables and backups interrupted runs left")
     cleanup_parser.add_argument("--target", required=True, choices=["ministack", "localstack", "aws"])
     cleanup_parser.add_argument("--endpoint")
     cleanup_parser.add_argument("--region")
@@ -1759,7 +2087,8 @@ def main(argv: list[str] | None = None) -> int:
         async def cleanup() -> list[str]:
             client = make_client(args.target, "", args)
             try:
-                return await delete_tables(client, PREFIX)
+                tables = await delete_tables(client, PREFIX)
+                return tables + [f"a backup of {name}" for name in await delete_backups(client, PREFIX)]
             finally:
                 await client.close()
 

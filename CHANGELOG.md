@@ -167,6 +167,8 @@ under the old ones, which only scans return. Stop the writers while you move the
   - Tags with a key that is empty, too long, reserved (`aws:`) or of other characters, a value that is too long, and a call without tags.
   - A restore of an on-demand table as a provisioned one without a capacity for the table or for one of its global indexes.
   - A transaction refused because an update gives an index key the wrong type leaves its token unused, and the name behind a `#placeholder` counts toward the 4 MB of a transaction.
+- `execute_transaction()` with a token that another transaction used raises `IdempotentParameterMismatchError` in the in-memory backend also when the two differ in the
+  bytes of a binary value alone. It took the second for a repeat of the first, and wrote nothing.
 - An item given as a mapping that is no `dict` (`MappingProxyType`, `UserDict`) may nest as deep as a `dict`: its 32nd level was refused.
 
 - Three refusals say what to change. An empty key in a `dict` or `JsonValue` field is refused with the field's name before the request; it was sent, and

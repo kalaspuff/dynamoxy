@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 import dynamoxy
@@ -117,3 +119,20 @@ async def test_pages_continue_after_the_rows_a_page_returned(client: dynamoxy.Cl
         if target == "memory":
             assert output["last_evaluated_key"] == {"pk": "a", "sk": rows[-1]}
     assert seen == list(range(7))
+
+
+async def test_a_token_belongs_to_the_bytes_of_a_binary_parameter(client: dynamoxy.Client) -> None:
+    await client.table("binary-tokens").create(partition_key=("pk", "S"))
+    name = client.table_name("binary-tokens")
+    token = uuid.uuid4().hex  # MiniStack's tokens are shared by the whole account
+
+    async def store(value: bytes) -> None:
+        await client.execute_transaction(
+            [(f"INSERT INTO \"{name}\" VALUE {{'pk': 'a', 'v': ?}}", [value])], token=token
+        )
+
+    await store(b"one")
+    await store(b"one")  # the same request again writes nothing
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await store(b"two")
+    assert await client.table("binary-tokens").get({"pk": "a"}) == {"pk": "a", "v": b"one"}
