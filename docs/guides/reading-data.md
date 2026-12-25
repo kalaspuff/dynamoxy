@@ -195,7 +195,7 @@ Queries are immutable: every builder method returns a new query.
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
 
 **A range of a field in a templated sort key**, such as the time in `"ENTRY#{at}#{entry_id}"`, is a range of the key's text: `where()` on the field
-itself is refused, and a `filter()` would read, and pay for, every entry. Write the bounds as the key begins, with times in UTC:
+itself is refused with a message that shows the form, and a `filter()` would read, and pay for, every entry. Write the bounds as the key begins, with times in UTC:
 
 <!-- example: setup
 from datetime import UTC, datetime
