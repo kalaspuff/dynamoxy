@@ -330,5 +330,5 @@ stored.
 The AWS SDK reads its own variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, ...;
 [Deployment](../guides/deployment.md) has the credential chain). `AWS_SDK_UA_APP_ID` names the application in the
 user agent of its requests (`app/<name>`), next to `lib/dynamoxy/<version>`, which dynamoxy adds.
-`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` apply to every endpoint, a local `http://127.0.0.1` one too
-unless `NO_PROXY` lists it. `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored: `RetryPolicy` decides.
+`HTTPS_PROXY` applies to `https://` endpoints and `HTTP_PROXY` to `http://` ones, a local `http://127.0.0.1` one too,
+unless `NO_PROXY` lists them. `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored: `RetryPolicy` decides.
