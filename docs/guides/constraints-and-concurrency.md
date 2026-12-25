@@ -341,9 +341,12 @@ the article in an index sorted by `updated_at`. Keep hot counters in an item of 
 `save()` of a *new* instance (never loaded) of a versioned model fails with `VersionConflictError` if
 the key exists (`create()` says `ItemAlreadyExistsError`). Use `put()` to overwrite unconditionally.
 
-Items stored before the model had a `version()` field load with `version` `None`. `save()` of
-such an instance requires that the item still exists without a version, and stores its first
-version; `VersionConflictError` says that another writer saved it first, or deleted it.
+Items stored before the model had a `version()` field load with `version` `None`. Every write of
+such an instance (`save()`, `update()`, `patch()`, `delete()`, `delete_many()` and those of a transaction) requires that
+the item still exists without a version, and a `save()` or an update stores its first version. `VersionConflictError` says that
+another writer wrote it first, or deleted it (`ItemNotFoundError` for an update of a deleted item). So adding `version()` to a model protects
+its old items from the first write on. An instance that you made and never loaded names no item that could have a version, so its `update()` and
+`delete()` check none, as those by key.
 
 Versions are not counters: to count writes, keep a counter of your own
 (`User.edits.increment()`). The operations of a transaction with an idempotency token

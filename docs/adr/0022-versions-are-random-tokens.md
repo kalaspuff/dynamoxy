@@ -29,6 +29,9 @@ keeping the count in `put()` would not cover delete-and-create.
 * The operations of a transaction with an idempotency token derive their tokens from the token
   and their position, so that the same transaction planned again (an application's retry) sends
   the same request, which DynamoDB requires of a repeated token.
+* An instance loaded from an item that has no version, stored before the model had one, requires in every write that the item exists and
+  still has none (#559; `save()` alone did before): each write of the model gives it one. An instance that was made and never loaded knows of no item, and its
+  `update()` and `delete()` check nothing, as by key.
 * Carl Oscar decided it, accepting the breaking change: dynamoxy has no users to migrate yet.
   Stored numeric versions are not read (`ItemDecodeError`).
 

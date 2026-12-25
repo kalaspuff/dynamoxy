@@ -55,6 +55,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **0.10.0 and earlier do not read the instances that this version pickled**: they raise `AttributeError: ... '_unpickled_state'`. This version reads theirs. If a
   queue or a cache holds pickled instances, deploy what reads them first, and empty it before a rollback.
 
+- **With a `version()`, every write of an instance whose item has no version yet checks that it still has none** ([#559](https://github.com/kalaspuff/dynamoxy/issues/559)). These are items
+  stored before the model had the field. Only `save()` checked it: `update()`, `patch()`, `delete()`, `delete_many()` and those of a transaction went through over what another writer had
+  stored. They raise `VersionConflictError` now (`ItemNotFoundError` for an update of an item that is gone), as they do for any other item of the model, so handle it where you add a `version()` to
+  a model with stored items: `refresh()` the instance and try again. Writes by key, and of an instance that you made and never loaded, are not concerned.
+
 ### Ambiguous key templates
 
 **Breaking:** a template that can give two items the same table key, index key or `unique` value raises `TypeError` when its model is
@@ -130,6 +135,13 @@ under the old ones, which only scans return. Stop the writers while you move the
   `repair_unique(skip_duplicates=True)` deletes such a guard now, and `verify_unique()` lists it as `orphaned`, so an alert on `.orphaned` may see more than before.
   [The guide's steps](docs/guides/constraints-and-concurrency.md#unique-values) start with that call. A guard whose `_owner` is no key of the table is repaired too:
   one with a value of another type failed the whole repair, and one with more than the key was always `skipped`.
+- **An upsert no longer gives an older item a derived attribute that does not match its values** ([#560](https://github.com/kalaspuff/dynamoxy/issues/560),
+  [ADR 0068](docs/adr/0068-an-upsert-goes-by-the-items-values.md)). `update(key, Page.views.add(1), upsert=True)` of an item stored before the model had `title_key: Attr[str] = field(template="TITLE#{title}")` stored the
+  key of the default title beside the item's own, so the index found it under the wrong one. Items that have such an attribute already keep it until their next `save()`: `rewrite()` repairs them all.
+  You may notice one refused write and one read, once, for each item that lacks an attribute, and one read more for such an upsert with `token=` or in a transaction. An upsert by key now also stores
+  a new item's derived attributes that are made of the key's fields and defaults (`"{tenant}#{status}"`), which it left out.
+- **An `update()` by key no longer reads the item for a template that needs only the key's fields and those that it sets** ([#546](https://github.com/kalaspuff/dynamoxy/issues/546)): one request instead of two for
+  `orders.update({"tenant": "t", "order_id": "1"}, Order.status.set("paid"))` with `template="{tenant}#{status}"`.
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
   ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a

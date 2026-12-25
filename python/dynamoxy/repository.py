@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Never, ove
 from dynamoxy import _core
 from dynamoxy._deleting import DeleteMany
 from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, same_value, unchanged
+from dynamoxy._keyparsing import what_is_lost
 from dynamoxy._patching import (
     EMPTY_PATCH,
     AllFields,
@@ -586,6 +587,8 @@ class _WritePlan:
         self.new_version: Any = None
         # An upsert that requires the item, as it would create it without the instance's unique values.
         self.needs_item: bool = False
+        # What the item of an upsert must have: one without it gets derived attributes made of its own values.
+        self.kept: tuple[str, ...] = ()
         # The version an update stores, of an instance or not; one sent again stores another (_same_version).
         self.stores_version: str | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
@@ -631,6 +634,8 @@ class _WritePlan:
         if self.stale or (self.absent and item is not None):
             return True
         if self.unique_values_changed(item):
+            return True
+        if item is not None and any(name not in item for name in self.kept):
             return True
         rendered_from = self.rendered_from
         if rendered_from is not None and item is None and self.upsert:
@@ -3544,16 +3549,40 @@ class Repository[M]:
         )
         if needs_item:
             parts.append(schema._path(schema.partition_key.attribute).exists())
+        by_key: dict[str, Any] = {}
+        if (derived_specs and stored_old is None) or (upsert and schema._derived):
+            by_key = self._known_by_key(target, source, key)
+        # Derived attributes that the actions leave alone: a created item gets them. An existing one keeps its own, and
+        # when one is missing (stored before the model had it), it is made of the item's values, not of those that only
+        # a created item is known to have: `made_of` holds the attributes that such an item needs for that (#560).
+        created: dict[str, str] = {}
+        made_of: dict[str, tuple[FieldSpec, set[str]]] = {}
+        if upsert and schema._derived:
+            values = {**completion, **literals, **by_key}
+            for spec in schema._derived:
+                # (A unique one is written with its guard only: a save() of the instance writes both.)
+                if spec.role is not None or spec.unique or spec in derived_specs:
+                    continue
+                rendered = schema.render_update(spec, values)
+                if rendered is None:  # a value that is missing, or that a default factory makes from the others
+                    continue
+                created[spec.attribute] = rendered
+                others = [schema.fields[name] for name in set(spec.template.fields) - by_key.keys()]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                if others:
+                    filled_in = {other.attribute for other in others if other.name in completion and other.stored}
+                    made_of[spec.attribute] = (spec, {spec.attribute, *filled_in})
         needs_read = (bool(unique_touched) or bool(unfit)) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
         if derived_specs and stored_old is None:
             needs_read = needs_read or any(
-                name not in assigned
+                name not in assigned and name not in by_key
                 for spec in derived_specs
                 for name in spec.template.fields  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-union-attribute]
             )
-        if needs_read:
+        # An upsert whose item turns out to lack one is planned again, unless its request must stay the same.
+        looks = bool(made_of) and stored_old is None and (fresh or not standalone or write_seed is not None)
+        if needs_read or looks:
             stored_old = await self._get_raw(key)
             if stored_old is None and not upsert:
                 raise ItemNotFoundError(
@@ -3564,6 +3593,11 @@ class Repository[M]:
             schema.check_separators(
                 [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], completion
             )
+        if stored_old is not None:
+            for name, (spec, needed) in list(made_of.items()):
+                if not needed <= stored_old.keys():
+                    derived_specs.append(spec)
+                    del created[name], made_of[name]
         if derived_specs:
             known: dict[str, Any] = {}
             given: list[str] = []  # fields of `separated` that the update gives another value
@@ -3601,7 +3635,7 @@ class Repository[M]:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
             if stored_old is None:
-                known.update(self._key_field_values(key))  # a template may use them; a created item has them
+                known.update(by_key)  # a template may use them; a created item has them
             else:
                 while storing := self._read_missing(source, stored_old, actions_list, derived_specs, known, now):
                     # Changes of the item like those of the caller's actions: a unique value needs its guard,
@@ -3657,24 +3691,16 @@ class Repository[M]:
                         for attribute in operand_roots(action.operand):
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
                 parts.extend(_unchanged_conditions(rendered_from))
-        if upsert:
-            # Derived attributes the actions do not affect: rendered from what a created item holds,
-            # and only written when missing (existing items keep theirs). A value of a default
-            # factory that the completion left to the reads is not known: derived attributes built
-            # from it are left out too, rather than rendered from made-up values.
-            created = {**completion, **literals}
-            for spec in schema.fields.values():
-                if spec.template is None or spec.role is not None or spec in derived_specs:
-                    continue
-                if spec.unique:  # only with its guard: a save() of the instance writes both
-                    continue
-                rendered = schema.render_update(spec, created)
-                if rendered is not None:
-                    actions_list.append(schema._path(spec.attribute).set_if_not_exists(rendered))
+        actions_list.extend(schema._path(name).set_if_not_exists(rendered) for name, rendered in created.items())
         # The read (for unique values or derived attributes) found no item: an upsert creates it
         # only if it is still missing, since an item another writer created meanwhile has a guard
         # of its own unique value to delete, and its own values to render derived attributes from.
         absent = needs_read and stored_old is None
+        # The same condition whether it found an item or not: a repeat with a token must be the same request.
+        kept = sorted(set().union(*(needed for _, needed in made_of.values()))) if not (absent or checked) else []
+        if kept:
+            whole = and_(*(schema._path(name).exists() for name in kept))
+            parts.append(schema._path(schema.partition_key.attribute).not_exists() | whole)
         guarded: dict[str, Any] | None = None
         if unique_touched and stored_old is not None:
             parts.extend(self._guard_conditions(stored_old, unique_touched))
@@ -3783,6 +3809,7 @@ class Repository[M]:
         write.checked = checked
         write.stores_version = stored_version
         write.needs_item = needs_item
+        write.kept = tuple(kept)
         if instance is not None:
             write.call = (tuple(actions), condition, upsert)
             write.new_version = stored_version
@@ -4000,6 +4027,29 @@ class Repository[M]:
                     values[spec.name] = spec.codec.decode(target[spec.attribute])
                 except (ValueError, TypeError):
                     continue
+        return values
+
+    def _known_by_key(self, target: Any, source: M | None, key: dict[str, Any]) -> dict[str, Any]:
+        """The values, by field, that every item stored under ``key`` has: those that ``target`` gave for it.
+
+        A field that a template of the key formats (``{created_at:%Y-%m}``) is not one: the key says a part of it.
+        """
+        schema = self.schema
+        values = {**self._key_field_values(key), **schema._key_part(key, [])}
+        exact = {
+            name
+            for spec in schema._templated_keys
+            if spec.template is not None and not spec.template.allow_ambiguous
+            for name, form in spec.template.placeholders
+            if name not in values and what_is_lost(schema.fields[name].codec, form) is None
+        }
+        if exact and source is not None:
+            state = schema.state(source)
+            if state is None or not state.partial:  # (a projection may not have read them)
+                values |= {name: schema.adapter.get(source, name) for name in exact}
+        elif exact:
+            given = self._field_values_of(target)
+            values |= {name: schema.fields[name].validate(given[name]) for name in exact & given.keys()}
         return values
 
     def _values_in_key(self, key: dict[str, Any]) -> dict[str, Any]:
@@ -4237,6 +4287,7 @@ class Repository[M]:
         without a default must be set by the actions (``User.name.set_if_not_exists("Ada")``).
         Key targets give ``X | None`` and set fields no default, since ``if_not_exists`` would
         replace an existing item's ``None`` or empty set: a created item reads those.
+        An older item that lacks a derived attribute is read, and gets it made of its own values (ADR 0068).
 
         Example::
 

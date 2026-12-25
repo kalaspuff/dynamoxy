@@ -740,7 +740,7 @@ any I/O. `X | None` and set fields of key targets get no default, since `if_not_
 replace an existing item's `None` or empty set: a created item reads those unless the actions set
 them. For templated keys, pass the key as field values
 (`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
-dict of them).
+dict of them). An older item that lacks a derived attribute gets it made of its own values: the upsert reads it.
 
 ### Partial updates
 
@@ -920,7 +920,8 @@ async def rename(user_id: str, name: str) -> User:
 
 Three tries suit an item that people edit. On one that many writers change (a balance), try more often and wait a random moment longer each time.
 
-`update()`, `delete()` and the `add()`/`increment()` of an instance check the version too;
+`update()`, `delete()` and the `add()`/`increment()` of an instance check the version too, and for an item
+stored before the model had one, loaded with `version` `None`, that it still has none;
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
 (an HTTP `If-Match`) needs no read:
 `users.update(User.user_id.eq(user_id), User.name.set(name), condition=User.version == expected)`
@@ -1079,7 +1080,7 @@ class Order(Model, table="app", entity="Order"):
   `None`, or a value its codec stores as no attribute (an empty set), raises `ValidationError`,
   since no index entry can have it.
 - Updating `status` recomputes `gsi1pk` (an update by key reads the item first when the template needs
-  fields the update does not set, those of the key too; one of a loaded instance does not. Both require them unchanged when it writes: an update by key reads again if
+  fields that neither the update sets nor the key gives; one of a loaded instance does not. Both require them unchanged when it writes: an update by key reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(Order.customer_id.eq("c1")).all()` returns both entity types,
   decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each

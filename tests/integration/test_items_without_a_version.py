@@ -139,7 +139,7 @@ async def test_a_write_gives_the_item_its_first_version(
     tables: dynamoxy.Client, model: type[Any], write: Callable[..., Awaitable[None]], version: dict[str, Any]
 ) -> None:
     repository = await store(tables, model, **version)
-    one = await repository.get({"shelf": "s1"}, consistent=True)
+    one = await repository.get_or_raise({"shelf": "s1"}, consistent=True)
     assert one.version is None
     await write(repository, one)
     item = await stored(repository)
@@ -168,7 +168,7 @@ async def test_a_write_over_another_writers_is_refused(
     tables: dynamoxy.Client, model: type[Any], write: Callable[..., Awaitable[None]], others: str
 ) -> None:
     repository = await store(tables, model)
-    one = await repository.get({"shelf": "s1"}, consistent=True)
+    one = await repository.get_or_raise({"shelf": "s1"}, consistent=True)
     if others == "update":
         await repository.update({"shelf": "s1"}, model.label.set("theirs"))
     else:
@@ -234,7 +234,7 @@ async def test_a_cut_write_made_again(
     """It is applied once, or refused; another writer's change between the two is never undone."""
     async with testing.memory_client(tables=MODELS, retry=dynamoxy.RetryPolicy(max_attempts=1)) as client:
         repository = await store(client, model)
-        one = await repository.get({"shelf": "s1"}, consistent=True)
+        one = await repository.get_or_raise({"shelf": "s1"}, consistent=True)
         cut = False
 
         async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
