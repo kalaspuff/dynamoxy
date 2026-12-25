@@ -7,6 +7,7 @@ the nested document refuses, would be stored and leave an item that no longer re
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -39,6 +40,7 @@ class Job(Model, table="nested-jobs"):
     counts: Attr[dict[str, int]] = field(default_factory=dict)
     maybe: Attr[dict[str, int | None]] = field(default_factory=dict)
     names: Attr[list[str]] = field(default_factory=list)
+    score: Attr[int] = field(default=0)
     by_name: Attr[dict[str, Limits]] = field(default_factory=dict)
 
 
@@ -48,6 +50,7 @@ class PydanticJob(PydanticModel, table="nested-pydantic-jobs"):
     counts: dict[str, int] = pydantic.Field(default_factory=dict)
     maybe: dict[str, int | None] = pydantic.Field(default_factory=dict)
     names: list[str] = pydantic.Field(default_factory=list)
+    score: int = 0
     by_name: dict[str, PydanticLimits] = pydantic.Field(default_factory=dict)
 
 
@@ -165,6 +168,12 @@ UNTYPED: dict[str, tuple[str, Callable[[], Any]]] = {
     "a text as a default": ("counts", lambda: F("counts", "b").set_if_not_exists("x")),
     "a fraction added to an int": ("counts", lambda: F("counts", "a").add(0.5)),
     "a fraction in arithmetic": ("counts", lambda: F("counts", "a").set(F("counts", "a") + 0.5)),
+    "a fraction, as a default in arithmetic": (
+        "counts",
+        lambda: F("counts", "z").set(F("counts", "z").if_not_exists(0.5) + 1),
+    ),
+    "a number added to a missing text": ("limits", lambda: F("limits", "note").add(1)),
+    "None as a default of a number": ("score", lambda: F("score").set_if_not_exists(None)),
     "a number in a list of texts": ("names", lambda: F("names", 0).set(5)),
     "a number appended to it": ("names", lambda: F("names").append([5])),
     "a number put before it": ("names", lambda: F("names").prepend([5])),
@@ -210,6 +219,12 @@ async def test_untyped_paths_store_what_fits(model: Any, client: dynamoxy.Client
     assert (updated.counts, updated.maybe, updated.names) == ({"a": 3, "b": 7}, {"a": None}, ["x", "y"])
     assert (updated.limits.tries, updated.limits.note, updated.limits.seen) == (3, None, {"k"})
     assert updated.by_name["m"].label == "c"
+
+
+@pytest.mark.parametrize("model", MODELS)
+async def test_what_dynamodb_has_no_type_for_is_refused(model: Any, client: dynamoxy.Client) -> None:
+    with pytest.raises(dynamoxy.ValidationError, match="cannot store a value of type datetime"):
+        await client.model(model).update(path(model, "job_id").eq("1"), F("limits", "tries").set(datetime.now(UTC)))
 
 
 class Payload(Model, table="nested-payloads"):

@@ -74,7 +74,7 @@ from dynamoxy._patching import (
 from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
-from dynamoxy.codecs import Codec, IntCodec, OptionalCodec
+from dynamoxy.codecs import AnyCodec, Codec, IntCodec, OptionalCodec, RootModelCodec
 from dynamoxy.constraints import (
     GUARD_PREFIX,
     MissingGuard,
@@ -1961,22 +1961,30 @@ class Repository[M]:
         amounts: list[Any] = []  # numbers added
         values: list[tuple[Any, bool]] = []
         if action.kind == "SET":
-            if steps or isinstance(operand, ListAppend):
+            nothing = (
+                isinstance(operand, IfNotExists)
+                and isinstance(operand.default, Value)
+                and operand.default.value is None
+            )
+            if steps or nothing or isinstance(operand, ListAppend):
                 values = stored_literals(operand)
             if isinstance(operand, Arithmetic):
-                amounts = [part.value for part in (operand.left, operand.right) if isinstance(part, Value)]
+                amounts = [value for part in (operand.left, operand.right) for value, _ in stored_literals(part)]
         elif action.kind == "ADD" and isinstance(operand, Value):
             if isinstance(operand.value, (set, frozenset)):
                 values = [(operand.value, False)]
             else:
                 amounts = [operand.value]
-        if type(codec.inner if isinstance(codec, OptionalCodec) else codec) is IntCodec:
+        inner = codec
+        while isinstance(inner, (OptionalCodec, RootModelCodec)):
+            inner = inner.inner
+        # The sum is what must read back: for a number that means a whole amount where the field takes whole ones.
+        if isinstance(inner, (IntCodec, AnyCodec)) or inner.dynamo_type not in (None, "N"):
             values += [(amount, False) for amount in amounts]
         for value, part in values:
-            try:
-                stored = _core.value_from_wire(_core.value_to_wire(value))
-            except (TypeError, ValueError, ValidationError):
-                continue  # no value of DynamoDB's: said when the request is built
+            stored = _as_stored(value)
+            if stored is MISSING:
+                continue  # said when the request is built
             problem = unreadable_value(codec, stored, part=part)
             if problem is not None:
                 at = f" (at {action.path.shown()})" if steps else ""
@@ -2006,7 +2014,10 @@ class Repository[M]:
             if member.empty() is MISSING and not member.has_default:
                 problem = "is required and cannot be removed: set a value instead"
         elif action.kind == "SET" and isinstance(given, Value) and given.value is not None:
-            value = member.codec.decode(given.value)
+            value = given.value if action.path._encoder is not None else _as_stored(given.value)
+            if value is MISSING:
+                return action  # said when the request is built
+            value = member.codec.decode(value)
             try:
                 checked = member.validate(value)
             except ValueError as error:
@@ -6116,6 +6127,14 @@ def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[s
 def _lock_name(key: Mapping[str, Any]) -> str:
     """One name per item key, whatever the order of its attributes (keys hold strings, numbers, binary)."""
     return repr(sorted((name, stored_identity(value)) for name, value in key.items()))
+
+
+def _as_stored(value: Any) -> Any:
+    """``value`` as a read gives it once it is stored, or ``MISSING`` for one that DynamoDB has no type for."""
+    try:
+        return _core.value_from_wire(_core.value_to_wire(value))
+    except (TypeError, ValueError, ValidationError):
+        return MISSING
 
 
 def _shares_table(schema: ModelSchema) -> bool:
