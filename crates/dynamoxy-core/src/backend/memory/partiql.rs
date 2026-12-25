@@ -1991,10 +1991,11 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         ));
     }
     if let Some(token) = &input.client_request_token
-        && token.chars().count() > 36
+        && (token.is_empty() || token.chars().count() > 36)
     {
+        let bound = if token.is_empty() { "greater than or equal to 1" } else { "less than or equal to 36" };
         return Err(invalid(format!(
-            "1 validation error detected: Value '{token}' at 'clientRequestToken' failed to satisfy constraint: Member must have length less than or equal to 36"
+            "1 validation error detected: Value '{token}' at 'clientRequestToken' failed to satisfy constraint: Member must have length {bound}"
         )));
     }
     for (index, request) in input.transact_statements.iter().enumerate() {
