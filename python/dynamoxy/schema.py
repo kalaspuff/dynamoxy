@@ -663,6 +663,8 @@ class FieldSpec:
         from_key: The value is read from the key, whose template has the field (ADR 0061): always
             (``True``: the field is not an attribute of the item, and writes do not store it) or
             for items without the attribute (``"if_missing"``: writes store it).
+        relies_on: For a derived key: the fields whose constraints keep two items from one key (ADR 0067).
+            The model's schema sets it.
     """
 
     name: str
@@ -685,6 +687,7 @@ class FieldSpec:
     path: FieldPath[Any] | None = None
     separators: tuple[tuple[str, str], ...] = ()
     from_key: FromKeyMode = False
+    relies_on: tuple[str, ...] = ()
 
     @property
     def stored(self) -> bool:
@@ -1359,9 +1362,11 @@ class ModelSchema:
             if template is None or template.allow_ambiguous:
                 continue
             found = collision(template, self.fields)
+            held: dict[str, FieldSpec] = {}
             if found is not None:
-                found = self._held_to_limits(template, found)
+                found, held = self._held_to_limits(template, found)
             if found is None:
+                self.fields[name].relies_on = self._relied_on(template, held)
                 continue
             example = ""
             if found.text is not None:
@@ -1379,8 +1384,8 @@ class ModelSchema:
                 f"keep it with template={keep!r}, and make sure in your code that no two items get one key"
             )
 
-    def _held_to_limits(self, template: KeyTemplate, found: Collision) -> Collision | None:
-        """What is left of ``found`` with the constraints that pydantic checks (``None``: nothing).
+    def _held_to_limits(self, template: KeyTemplate, found: Collision) -> tuple[Collision | None, dict[str, FieldSpec]]:
+        """What is left of ``found`` with the constraints that pydantic checks (``None``: nothing), and those fields.
 
         If they tell the values apart, writes run pydantic's validators of the fields that it takes: pydantic itself
         does not check what ``model_copy(update=...)`` and ``model_construct()`` put into an instance.
@@ -1391,20 +1396,30 @@ class ModelSchema:
             if (limits := getattr(self.fields[name].outside_validator, "limits", None)) is not None
         }
         if not held:
-            return found
+            return found, {}
         left = collision(template, {**self.fields, **held})
         if left is not None:
-            return left
-        for name in tuple(held):
-            fewer = {other: spec for other, spec in held.items() if other != name}
-            if collision(template, {**self.fields, **fewer}) is None:
-                held = fewer  # the key does not need this one
-        for name in held:
+            return left, {}
+        for name in self._relied_on(template, held):
             # Pydantic's own check, whole: these constraints are only what the text of a key depends on.
             spec = self.fields[name]
             if spec.outside_validator is not None and spec.outside_validator not in spec.validators:
                 spec.validators = (*spec.validators, spec.outside_validator)
-        return None
+        return None, held
+
+    def _relied_on(self, template: KeyTemplate, held: Mapping[str, FieldSpec]) -> tuple[str, ...]:
+        """The fields without whose constraints ``template`` could give two items one key (``held``: of pydantic)."""
+        fields = {**self.fields, **held}
+        relied = []
+        for name in dict.fromkeys(template.fields):
+            if vars(fields[name].text_limits()) == vars(Constraints()):
+                continue
+            free = {**fields, name: dataclasses.replace(fields[name], constraints=Constraints())}
+            if collision(template, free) is None:
+                fields = free  # the key does not need this one
+            else:
+                relied.append(name)
+        return tuple(relied)
 
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
@@ -1797,6 +1812,28 @@ class ModelSchema:
         if self.key_parsers and rendered is not None and spec.role is not None:
             self._check_readable_key({spec.attribute: rendered})
         return rendered
+
+    def render_update(self, spec: FieldSpec, values: Mapping[str, Any]) -> str | None:
+        """The value of the templated field ``spec`` for the ``values`` that an update leaves.
+
+        They may be computed (``add()``) or stored long ago, so no validation has seen them: those that the key
+        relies on are checked here, before anything is written.
+
+        Raises:
+            ValidationError: A value breaks a constraint that keeps two items from one key.
+        """
+        for name in spec.relies_on:
+            value = values.get(name)
+            if value is None:
+                continue
+            try:
+                self.fields[name].validate(value)
+            except ValueError as error:
+                raise validation_error(
+                    f"{self.model.__name__}.{name}: {error} (the {spec.name} of two items could be the same otherwise)",
+                    [FieldError(name, str(error), value)],
+                ) from None
+        return self.render_template(spec, values)
 
     def _check_readable_key(self, key: Mapping[str, Any]) -> None:
         """Refuses a key to write from which the ``from_key`` fields could not be read.

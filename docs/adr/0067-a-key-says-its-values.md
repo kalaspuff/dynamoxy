@@ -21,6 +21,8 @@ number, or `"{day:%Y%m%d}{user_id}"` give no two items one key, and are stored i
   `min_length`/`max_length` and `pattern` are used. `{n:03d}` alone has no fixed width, as 1000 has four digits: with `ge=0, le=999` it has. Constraints
   followed by a validator that may change the value are not used, nor pydantic's where the model does not validate assignments. Where a template is safe only by pydantic's
   lengths and bounds, writes run pydantic's own validators of those fields, as pydantic does not check what `model_copy(update=...)` and `model_construct()` put into an instance.
+* **An update checks what it renders a key from.** `add()` and other computed values are not validated otherwise, so an `update()` that renders such an index key or unique value again
+  checks the fields whose constraints the key relies on, and raises `ValidationError` before it writes. Keys that are safe without constraints cost nothing more.
 * **Pydantic's `pattern` does not count.** It is of the syntax of Rust's regular expressions, which differs from Python's, so a second reading of it could accept a key that is not safe, or run
   a user's value through a pattern in exponential time that pydantic matches in linear time. Such a template needs a separator, a fixed length or `allow_ambiguous=True`.
 * **What is compared is the text of each value.** `{created_at:%Y-%m}` gives all times of a month one text, which is its purpose, and is no fault of the template.
@@ -42,7 +44,7 @@ accepted, and that the codec writes none is up to its author, as before.
 
 * Breaking: an application with such a key gets a `TypeError` until it adds a separator, constrains a value or names the option. Stored items are read as before; a separator changes the
   keys, so that items have to be moved. The upgrade notes say how.
-* The check takes a fraction of a millisecond per template, once per model. Calls do nothing more, but for writes of the pydantic models whose constraints a key relies on.
+* The check takes a fraction of a millisecond per template, once per model. Calls do nothing more, but for writes of models whose constraints a key relies on.
 * Some templates that are safe are refused, as the check errs on the side of refusal: names of months and platform-dependent directives of `strftime` count as any text, a pattern with a
   back reference or `IGNORECASE` too, and years count as four digits (years before 1000 may have fewer on some platforms, and are the one exception to the rule).
 * Models are checked one at a time. That two models of one table don't render the same keys is up to their prefixes and entities (ADR 0027, 0028).

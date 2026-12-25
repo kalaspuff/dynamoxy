@@ -11,7 +11,7 @@ import pytest
 from pydantic import Field
 
 import dynamoxy
-from dynamoxy import Attr, KeyTemplate, Model, PartitionKey, PydanticModel, SortKey, field, partition_key, sort_key
+from dynamoxy import Attr, F, KeyTemplate, Model, PartitionKey, PydanticModel, SortKey, field, partition_key, sort_key
 from dynamoxy.schema import schema_of
 
 
@@ -263,3 +263,47 @@ async def test_a_template_kept_by_name_reads_and_writes_the_keys_it_has(client: 
     # What the application takes on with allow_ambiguous=True, and what other templates are refused for.
     other = await seats.get_or_raise(Seat.tenant.eq("1U2"), Seat.user.eq("3"))
     assert (other.tenant, other.user) == ("1", "2U3")
+
+
+class Ranked(Model, table="ranked-520"):
+    player_id: Attr[str] = partition_key()
+    points: Attr[int] = field(ge=0, le=999)
+    bonus: Attr[int] = field(default=0, le=10)
+    player: Attr[str] = field()
+    rank: Attr[str] = field(template="P{points:03d}{player}", unique=True)
+
+
+class PydanticRanked(PydanticModel, table="pydantic-ranked-520"):
+    player_id: Annotated[str, PartitionKey()]
+    points: Annotated[int, Field(ge=0, le=999)]
+    bonus: Annotated[int, Field(le=10)] = 0
+    player: str
+    rank: Annotated[str, dynamoxy.Unique(), dynamoxy.Template("P{points:03d}{player}")] = ""
+
+
+@pytest.mark.parametrize("model", [Ranked, PydanticRanked])
+async def test_arithmetic_cannot_break_the_bounds_that_a_key_relies_on(
+    client: dynamoxy.Client, model: type[Ranked]
+) -> None:
+    """``P1010ann`` would be of 1010 and ``ann``, and of 101 and ``0ann`` (ADR 0067)."""
+    ranked = dynamoxy.Repository(client, model)
+    await ranked.create_table()
+    assert schema_of(model).fields["rank"].relies_on == ("points",)
+    first = model(player_id="1", points=100, player="ann")
+    await ranked.put(first)
+    key = model.player_id.eq("1")
+    add = F("points").add(910)
+    with pytest.raises(dynamoxy.ValidationError, match=r"points: .*less than or equal to 999 \(the rank of two items"):
+        await ranked.update(key, add)
+    with pytest.raises(dynamoxy.ValidationError, match="points"):
+        await ranked.update(first, add)
+    with pytest.raises(dynamoxy.ValidationError, match="points"):
+        await ranked.update(key, add, F("player").set("ann"), upsert=True)
+    with pytest.raises(dynamoxy.ValidationError, match="points"):
+        async with client.transaction() as tx:
+            tx.update(key, add)
+    stored = await ranked.get(key)
+    assert stored is not None
+    assert (stored.points, stored.rank) == (100, "P100ann")
+    updated = await ranked.update(key, F("points").add(899))
+    assert updated.rank == "P999ann"

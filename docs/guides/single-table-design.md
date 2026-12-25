@@ -247,7 +247,8 @@ letter (`"T{tenant_id}U{n}"`), members of an `Enum` of which none starts another
 (`min_length=2, max_length=2`), and a padded number whose bounds fit its width (`{n:03d}` with `ge=0, le=999`; without
 them, 1000 has four digits). Constraints do not count if the field has validators too, which may change the value after them.
 Pydantic's lengths and bounds count as well, and writes then check them again, also of an instance from `model_copy(update=...)`. Its
-`pattern=` does not count: put a separator there, or use a fixed length.
+`pattern=` does not count: put a separator there, or use a fixed length. An `update()` whose arithmetic (`add()`) breaks a bound that an
+index key or unique value relies on raises `ValidationError` before anything is written.
 What a codec of your own writes is not known: put a separator beside it, and let it write none.
 
 A format that cuts text (`{user_id:.8}`) or pads it (`{user_id:>8}`) gives different values one text on its own. That is

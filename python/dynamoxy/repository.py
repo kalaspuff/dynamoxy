@@ -3231,7 +3231,7 @@ class Repository[M]:
                             if spec.unique:
                                 unique_touched.append(spec)
             for spec in derived_specs:
-                rendered = schema.render_template(spec, known)
+                rendered = schema.render_update(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
                 if spec.unique:
                     literals[spec.name] = rendered  # a template renders text, which its field holds as is
@@ -3261,7 +3261,7 @@ class Repository[M]:
                     continue
                 if spec.unique:  # only with its guard: a save() of the instance writes both
                     continue
-                rendered = schema.render_template(spec, created)
+                rendered = schema.render_update(spec, created)
                 if rendered is not None:
                     actions_list.append(schema._path(spec.attribute).set_if_not_exists(rendered))
         # The read (for unique values or derived attributes) found no item: an upsert creates it
