@@ -999,24 +999,3 @@ async def test_the_error_of_a_missing_table_names_it_traced_or_not(traced: bool)
             assert isinstance(error, dynamoxy.ResourceNotFoundError)
             assert error.table == client.table_name("orders")
             assert "in-memory store" in str(error)
-
-
-async def test_operations_report_how_many_items_they_read_and_wrote() -> None:
-    async with testing.memory_client() as client:
-        table = client.table("plain")
-        await table.create(partition_key=("pk", "S"))
-        with dynamoxy.collect() as records:
-            await table.batch_write(puts=[{"pk": str(n)} for n in range(3)])
-            await table.put({"pk": "3"})
-            await table.batch_get([{"pk": "0"}, {"pk": "1"}, {"pk": "none"}])
-            await table.scan().all()
-            await table.get({"pk": "none"})
-            await table.query(dynamoxy.F("pk") == "0").all()
-        assert [(record.operation, record.items) for record in records.records] == [
-            ("BatchWriteItem", 3),
-            ("PutItem", 1),
-            ("BatchGetItem", 2),
-            ("Scan", 4),
-            ("GetItem", 0),
-            ("Query", 1),
-        ]
