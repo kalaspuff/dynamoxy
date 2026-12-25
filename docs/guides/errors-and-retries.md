@@ -6,6 +6,7 @@ Most code needs only a few errors; the [errors reference](../reference/errors.md
 all.
 
 <!-- example: setup
+import contextlib
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
@@ -456,7 +457,6 @@ A few more cases are rare, and telling them apart would make every write slower 
 | --- | --- |
 | Without a `version()`, another writer changes a value and changes it back: a `save()` cannot see that it was changed. | A `version()` |
 | Without a `version()`, a copy or pickle of an instance, made after a `save()` or `batch_put()` of it was cut, does not know of that write. A field that is set back to its old value on the copy, and then an `update()` of the copy, leave the cut write's value in the field. | A `version()`, or `refresh()` the copy first |
-| Without a `version()`, an `update()` is answered after another task refreshed and deleted the instance: it replaces what was assigned since. | A `version()`, or an instance for each task |
 | Without a `version()`, a `save()` is refused, though nothing is lost, after three calls of one instance overlapped, or two that changed the same attribute. | `refresh()`, or an instance for each task |
 | Without a `version()`, in a model with `unique` fields, the first `update(token=...)` after a cut `save()` raises `IdempotentParameterMismatchError`. The update was not applied. | `refresh()` the instance after the cut `save()`. After the error too, and then give the update a new token |
 | A codec writes another text each time (it encrypts, say) for a type without `__eq__`: once another writer changed the field, a `save()` after an `update()` is refused, though you assigned nothing. | An `__eq__` of the type that compares the value |
@@ -481,6 +481,7 @@ being applied twice, both by the request's idempotency key (an `Idempotency-Key`
   is DynamoDB's `ClientRequestToken`, unique across the account, and names one write or one
   transaction: another write with it is refused with `IdempotentParameterMismatchError`, so give the
   writes of a request that are not in one transaction tokens of their own (`f"{key}:debit"`).
+  [Make it once](#one-token-for-each-request), before the first attempt.
 
 <!-- example: setup
 from datetime import datetime
@@ -515,6 +516,41 @@ async def withdraw(request_id: str, account_id: str, amount: Decimal) -> Account
 assert (await withdraw(request_id, "a1", amount)).balance == 90
 assert (await withdraw(request_id, "a1", amount)).balance == 90  # the retry
 ```
+
+### One token for each request
+
+A token made for each attempt protects nothing: two different tokens name two writes, and both can be applied.
+
+<!-- example: skip: wrong on purpose -->
+
+```python
+# Wrong: when the first attempt was applied and its answer lost, the second one withdraws again.
+for _ in range(3):
+    with contextlib.suppress(dynamoxy.WriteOutcomeUnknownError):
+        return await accounts.update(Account.account_id.eq("a1"), Account.balance.add(-10), token=str(uuid.uuid4()))
+```
+
+Make it outside whatever repeats the call. When a caller sends the request again, only the caller can do that: take its
+idempotency key.
+
+```python
+async def withdraw_once(account_id: str, amount: Decimal) -> Account:
+    token = str(uuid.uuid4())  # one for all attempts
+    for _ in range(3):
+        with contextlib.suppress(dynamoxy.WriteOutcomeUnknownError):
+            return await accounts.update(Account.account_id.eq(account_id), Account.balance.add(-amount), token=token)
+    raise TimeoutError("it may have been withdrawn")
+```
+
+<!-- example: setup
+await accounts.create(Account(account_id="often-tried", balance=Decimal(100)))
+dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=3)  # the first call is cut
+assert (await withdraw_once("often-tried", Decimal(10))).balance == 90
+dynamoxy.testing.clear_faults(client)
+-->
+
+### What a token costs and tells
 
 A write with a token runs as a transaction of that one operation with the token as its
 `ClientRequestToken`: it costs twice the write units, an update by key, or of an instance of a
