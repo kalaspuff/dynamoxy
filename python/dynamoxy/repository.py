@@ -420,6 +420,7 @@ class _Hooked(NamedTuple):
     left: dict[str, Any]  # copies of what the hooks made of them
     beside: _Beside
     beside_left: _Beside
+    reads: object  # ``ModelState.reads`` then
 
     def undo(self, schema: ModelSchema, instance: Any) -> None:
         """Puts back what the hooks changed, but for what was assigned since.
@@ -427,12 +428,14 @@ class _Hooked(NamedTuple):
         The put was not made: made again, its hooks start from what the application gave the instance, and what they had
         made of an older value is no change that would undo another write.
         """
-        for name, value in self.called.items():
+        state = schema.state(instance)
+        same = state is None or state.reads is self.reads  # else it took other values since, which may be newer
+        for name, value in self.called.items() if same else ():
             if not schema.differs(name, schema.adapter.get(instance, name), self.left[name]):
                 schema.adapter.set(instance, name, _copied(value))
-        extra, private = (getattr(instance, name, None) or {} for name in _PYDANTIC_BESIDE)
-        for now, then, left in zip((vars(instance), extra, private), self.beside, self.beside_left, strict=True):
+        for place, then, left in zip((None, *_PYDANTIC_BESIDE), self.beside, self.beside_left, strict=True):
             for name in then.keys() | left.keys():
+                now = vars(instance) if place is None else getattr(instance, place)
                 before, after = then.get(name, _ABSENT), left.get(name, _ABSENT)
                 if before is after or now.get(name, _ABSENT) is not after:
                     continue
@@ -2496,13 +2499,50 @@ class Repository[M]:
         ``repeat_guard`` (an idempotency token of the application's) it also requires that the
         item does not hold that id yet (ADR 0046).
         """
+        ran: list[_Hooked] = []
+        try:
+            return await self._plan_put_steps(
+                ran,
+                instance,
+                mode,
+                condition,
+                prepared=prepared,
+                planned=planned,
+                standalone=standalone,
+                version_seed=version_seed,
+                write_seed=write_seed,
+                repeat_guard=repeat_guard,
+                view=view,
+                operation=operation,
+            )
+        except BaseException:  # nothing was sent
+            for hooked in ran:
+                hooked.undo(self.schema, instance)
+            raise
+
+    async def _plan_put_steps(
+        self,
+        ran: list[_Hooked],
+        instance: M,
+        mode: WriteMode,
+        condition: Condition | None,
+        *,
+        prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None,
+        planned: _WritePlan | None,
+        standalone: bool,
+        version_seed: str | None,
+        write_seed: str | None,
+        repeat_guard: bool,
+        view: _View | None,
+        operation: str | None,
+    ) -> _WritePlan:
+        """:meth:`_plan_put`, which adds to ``ran`` what the hooks changed."""
         schema = self.schema
         hooks = self.client.hooks
         fresh = prepared is not None
         state = schema.state(instance)
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
-        held: _Held | None = None
         hooked: _Hooked | None = None
         # Before any await but that of the first hooks: with the values it stores. Planned again, it stores these all
         # the same.
@@ -2518,14 +2558,9 @@ class Repository[M]:
             elif hooks.has("before_save", type(instance)):
                 held = self._held(instance)
                 hooked = await self._run_before_save(instance, mode)
-            try:
-                if held is not None:
-                    self._refuse_replaced(instance, f"{mode}()", held, edited)
-                prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
-            except BaseException:
-                if hooked is not None:
-                    hooked.undo(schema, instance)
-                raise
+                ran.append(hooked)
+                self._refuse_replaced(instance, f"{mode}()", held, edited)
+            prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
         if basis is None:
             basis = _Basis(state)
         if basis.item is None:
@@ -2993,11 +3028,15 @@ class Repository[M]:
         schema = self.schema
         get = functools.partial(schema.adapter.get, instance)
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
-        beside = _beside(schema, instance)
+        beside, state = _beside(schema, instance), schema.state(instance)
+        reads = state.reads if state is not None else None
 
         def changed() -> _Hooked:
             called = {name: value for name, value in held.items() if schema.differs(name, value, get(name))}
-            return _Hooked(called, {name: _copied(get(name)) for name in called}, beside, _beside(schema, instance))
+            if state is not None and state.reads is not reads:
+                called = {}  # another task's answer or read replaced its values meanwhile: these are no hook's
+            left = {name: _copied(get(name)) for name in called}
+            return _Hooked(called, left, beside, _beside(schema, instance), reads)
 
         try:
             await self.client.hooks.run("before_save", instance, self._context(operation))
@@ -5920,6 +5959,39 @@ class Repository[M]:
                 f"{self.model_class.__name__} has unique attributes; batch writes cannot maintain them "
                 "(use create/save or a transaction)"
             )
+        ran: list[tuple[M, _Hooked]] = []
+        try:
+            prepared = await self._prepare_batch(items, ran)
+        except BaseException:  # nothing was sent
+            self._undo_hooks(ran)
+            raise
+        if not prepared:
+            return
+        try:
+            left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
+        except BaseException as error:
+            for instance, _, _, basis, _ in prepared.values():
+                note_loose(self.schema.state(instance), basis)
+            if isinstance(error, Exception):  # one that was cut leaves what the hooks made, as a single put does
+                self._undo_hooks(ran)
+            raise
+        for identity in left:  # a request that failed may have been applied
+            instance, _, _, basis, _ = prepared[identity]
+            note_loose(self.schema.state(instance), basis)
+        done = [entry for identity, entry in prepared.items() if identity not in left]
+        if len(done) < len(ran):
+            self._undo_hooks(ran, [entry[0] for entry in done])
+        for instance, item, changes, basis, puts in done:
+            state = self.schema.state(instance)
+            if state is not None:
+                state.note_write(item, puts)
+            self._apply(instance, changes, item, basis)
+        await self._run_hooks("after_save", [entry[0] for entry in done], "batch_put", left, output)
+
+    async def _prepare_batch(
+        self, items: Iterable[M], ran: list[tuple[M, _Hooked]]
+    ) -> dict[Any, tuple[M, dict[str, Any], dict[str, Any], _Basis, int]]:
+        """The puts of :meth:`batch_put` by key; adds to ``ran`` what the hooks changed."""
         # By key: DynamoDB refuses a request that writes one key twice, so the last item wins.
         prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any], _Basis, int]] = {}
         hooks = self.client.hooks
@@ -5928,34 +6000,24 @@ class Repository[M]:
         for instance in items:  # before any hook runs
             self._refuse_partial(instance, "batch_put()")
         for instance in items:
-            called = None
+            hooked = None
             if hooks.has("before_save", type(instance)):
-                called = (await self._run_before_save(instance, "batch_put")).called
+                hooked = await self._run_before_save(instance, "batch_put")
+                ran.append((instance, hooked))
             item, changes, _ = self._prepare(instance, "batch")
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
             basis = _Basis(state)
-            basis.item, basis.called = item, called
+            basis.item, basis.called = item, hooked.called if hooked is not None else None
             prepared[identity] = (instance, item, changes, basis, state.puts if state is not None else 0)
-        if not prepared:
-            return
-        try:
-            left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
-        except BaseException:
-            for instance, _, _, basis, _ in prepared.values():
-                note_loose(self.schema.state(instance), basis)
-            raise
-        for identity in left:  # a request that failed may have been applied
-            instance, _, _, basis, _ = prepared[identity]
-            note_loose(self.schema.state(instance), basis)
-        done = [entry for identity, entry in prepared.items() if identity not in left]
-        for instance, item, changes, basis, puts in done:
-            state = self.schema.state(instance)
-            if state is not None:
-                state.note_write(item, puts)
-            self._apply(instance, changes, item, basis)
-        await self._run_hooks("after_save", [entry[0] for entry in done], "batch_put", left, output)
+        return prepared
+
+    def _undo_hooks(self, ran: list[tuple[M, _Hooked]], written: Sequence[M] = ()) -> None:
+        """Puts back what the hooks of a batch changed, but in the instances that were ``written``."""
+        for instance, hooked in reversed(ran):
+            if not any(instance is one for one in written):
+                hooked.undo(self.schema, instance)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:
         """Deletes many items by instance or key (managed ``BatchWriteItem``; not atomic).

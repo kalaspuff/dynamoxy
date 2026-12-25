@@ -238,6 +238,169 @@ async def test_a_transaction_that_is_not_made_leaves_nothing_of_the_hooks(
         assert (await cards.stored())["number"] == ("#8765" if failure == "after" else "#4321")
 
 
+class Sealing(Model, table="sealing-cards"):
+    """Its hook seals what it finds, also a second time."""
+
+    id: Attr[str] = partition_key()
+    number: Attr[str] = field(default="")
+    email: Attr[str] = field(default="", unique=True)
+
+
+class PlainSealing(Model, table="sealing-cards-without-guards"):
+    id: Attr[str] = partition_key()
+    number: Attr[str] = field(default="")
+
+
+def seal(card: Any, _: HookContext) -> None:
+    card.number = f"sealed({card.number})"
+
+
+@pytest.mark.parametrize("how", ["save", "put", "transaction"])
+async def test_a_read_that_fails_while_a_put_is_planned_leaves_nothing_of_its_hooks(
+    client: dynamoxy.Client, how: str
+) -> None:
+    await client.create_tables(Sealing)
+    client.hooks.add("before_save", seal, model=Sealing)
+    cards = client.model(Sealing)
+    card = Sealing(id="1", number="1234", email="a@example.com")
+
+    async def throttle(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        raise dynamoxy.ThrottlingError("too many")
+
+    async def write() -> None:
+        if how == "transaction":
+            async with client.transaction() as tx:
+                tx.put(card)
+        else:
+            await getattr(cards, how)(card)
+
+    remove = client.use(throttle)
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await write()
+    assert card.number == "1234"
+    remove()
+    await write()
+    item = await cards.table.get(ID, consistent=True)
+    assert item is not None
+    assert item["number"] == "sealed(1234)"
+
+
+@pytest.mark.parametrize("how", ["batch_put", "writer"])
+@pytest.mark.parametrize("failure", ["throttled", "invalid"])
+async def test_a_batch_that_fails_leaves_nothing_of_the_hooks(client: dynamoxy.Client, how: str, failure: str) -> None:
+    await client.create_tables(PlainSealing)
+    client.hooks.add("before_save", seal, model=PlainSealing)
+    cards = client.model(PlainSealing)
+    one, other = (PlainSealing(id=name, number=name * 4) for name in ("1", "2"))
+    fails = True
+
+    def spoil(card: Any, _: HookContext) -> None:
+        if fails and card is other and failure == "invalid":
+            card.id = ""
+
+    client.hooks.add("before_save", spoil, model=PlainSealing)
+
+    async def throttle(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if fails and failure == "throttled":
+            left = request.params["requests"][1:]
+            request.params["requests"] = request.params["requests"][:1]
+            response = await call_next(request)
+            response.output["unprocessed"] = left
+            return response
+        return await call_next(request)
+
+    async def write(*each: PlainSealing) -> None:
+        if how == "batch_put":
+            await cards.batch_put(each)
+            return
+        writer = client.batch_writer()
+        for card in each:
+            await writer.put(card)
+        await writer.flush()
+
+    client.use(throttle)
+    with pytest.raises((dynamoxy.DynamoxyError, ValueError)):
+        await write(one, other)
+    assert (other.id, other.number) == ("2", "2222")
+    fails = False
+    await write(other)
+    item = await cards.table.get({"id": "2"}, consistent=True)
+    assert item is not None
+    assert item["number"] == "sealed(2222)"
+    if how == "batch_put" and failure == "invalid":  # (A writer keeps the other in its queue.)
+        assert one.number == "1111"
+    if failure == "throttled":  # as far as the answer said, it was written
+        assert one.number == "sealed(1111)"
+
+
+@pytest.mark.parametrize("newer", ["refresh", "update"])
+@pytest.mark.parametrize("when", ["hook", "request"])
+async def test_a_failed_put_puts_no_older_value_over_what_another_task_read(
+    client: dynamoxy.Client, newer: str, when: str
+) -> None:
+    cards = Cards(client, Card)
+    card = await cards.loaded(Card)
+    other = await cards.repository.get_or_raise(Card.id.eq("1"), consistent=True)
+    fails = True
+
+    async def renew() -> None:
+        if newer == "refresh":
+            await cards.repository.update(other, Card.holder.set("Grace"))
+            await cards.repository.refresh(card)
+        else:
+            await cards.repository.update(card, Card.holder.set("Grace"))
+
+    async def wait(one: Any, _: HookContext) -> None:
+        if fails and when == "hook" and one is card:
+            await asyncio.create_task(renew())
+
+    async def throttle(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if fails and request.operation == "PutItem":
+            if when == "request":
+                await asyncio.create_task(renew())
+            raise dynamoxy.ThrottlingError("too many")
+        return await call_next(request)
+
+    client.hooks.add("before_save", wait, model=Card)
+    client.use(throttle)
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await cards.repository.save(card)
+    assert card.holder == "Grace"
+    fails = False
+    await cards.repository.save(card)
+    assert (await cards.stored())["holder"] == "Grace"
+
+
+class Digested(dynamoxy.PydanticModel, table="digested-notes"):
+    """Its hook takes the one attribute that is no field."""
+
+    model_config = pydantic.ConfigDict(extra="allow")
+    row_id: Annotated[str, dynamoxy.PartitionKey()]
+    digest: str = ""
+    count: int = 0
+
+    @dynamoxy.before_save
+    def make(self) -> None:
+        password = (self.__pydantic_extra__ or {}).pop("password", None)
+        if password is not None:
+            self.digest = f"digest of {password}"
+
+
+async def test_a_hook_that_takes_an_extra_attribute_finds_it_again(client: dynamoxy.Client) -> None:
+    await client.create_tables(Digested)
+    rows = client.model(Digested)
+    row = await rows.create(Digested(row_id="1"))
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await rows.update(row, F("count").add(1))
+    remove()
+    setattr(row, "password", "secret")  # noqa: B010 - no field, which type checkers refuse
+    await rows.save(row)
+    item = await rows.table.get({"row_id": "1"}, consistent=True)
+    assert item is not None
+    assert (item["digest"], item["count"]) == ("digest of secret", 1)
+
+
 @EACH_MODEL
 @PUTS
 async def test_a_field_is_made_from_what_is_stored(client: dynamoxy.Client, model: type[Any], put: str) -> None:
