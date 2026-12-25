@@ -167,6 +167,30 @@ async def test_collections_raise_validation_errors_for_refused_values_whatever_t
         client.collection(Tenant, Org).query(dynamoxy.F("team").eq("x"))
 
 
+async def test_a_collection_takes_the_fields_of_two_models_in_any_order_of_the_models(client: dynamoxy.Client) -> None:
+    table = f"two-fields-{uuid.uuid4().hex[:8]}"
+
+    class Buyer(Model, table=table, entity="Buyer"):
+        pk: Attr[str] = partition_key(template="BUYER#{buyer}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        buyer: Attr[str]
+
+    class Invoice(Model, table=table, entity="Invoice"):
+        pk: Attr[str] = partition_key(template="INVOICE#{buyer}#{year}")
+        sk: Attr[str] = sort_key(template="TOTAL")
+        buyer: Attr[str]
+        year: Attr[int]
+
+    await client.create_tables(Buyer, Invoice)
+    await client.model(Buyer).create(Buyer(buyer="b1"))
+    invoice = await client.model(Invoice).create(Invoice(buyer="b1", year=2026))
+    for models in ((Buyer, Invoice), (Invoice, Buyer)):
+        view = client.collection(*models)
+        assert await view.query(Buyer.buyer.eq("b1"), Invoice.year.eq(2026)).all() == [invoice]
+        with pytest.raises(ValueError, match="unexpected arguments sk"):
+            view.query(Buyer.buyer.eq("b1"), Buyer.sk.eq("PROFILE"))
+
+
 async def test_a_collection_reads_the_partition_of_the_model_whose_field_is_given(client: dynamoxy.Client) -> None:
     """Models of one collection may have partitions of different forms, and fields of one name."""
     table = f"partitions-{uuid.uuid4().hex[:8]}"
