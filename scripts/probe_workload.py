@@ -276,6 +276,7 @@ class Told:
     outcome: probe_ledger.Outcome
     result: Any = None
     error: BaseException | None = None
+    unsure: bool = False  # whether an earlier attempt of the write may have been applied
 
     @property
     def again(self) -> bool:
@@ -366,9 +367,11 @@ class Writer:
 
         ``landing``: how long it waits at least before that, for a request that is still on its way.
         """
+        unsure = False
         for attempt in range(5):
             self.ledger.start(op, kind, items, base())
             told = await self.call(kind, make, *expected)
+            told.unsure, unsure = unsure, unsure or told.outcome == "unknown"
             known = version(told.result) if told.outcome == "done" else None
             self.ledger.end(op, told.outcome, type(told.error).__name__ if told.error else None, known)
             if not told.again or attempt == 4 or self.random.random() >= repeat:
@@ -879,7 +882,7 @@ class Large(Writer):
             )
         if told.outcome == "done":
             self.large[number] = op
-        elif told.outcome == "unknown":
+        elif told.outcome == "unknown" or told.unsure:
             self.large.pop(number, None)
             if first:
                 self.large_unknown = True
