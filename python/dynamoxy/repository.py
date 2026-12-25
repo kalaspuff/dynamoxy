@@ -568,8 +568,8 @@ def _why_unsure(names: Iterable[str]) -> str:
     listed = ", ".join(sorted(names))
     return (
         f"{listed}, which no field declares, differs from what the hooks made of the stored item, and nothing tells "
-        "whether it was assigned since or made of an older item: refresh() the instance, which reads its fields "
-        f"alone, assign {listed} again and repeat this"
+        "whether it was assigned since or made of an older item: refresh() the instance, which makes it of the stored "
+        f"item, assign {listed} again and repeat this"
     )
 
 
@@ -606,6 +606,11 @@ def _is_equal(one: Any, other: Any) -> bool:
         return one is other or bool(one == other)
     except Exception:  # noqa: BLE001 - of the application's class
         return False
+
+
+def _tells_no_change(value: Any) -> bool:
+    """Whether ``value``, still the object that a load gave, says nothing of a change in place: it has no ``==``."""
+    return type(value).__eq__ is object.__eq__ or isinstance(value, (str, bytes, int, float, Decimal, datetime))
 
 
 def _repeat_guard(write_id: str) -> Condition:
@@ -1048,6 +1053,9 @@ class Repository[M]:
         if hooks.has("after_load", self.model_class):
             hooks.run_sync("after_load", instance, self._context("load"), written=written)
             self.schema.note_given(instance)  # what they made of its values
+            state, given = self.schema.state(instance), _beside(self.schema, instance)
+            if state is not None and any(given):
+                state.beside = given, frozenset()
 
     def _check_entity(self, item: dict[str, Any]) -> None:
         """Refuses an item that another model of the table stores (see :meth:`ModelSchema.other_entity`).
@@ -1372,7 +1380,9 @@ class Repository[M]:
             raise self._not_found(key, item, "no longer exists")
         state = self.schema.state(instance)  # its first read gives an instance one
         behind = state is not None and state.behind
-        self._assign(instance, self._load(item), item)
+        loaded = self._load(item)
+        self._renew_beside(instance, loaded, whole=True)
+        self._assign(instance, loaded, item)
         if state is not None and consistent:
             # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
             # an eventually consistent read may predate them. A write cut meanwhile stays pending: its own task
@@ -1414,7 +1424,60 @@ class Repository[M]:
                     if schema._remade:
                         schema.note_given(instance, schema._remade)
                     return
-        self._assign(instance, self._load_written(item, operation, applied=applied), item)
+        loaded = self._load_written(item, operation, applied=applied)
+        self._renew_beside(instance, loaded)
+        self._assign(instance, loaded, item)
+
+    def _renew_beside(self, instance: M, loaded: M, *, whole: bool = False) -> None:
+        """Gives ``instance`` what ``after_load`` hooks made of the item ``loaded`` beside its fields (ADR 0066).
+
+        Before it takes the item: what the hooks make of the one that it holds is compared with that. An attribute that
+        they make of both alike stays as it is in the instance. One that they make otherwise replaces what the instance
+        has of the item before. If it has something else, nothing tells whether that was assigned: it stays, and is
+        noted, as a ``before_save`` hook may store it. ``whole``: a read drops what is not saved; nothing is compared.
+        """
+        schema, state = self.schema, self.schema.state(instance)
+        if state is None or not self.client.hooks.has("after_load", self.model_class):
+            return
+        given, held = _beside(schema, loaded), _beside(schema, instance)
+        noted, unsure = state.beside or (None, frozenset[str]())
+        if not (any(given) or noted):
+            return
+        before: _Beside | None = None
+        names: set[str] = set()
+        for place, (new, own) in enumerate(zip(given, held, strict=True)):
+            into = vars(instance) if place == 0 else getattr(instance, _PYDANTIC_BESIDE[place - 1], None)
+            if into is None:
+                if new:
+                    object.__setattr__(instance, _PYDANTIC_BESIDE[place - 1], dict(new))
+                continue
+            last = noted[place] if noted is not None else {}
+            for name in new.keys() | (own.keys() & (last.keys() | unsure)):
+                now, mine = new.get(name, _ABSENT), own.get(name, _ABSENT)
+                if not whole and mine is not _ABSENT:
+                    if _is_equal(mine, now):
+                        continue
+                    before = before or self._beside_before(state)
+                    was = before[place].get(name, _ABSENT)
+                    if _is_equal(was, now):
+                        if name in unsure:
+                            names.add(name)
+                        continue
+                    if not (_is_equal(mine, was) or (mine is last.get(name, _ABSENT) and _tells_no_change(mine))):
+                        names.add(name)
+                        continue
+                if now is _ABSENT:
+                    into.pop(name, None)
+                else:
+                    into[name] = now
+        state.beside = given, frozenset(names)
+
+    def _beside_before(self, state: ModelState) -> _Beside:
+        """What the hooks make of the item that an instance holds, beside its fields: now, as those may have changed."""
+        if state.last is not None:
+            with contextlib.suppress(Exception):  # the hook's, or it does not decode any more
+                return _beside(self.schema, self._load(dict(state.last)))
+        return _Beside({}, {}, {})
 
     def _take(
         self, instance: M, basis: _Basis, item: dict[str, Any], operation: str = "update", *, applied: bool = True
@@ -2332,6 +2395,10 @@ class Repository[M]:
             names = self._astray(instance, state)
             if names:
                 raise self._not_sent(instance, operation, self._why_astray(names))
+        unsure = state.beside[1] if state is not None and state.beside is not None else None
+        # (Nothing but such a hook could store them.)
+        if unsure and operation != "create()" and self.client.hooks.has("before_save", self.model_class):
+            raise self._not_sent(instance, operation, _why_unsure(unsure))
 
     def _astray(self, instance: M, state: ModelState) -> frozenset[str]:
         """The changes of ``instance`` that would undo another writer's (``ModelState.astray``).

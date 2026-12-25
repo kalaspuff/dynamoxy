@@ -906,6 +906,8 @@ class ModelState:
             that the delete left in the instance.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
+        beside: ``(given, unsure)``, of a model with an ``after_load`` hook: what the load of an item gave the instance
+            beside its fields, and the names there that may be of an older item than the instance is (ADR 0066).
         hooked: What the ``before_save`` hooks of its last puts changed, until one of these or a later one is answered.
         unread: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
@@ -949,6 +951,7 @@ class ModelState:
     put: tuple[int, Any, Any] | None = None  # as reads
     ended: int = 0  # as reads
     hooked: list[Any] | None = None  # as reads
+    beside: tuple[Any, frozenset[str]] | None = None  # pickles leave it out
 
     @property
     def loaded(self) -> bool:
@@ -1001,7 +1004,7 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, None, self.made, self.unread, self.given)
-        copied.forgotten, copied.astray = self._left_out(), self.astray
+        copied.forgotten, copied.astray, copied.beside = self._left_out(), self.astray, self.beside
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any], frozenset[str] | None] | None:
@@ -1018,6 +1021,7 @@ class ModelState:
             unread=self.unread,
             astray=self.astray,
             forgotten=copy.deepcopy(self._left_out(), memo),
+            beside=copy.deepcopy(self.beside, memo),  # the same copies as the instance has
         )
 
     def __reduce__(self) -> tuple[Callable[..., ModelState], tuple[Any, ...]]:
@@ -1025,7 +1029,8 @@ class ModelState:
         last, gave = self.last, self.gave()
         given = (last, gave) if self.emptied or (last is not None and (gave or self.stored is None)) else None
         read = sorted(self.read) if self.stored is None and self.read is not None else None
-        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray), read)
+        unread = self.unread or (self.beside is not None and bool(self.beside[1]))
+        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, unread, sorted(self.astray), read)
 
 
 class ModelAdapter(Protocol):

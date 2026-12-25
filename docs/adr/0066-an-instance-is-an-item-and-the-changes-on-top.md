@@ -67,6 +67,12 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
   counts as the item's if both are equal (one plain `==`), and otherwise the put is refused before anything is sent, as nothing tells an object that was assigned from one that was made of the older item.
   If the item found is what a cut put of the instance wrote, on no cut update, all of them are the instance's, and nothing is compared. A pydantic private attribute counts as given only if an `after_load` hook,
   a model validator, a `model_post_init()` or an `__init__()` of the application may have set it: every load gives it its default.
+* **What `after_load` hooks make beside the fields follows the item** ([#562](https://github.com/kalaspuff/dynamoxy/issues/562), `Repository._renew_beside()`). `refresh()` gives the instance all that the load gives,
+  as it drops what is not saved. For an answered `update()` or `patch()`, what the load of the new item gives is compared (one plain `==`) with what a load of the item before gives now. If both are equal, the instance
+  keeps its own. If not, it takes the new one where it still holds what the item before gave. Where it holds something else, nothing tells whether that was assigned: it keeps its own,
+  and the names are noted (`ModelState.beside`), so that its next `save()` or `put()` is refused until it is refreshed. Only a `before_save` hook can store such an attribute, so a model without one refuses nothing.
+  An object without an `==` of its own counts as unchanged while it is the one that the load gave: a change inside it cannot be seen. The hooks run a second time only if an attribute differs from the new item's.
+  A model without an `after_load` hook has nothing of this.
 * **The same call again** (the same actions; the values the earlier put was called with) is that earlier write, and answers for it. An update is found
   too when another task's update was made on its item meanwhile (`_first_attempt()`). It is not when a write was called between the two attempts, or a put is on top of the first: after a
   cut `set(5)` and a cut `set(9)`, another `set(5)` changes the value again. Two different tokens name two updates. A token given to one of the two calls only does not: code adds one to
