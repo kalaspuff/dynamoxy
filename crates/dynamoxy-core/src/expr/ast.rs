@@ -1,7 +1,5 @@
 //! Parsed expressions, with placeholders already resolved to names and values.
 
-use std::fmt;
-
 use crate::value::AttributeValue;
 
 /// One step of a document path.
@@ -52,19 +50,6 @@ impl Path {
             })
             .collect();
         format!("[{}]", parts.join(", "))
-    }
-}
-
-impl fmt::Display for Path {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (position, element) in self.0.iter().enumerate() {
-            match element {
-                PathElement::Name(name) if position == 0 => f.write_str(name)?,
-                PathElement::Name(name) => write!(f, ".{name}")?,
-                PathElement::Index(index) => write!(f, "[{index}]")?,
-            }
-        }
-        Ok(())
     }
 }
 

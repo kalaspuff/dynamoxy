@@ -224,6 +224,7 @@ mod tests {
         let (name, put) = &snapshot.operations[0];
         assert_eq!(*name, "PutItem");
         assert_eq!((put.calls, put.attempts, put.throttles, put.write_capacity_units), (1, 2, 1, 1.0));
+        assert_eq!(put.duration, 0.003);
         assert_eq!(put.latency_buckets[2], 1, "3 ms falls in the <= 5 ms bucket");
         metrics.reset();
         assert!(metrics.snapshot().operations.is_empty());

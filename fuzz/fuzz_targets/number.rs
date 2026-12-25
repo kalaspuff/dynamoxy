@@ -38,7 +38,6 @@ fn parsed(text: &str) -> Option<(Number, Decimal)> {
             assert_eq!(number.as_str(), expected.canonical(), "canonical text of {text:?}");
             assert_eq!(Number::parse(number.as_str()).as_ref(), Ok(&number), "{number:?} parses as itself");
             assert_eq!(number.significant_digits(), expected.significant_digits(), "digits of {text:?}");
-            assert_eq!(number.is_zero(), expected.is_zero());
             let size = size_of(&expected.canonical());
             assert_eq!(value_size(&AttributeValue::N(number.clone())), size, "size of {text:?}");
             let item = Item::from([("n".to_owned(), AttributeValue::N(number.clone()))]);

@@ -409,4 +409,22 @@ mod tests {
         let printed = format!("{config:?}");
         assert!(printed.contains("AKIA") && !printed.contains("very-secret"));
     }
+
+    #[test]
+    fn a_time_that_is_no_number_is_refused() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            for retry in [
+                RetryConfig { base_delay: bad, max_delay: bad, ..RetryConfig::default() },
+                RetryConfig { max_delay: bad, ..RetryConfig::default() },
+            ] {
+                assert!(ClientConfig { retry, ..ClientConfig::default() }.validate().is_err(), "{bad}");
+            }
+            let config = ClientConfig { slow_operation_threshold: bad, ..ClientConfig::default() };
+            assert!(config.validate().is_err(), "{bad}");
+        }
+        assert_eq!(
+            ClientConfig::default().connection_idle_timeout(),
+            Duration::from_secs_f64(ClientConfig::default().connection_idle_timeout)
+        );
+    }
 }

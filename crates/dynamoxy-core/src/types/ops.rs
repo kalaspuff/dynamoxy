@@ -411,16 +411,6 @@ impl TransactWriteItem {
             | Self::Update { target, .. } => target,
         }
     }
-
-    /// The operation name (`Put`, `Update`, `Delete`, `ConditionCheck`).
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::ConditionCheck { .. } => "ConditionCheck",
-            Self::Put { .. } => "Put",
-            Self::Delete { .. } => "Delete",
-            Self::Update { .. } => "Update",
-        }
-    }
 }
 
 /// `TransactWriteItems` input.

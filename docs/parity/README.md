@@ -52,7 +52,7 @@ uv run python scripts/probe_backends.py compare probe-aws.json probe-memory.json
 uv run python scripts/probe_backends.py iam-policy --account <account-id>  # what a run on AWS needs
 ```
 
-A run on AWS takes about 15 minutes and costs cents; its tables are named `dynamoxy-probe-*` and
+A run on AWS takes 15 to 35 minutes and costs cents; its tables are named `dynamoxy-probe-*` and
 deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The runs are kept here:
 DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
 [run 2](probe-aws-eu-north-1-2026-10-31-run2.json) and [run 3](probe-aws-eu-north-1-2026-10-31-run3.json)),
@@ -559,8 +559,13 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 
 ### Open questions
 
+**The next run.** `AWS_PROFILE=<test-account-profile> uv run python scripts/probe_backends.py run --target aws --region eu-north-1` asks every question of
+this section, beside the facts of the earlier runs; creates about 27 small tables named `dynamoxy-probe-*`, up to three of them by a restore, and deletes them at
+the end; costs about 0.05 USD in requests, and at most 0.20, as the script holds itself to that; takes 15 to 35 minutes, by how long DynamoDB needs for
+the restores; and writes `probe-aws.json`, the file to keep here.
+
 Run 5 answered what was open after round 8, but for two questions. `scripts/probe_backends.py` asks these in its next run
-on AWS (`restore`, `tokens`, `sizes` and `table_settings`), where it can:
+on AWS (`restore`, `restore_provisioned`, `tokens`, `sizes`, `batch_get` and `table_settings`), where it can:
 
 - which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
   write up to that time. Run 5 did not come to it;
@@ -574,8 +579,11 @@ on AWS (`restore`, `tokens`, `sizes` and `table_settings`), where it can:
 - how DynamoDB refuses the tags that its documentation rules out: a key with the reserved prefix `aws:`, an empty or too long one, other
   characters (`tag_*`). The in-memory backend takes each of them;
 - how long the restore of a small table takes (`minutes_until_active`). `restore_backup()` and `restore_to()` wait for up to an hour;
-- how long DynamoDB takes to have backups of a new table. `enable_point_in_time_recovery()` and `create_backup()` wait for
-  up to five minutes.
+- how long DynamoDB takes to have backups of a new table (`minutes_until_backups`). `enable_point_in_time_recovery()` and `create_backup()` wait for
+  up to five minutes;
+- what the restore of an on-demand table as a provisioned one answers without a capacity, or without that of its global index
+  (`restore_provisioned`): refused, or a capacity that nobody named. The in-memory backend restores it, described without a capacity; MiniStack
+  refuses it (`ReadCapacityUnits and WriteCapacityUnits must be greater than zero`).
 
 The differential tests left these, which the scenario `partiql_rules` of `scripts/probe_backends.py` asks in the same run. The tests accept
 either answer until then:
@@ -584,6 +592,7 @@ either answer until then:
   parentheses, MiniStack the size (`put_two_mistakes`);
 - what a transaction costs that makes an item with a local index entry smaller: 41 units in the in-memory backend and 60 in MiniStack and
   dynoxide-rs for one of 20 KB (`units_grown`, `units_shrunk`);
+- what a transaction's `ConditionCheck` costs: two read units for each 4 KB in the in-memory backend (`units_condition_check`);
 - which item collections a transaction reports: the in-memory backend each one that it writes to, once, also of a delete that finds no
   item, and none of a `ConditionCheck` (`collections_*`);
 - an empty string as a key in the `WHERE` clause of a PartiQL `UPDATE` or `DELETE`, alone, in a batch and in a transaction: refused in the in-memory backend, no
@@ -597,15 +606,14 @@ either answer until then:
   (`token_*`);
 - whether `pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')` runs, as in the in-memory backend and dynoxide-rs, or is refused, as beside `pk = 'a'` and
   in MiniStack (`negated_key_*`);
+- whether `pk = 'a' AND (z BETWEEN sk AND 'zz' OR n = 5)` runs, as in MiniStack and dynoxide-rs, or its `BETWEEN` counts as a range of keys that overlaps, as in the
+  in-memory backend (`key_as_bound`);
 - which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`);
 - which reserved words need quotes outside a path (`SELECT size`, `WHERE size = 1`, `SET size = 1`, `ORDER BY`). The in-memory backend refuses only the words of
   a statement, in the `WHERE` clause (`reserved_*`);
 - what an empty `IN ()` or `IN []` gives, which the in-memory backend takes, matching nothing, and how DynamoDB refuses more than 50 partition key values in an `IN`, which its
   documentation rules out and the in-memory backend takes (`in_none`, `in_51_partitions`);
 - what an `INSERT` with a key given twice stores (`{'a': 1, 'a': 2}`): the last value in the in-memory backend (`insert_key_twice`).
-
-No scenario asks yet what DynamoDB answers to the restore of an on-demand table as a provisioned one without a capacity, or without that of its indexes: the in-memory backend
-restores it, described without a capacity.
 
 ### What no probe settles
 

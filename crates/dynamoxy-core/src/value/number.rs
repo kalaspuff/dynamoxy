@@ -373,11 +373,6 @@ impl Number {
         self.0
     }
 
-    /// Whether the number is zero.
-    pub fn is_zero(&self) -> bool {
-        self.0 == "0"
-    }
-
     /// Whether the number is an integer (no fractional digits).
     pub fn is_integer(&self) -> bool {
         !self.0.contains('.')

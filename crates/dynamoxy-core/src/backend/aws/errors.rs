@@ -365,6 +365,32 @@ mod tests {
         assert_eq!(reason_code(Some("Exception")), "Exception");
     }
 
+    #[test]
+    fn failures_without_an_answer_say_whether_a_retry_may_help() {
+        use aws_sdk_dynamodb::config::http::HttpResponse;
+        use aws_sdk_dynamodb::operation::put_item::PutItemError;
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+
+        type Failure = SdkError<PutItemError, HttpResponse>;
+        let origin = Origin { endpoint: "https://dynamodb.test".into(), credentials: None };
+        let mapped = |error: Failure| map_error(&origin, "PutItem", error, |_| Extra::None);
+        for (failure, retried) in [
+            (Failure::timeout_error("late"), true),
+            (Failure::dispatch_failure(ConnectorError::timeout("late".into())), true),
+            (Failure::dispatch_failure(ConnectorError::io("reset".into())), true),
+            (Failure::dispatch_failure(ConnectorError::other("closed".into(), None)), true),
+            (Failure::dispatch_failure(ConnectorError::user("a bad request".into())), false),
+        ] {
+            let what = format!("{failure:?}");
+            let error = mapped(failure);
+            assert!(matches!(error, Error::Transport { sent: true, .. }), "{what}: {error:?}");
+            assert_eq!(error.is_retryable(), retried, "{what}");
+        }
+        // A request that the SDK could not make was not sent.
+        let error = mapped(Failure::construction_failure("no table name"));
+        assert!(matches!(error, Error::Validation(_)) && !error.may_have_been_applied(), "{error:?}");
+    }
+
     /// A backend of `endpoint` (a local address), with static credentials.
     async fn connect_to(endpoint: String) -> super::super::AwsBackend {
         let config = crate::config::ClientConfig {

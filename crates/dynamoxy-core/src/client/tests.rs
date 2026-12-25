@@ -2458,6 +2458,12 @@ async fn a_refusal_after_a_lost_response_of_a_table_operation_is_settled_by_desc
     assert_eq!(error.kind(), Some(ErrorKind::AccessDenied));
     let message = unknown_message(&client.create_table(table_input("never", false)).await);
     assert!(message.contains("a later attempt was refused (AccessDeniedException"), "{message}");
+
+    // A request that is invalid as it is applied nothing at the first attempt either.
+    backend.inject_fault(fail("CreateTable", "InternalServerError", 1)).unwrap();
+    backend.inject_fault(fail("CreateTable", "ValidationException", 1)).unwrap();
+    let error = client.create_table(table_input("invalid", false)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Validation), "{error:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3242,4 +3248,278 @@ async fn each_attempt_of_an_update_stores_a_version_of_its_own() {
     assert_eq!(renewed_version("7", 1), None);
     assert_eq!(renewed_version("not hex", 1), None);
     assert_eq!(renewed_version("vé", 1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_outcome_carries_the_item_that_the_next_attempts_condition_found() {
+    // An application finds out from it whether its write was applied, without another read.
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let set = |from: i64, to: i64| UpdateItemInput {
+        condition_expression: Some("n = :from".into()),
+        expression_attribute_values: BTreeMap::from([
+            (":v".to_owned(), AttributeValue::n(to)),
+            (":from".to_owned(), AttributeValue::n(from)),
+        ]),
+        return_values_on_condition_check_failure: ReturnValuesOnConditionCheckFailure::AllOld,
+        ..update("a", "SET n = :v", AttributeValue::n(0))
+    };
+    client.update_item(update("a", "SET n = :v", AttributeValue::n(1))).await.result.unwrap();
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let call = client.update_item(set(1, 2)).await;
+    assert_eq!(unknown_item(&call), stored(&client, "a").await);
+    assert!(unknown_message(&call).contains("condition may have failed because of it"), "{:?}", call.result);
+
+    // PartiQL's, too.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let statement = ExecuteStatementInput {
+        statement: "UPDATE items SET n = 3 WHERE pk = 'a' AND n = 2".into(),
+        return_values_on_condition_check_failure: ReturnValuesOnConditionCheckFailure::AllOld,
+        ..Default::default()
+    };
+    let call = client.execute_statement(statement).await;
+    assert_eq!(unknown_item(&call), stored(&client, "a").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_the_lost_attempt_may_have_caused_leaves_the_outcome_unknown() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let statement =
+        || ExecuteStatementInput { statement: "UPDATE items SET n = 3 WHERE pk = 'a'".into(), ..Default::default() };
+    // A ValidationException may be about what the first attempt left.
+    for operation in ["UpdateItem", "ExecuteStatement"] {
+        backend.inject_fault(lose(operation)).unwrap();
+        backend.inject_fault(fail(operation, "ValidationException", 1)).unwrap();
+        let message = if operation == "UpdateItem" {
+            unknown_message(&client.update_item(update("a", "SET n = :v", AttributeValue::n(3))).await)
+        } else {
+            unknown_message(&client.execute_statement(statement()).await)
+        };
+        assert!(message.contains("no later attempt answered whether it was (ValidationException"), "{message}");
+    }
+    // A write that would count twice is not sent again.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
+    assert!(unknown_message(&call).contains("sending the write again could apply it twice"), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_calls_are_retried_without_retry_timeouts() {
+    let client = client_with_table(retry(RetryConfig { retry_timeouts: false, ..config().retry })).await;
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 2)).unwrap();
+    let call = client.put_item(put("a")).await;
+    assert!(call.result.is_ok(), "DynamoDB answered: {:?}", call.result);
+    assert_eq!(call.stats.attempts, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_fails_says_what_ended_the_call() {
+    let client = active_client(&[table_input("things", false)]).await;
+    let backend = client.memory_backend().unwrap();
+    let protect = || UpdateTableInput {
+        table_name: "things".into(),
+        deletion_protection_enabled: Some(true),
+        ..Default::default()
+    };
+    for (second, times, ended) in [
+        ("ResourceInUseException", 1, "a later attempt was refused (ResourceInUseException"),
+        ("InternalServerError", 2, "no later attempt answered whether it was (InternalServerError"),
+    ] {
+        backend.inject_fault(lose("UpdateTable")).unwrap();
+        backend.inject_fault(fail("UpdateTable", second, times)).unwrap();
+        backend.inject_fault(fail("DescribeTable", "AccessDeniedException", 1)).unwrap();
+        let call = client.update_table(protect()).await;
+        let message = unknown_message(&call);
+        assert!(message.contains(ended) && message.contains("AccessDeniedException"), "{message}");
+        assert!(backend.pending_faults().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_whose_index_is_being_built_is_still_changing() {
+    // Its status is ACTIVE again long before a new index of a large table is filled.
+    let index = |status: &str, backfilling: bool| {
+        json!([{
+            "IndexName": "by_g",
+            "IndexStatus": status,
+            "Backfilling": backfilling,
+            "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+            "Projection": {"ProjectionType": "ALL"},
+        }])
+    };
+    for (indexes, unknown) in
+        [(index("CREATING", false), true), (index("ACTIVE", true), true), (index("ACTIVE", false), false)]
+    {
+        let (status, mut answer) = described("things", "ACTIVE");
+        answer["Table"]["GlobalSecondaryIndexes"] = indexes;
+        // An attempt that may have been applied, one that is refused, and the lookup.
+        let answers =
+            vec![refused(500, "InternalServerError"), refused(400, "ResourceInUseException"), (status, answer)];
+        let (client, _) = canned_client(answers).await;
+        let protect = UpdateTableInput {
+            table_name: "things".into(),
+            deletion_protection_enabled: Some(true),
+            ..Default::default()
+        };
+        let call = client.update_table(protect).await;
+        if unknown {
+            assert!(unknown_message(&call).contains("still changing"));
+        } else {
+            assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_slot_ends_at_the_earlier_of_timeout_and_total_timeout() {
+    for (timeout, total_timeout, reason) in [(1.0, 3.0, "max_connections"), (3.0, 1.0, "total_timeout")] {
+        let config = ClientConfig { max_connections: Some(1), timeout, ..with_total_timeout(total_timeout, 1) };
+        let client = client_with_table(config).await;
+        kinds(&client);
+        // Another call holds the slot for longer than either.
+        let _held = client.inner.slots.clone().unwrap().acquire_owned().await.unwrap();
+        let started = Instant::now();
+        let call = client.get_item(get("a")).await;
+        assert!(matches!(call.result, Err(Error::Transport { sent: false, .. })), "{:?}", call.result);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(gave_up_reasons(&client), [reason]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_deletion_does_not_end_with_a_table_that_is_there() {
+    let client = client_with_table(config()).await;
+    let error = client.wait_for_table("items", false, Duration::from_secs(1)).await.unwrap_err();
+    assert!(error.to_string().contains("did not be deleted within 1 seconds"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_tags_counts_its_attempts() {
+    let client = client_with_table(config()).await;
+    let arn = client.describe_table("items").await.result.unwrap().table_arn.unwrap();
+    client.memory_backend().unwrap().inject_fault(throttle("ListTagsOfResource", 1)).unwrap();
+    let call = client.list_tags_of_resource(&arn).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!((call.stats.attempts, call.stats.throttles, call.stats.requests), (2, 1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn partiql_transactions_count_the_capacity_they_write_as_written() {
+    let client = client_with_table(config()).await;
+    let transaction = |statement: &str| ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: statement.into(), ..Default::default() }],
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    client.execute_transaction(transaction("INSERT INTO items VALUE {'pk': 'a'}")).await.result.unwrap();
+    client.execute_transaction(transaction("SELECT * FROM items WHERE pk = 'a'")).await.result.unwrap();
+    let snapshot = client.metrics().snapshot();
+    let (_, metrics) = snapshot.operations.iter().find(|(name, _)| *name == "ExecuteTransaction").unwrap();
+    assert_eq!((metrics.read_capacity_units, metrics.write_capacity_units), (2.0, 2.0));
+}
+
+#[test]
+fn a_batch_that_stops_says_why() {
+    let reasons =
+        ["total_timeout", "deadline", "retry_budget", "not_retried", "retry_timeouts", "stopped", "max_rounds"];
+    let messages: BTreeSet<String> = reasons.iter().map(|reason| incomplete(7, "writes", 3, reason)).collect();
+    assert_eq!(messages.len(), reasons.len(), "each has words of its own: {messages:?}");
+    assert!(messages.iter().all(|message| message.starts_with("7 writes ")), "{messages:?}");
+}
+
+#[test]
+fn a_reported_split_is_kept_and_added_up() {
+    let report = |read: f64, write: f64| ConsumedCapacity {
+        table_name: "t".into(),
+        capacity_units: read + write,
+        read_capacity_units: read,
+        write_capacity_units: write,
+        ..Default::default()
+    };
+    assert_eq!(split(&[report(2.0, 0.0)], true), (2.0, 0.0), "reads of a write");
+    assert_eq!(split(&[report(0.0, 2.0)], false), (0.0, 2.0));
+    let mut totals = BTreeMap::new();
+    merge_capacity(&mut totals, vec![report(1.0, 2.0), report(3.0, 4.0)]);
+    assert_eq!(totals["t"], report(4.0, 6.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_says_that_it_got_no_slot() {
+    // Another call holds the only slot for good. The batch has a deadline, which it tells of
+    // itself; that the client is saturated is for the request to say.
+    let config = ClientConfig { max_connections: Some(1), timeout: 1.0, ..with_total_timeout(60.0, 1) };
+    let client = client_with_table(ClientConfig { batch_max_rounds: 1, ..config }).await;
+    kinds(&client);
+    let _held = client.inner.slots.clone().unwrap().acquire_owned().await.unwrap();
+    let call = client.batch_write(puts("items", "s", 2), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!((result.unprocessed.len(), call.stats.attempts), (2, 0));
+    let reasons = gave_up_reasons(&client);
+    assert_eq!(reasons.first().map(String::as_str), Some("max_connections"), "{reasons:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_outcome_says_which_attempt_got_no_answer() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    for _ in 0..3 {
+        backend.inject_fault(lose("PutItem")).unwrap();
+    }
+    let message = unknown_message(&client.put_item(put("a")).await);
+    assert!(message.contains("the last attempt may have been applied"), "{message}");
+
+    // Lost, then refused for a reason that says nothing about the first attempt.
+    backend.inject_fault(lose("PutItem")).unwrap();
+    backend.inject_fault(fail("PutItem", "AccessDeniedException", 1)).unwrap();
+    let message = unknown_message(&client.put_item(put("a")).await);
+    assert!(message.contains("no later attempt answered whether it was (AccessDeniedException"), "{message}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batchs_resend_gives_back_what_it_took() {
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig { max_attempts: 1, budget: Some(100), ..config().retry })
+    })
+    .await;
+    let budget = client.retry_budget().unwrap();
+    assert!(budget.take(50));
+    client.memory_backend().unwrap().inject_fault(fail("BatchWriteItem", "InternalServerError", 1)).unwrap();
+    let call = client.batch_write(puts("items", "r", 3), ReturnConsumedCapacity::None).await;
+    assert!(call.result.unwrap().unprocessed.is_empty());
+    assert_eq!((call.stats.requests, budget.available()), (2, 50));
+}
+
+#[tokio::test(start_paused = true)]
+async fn partiql_writes_count_as_written_without_a_reported_split() {
+    // DynamoDB reports CapacityUnits alone for some answers.
+    let consumed = json!([{"TableName": "items", "CapacityUnits": 3.0}]);
+    let answer = || (200, json!({"Responses": [{}], "ConsumedCapacity": consumed.clone()}));
+    let (client, _canned) = canned_client(vec![answer(), answer(), answer(), answer(), answer()]).await;
+    let statements = |text: &str| vec![ParameterizedStatement { statement: text.into(), ..Default::default() }];
+    let transaction = |text: &str| ExecuteTransactionInput {
+        transact_statements: statements(text),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    let batch = |text: &str| BatchExecuteStatementInput {
+        statements: statements(text),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+    };
+    let (insert, select) = ("INSERT INTO items VALUE {'pk': 'a'}", "SELECT * FROM items WHERE pk = 'a'");
+    client.batch_execute_statement(batch(insert)).await.result.unwrap();
+    client.batch_execute_statement(batch(select)).await.result.unwrap();
+    client.execute_transaction(transaction(insert)).await.result.unwrap();
+    client.execute_transaction(transaction(&format!("EXISTS({select} AND v = 1)"))).await.result.unwrap();
+    client.execute_transaction(transaction(select)).await.result.unwrap();
+    let snapshot = client.metrics().snapshot();
+    let units = |name: &str| {
+        let (_, metrics) = snapshot.operations.iter().find(|(operation, _)| *operation == name).unwrap();
+        (metrics.read_capacity_units, metrics.write_capacity_units)
+    };
+    assert_eq!(units("BatchExecuteStatement"), (3.0, 3.0));
+    assert_eq!(units("ExecuteTransaction"), (3.0, 6.0), "an EXISTS alone counts as a write, as a ConditionCheck does");
 }
