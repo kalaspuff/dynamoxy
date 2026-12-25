@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Never, ove
 from dynamoxy import _core
 from dynamoxy._deleting import DeleteMany
 from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, same_value, unchanged
+from dynamoxy._keyparsing import what_is_lost
 from dynamoxy._patching import (
     EMPTY_PATCH,
     AllFields,
@@ -292,11 +293,13 @@ class _Basis:
         "beside",
         "called",
         "checked",
+        "exact",
         "fell",
         "found",
         "hooked",
         "item",
         "left",
+        "made_on",
         "reads",
         "sets",
         "settled",
@@ -342,10 +345,15 @@ class _Basis:
         #: upsert, which stores the others where the item lacks them. These are references, and copies once the write
         #: is kept pending: a value changed in place before that counts as stored.
         self.values: dict[str, Any] | None = values
+        #: Of a put of a view, the item that it was made on, and the fields that it stored of the instance.
+        self.made_on: tuple[dict[str, Any], frozenset[str]] | None = None
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
         self.settled: tuple[_Basis, ...] = settled
-        #: Whether an update checked the version that the instance held.
+        #: Whether an update checked the version that the instance held, or that the item still had none.
         self.checked: bool = checked
+        #: Whether it checked a version, so that nothing else changed in the item. That it has none does not tell so: a
+        #: writer that knows of no version, such as an older release of the application, leaves none.
+        self.exact: bool = False
         #: How many writes of the instance had been called when a later one found this one stored (``None``: none has).
         self.found: int | None = None
         #: The version that it leaves, if any: a later attempt of an update stores another (:func:`_same_version`).
@@ -372,6 +380,14 @@ class _Basis:
         for one in chain:  # which grows
             chain += (basis for basis in one.settled if not any(basis is known for known in chain))
         return chain
+
+    def is_exact(self) -> bool:
+        """Whether its item holds no other writer's change: this write, and all it was made on, checked a version.
+
+        Without that, or when the item had no version, which a writer that stores none leaves so, only the values tell
+        (:meth:`Repository._contradicted`). A put stored its whole item.
+        """
+        return all(one.exact or one.stores is None for one in self.chain())
 
     def taken(self) -> None:
         """The instance holds its item, and only its hook was cut: a change is what differs from that item since.
@@ -410,6 +426,7 @@ class _View(NamedTuple):
     instance: Any  # of the item, with the changes that the earlier write did not store on top
     found: tuple[_WritePlan, ...]  # the earlier writes, the one whose item it is first
     values: dict[str, Any]  # what the instance held then, as copies: what changes in place from now on is a change
+    made_on: tuple[dict[str, Any], frozenset[str]]  # the item, and the fields that the view has of the instance
 
 
 _ABSENT: Any = object()
@@ -697,6 +714,12 @@ class _Plan:
 class _WritePlan:
     """A planned write of a repository: native operations, and what to do once they ran."""
 
+    # (What few writes set is no attribute of the others: each one more costs every write.)
+    #: An update or delete that requires the version of its instance (`expected`), or that the item still has none.
+    checked: bool = False
+    #: What the item of an upsert must have: one without it gets derived attributes made of its own values.
+    kept: tuple[str, ...] = ()
+
     def __init__(
         self,
         repository: Repository[Any],
@@ -816,6 +839,8 @@ class _WritePlan:
         version = self.repository.schema.version_field
         if version is None:
             return self.patch is None  # else it is refused when anything changed
+        if self.checked and self.expected is None:  # the item had none
+            return item is not None and item.get(version.attribute) is None
         return item is not None and _same_version(item.get(version.attribute), self.expected)
 
     def is_same(self, write: _WritePlan | None) -> bool:
@@ -831,6 +856,8 @@ class _WritePlan:
         if self.stale or (self.absent and item is not None):
             return True
         if self.unique_values_changed(item):
+            return True
+        if item is not None and any(name not in item for name in self.kept):
             return True
         rendered_from = self.rendered_from
         if rendered_from is not None and item is None and self.upsert:
@@ -1433,8 +1460,10 @@ class Repository[M]:
             # A write with a token that was made before checks nothing, and another writer may have written the item
             # until a transaction's was read: then it holds another version than the one that this write stored.
             version = item.get(schema.version_field.attribute)
+            chain = basis.chain()
             its_own = basis.stores is None or (
-                basis.checked and (basis.left is None or _same_version(version, basis.left))
+                (basis.left is None or _same_version(version, basis.left))
+                and all(one.checked or one.stores is None for one in chain)
             )
             follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
@@ -1444,6 +1473,9 @@ class Repository[M]:
                     known = not state.partial or state.read is None or attribute in state.read
                     if known and not schema.reads_alike(name, now, item):
                         astray.add(name)
+            elif now is not None and kept and not basis.is_exact():
+                # The item had no version, which another writer that stores none left so.
+                astray |= self._contradicted(instance, kept, item, chain)
             elif (
                 now is None
                 and kept
@@ -1581,14 +1613,20 @@ class Repository[M]:
         """Whether some of the writes ``own``, made on ``base`` one after another, store what ``item`` holds there.
 
         Also when nothing is known of the attribute: the instance was never read, and none of them stores it whole.
-        A put on the item that an earlier write left (:class:`_View`) stores another writer's values with it, which the
-        instance did not hold.
+        A put on the item that an earlier write left (:class:`_View`) stores the values of that item with its own, and
+        some may be another writer's. Whose they are is judged by that item: a ``before_save`` hook may have made
+        others of them, as of the instance's own.
         """
         held, known = [base] if base is not None else [], base is not None
         for one in own:
             if one.stores is None:
                 known = True
-                if one.values is None or not self.schema.unsaved(one.values, one.item, only=(attribute,)):
+                on, names = one.made_on or (None, frozenset[str]())
+                if (
+                    on is None
+                    or any(self.schema.fields[name].attribute == attribute for name in names)
+                    or any(_same_stored(earlier, on, attribute) for earlier in held)
+                ):
                     held.append(one.item or {})
             elif attribute in one.stores:
                 actions = [action for action in one.actions if str(action.path.elements[0]) == attribute]
@@ -2803,6 +2841,7 @@ class Repository[M]:
         basis = planned.basis if planned is not None else None
         if view is not None and basis is None:
             basis = _Basis(state, values=view.values, settled=self._bases(view.found))
+            basis.made_on = view.made_on
         if prepared is None:
             if view is None:  # a create() replaces nothing, and is made with the item that it found
                 self._refuse_partial(instance, f"{mode}()")  # before any hook
@@ -2827,7 +2866,8 @@ class Repository[M]:
             return write
         item, changes, expected = prepared
         if schema.version_field is not None:
-            basis.checked, basis.left = mode == "save" and bool(expected), item.get(schema.version_field.attribute)
+            basis.left = item.get(schema.version_field.attribute)
+            basis.checked = mode == "save" and (bool(expected) or self._stored(source) is not None)
         key = schema.key_values(item)
         loaded = self._stored(source)
         assert schema.partition_key is not None
@@ -2842,7 +2882,7 @@ class Repository[M]:
             elif loaded is not None:
                 # Loaded from an item stored before the model had a version: it must still exist
                 # without one (and gets its first version now).
-                parts.append(partition.exists() & version.not_exists())
+                parts.append(self._no_version())
             else:
                 parts.append(partition.not_exists())
         user_condition = schema.check_expression(condition)
@@ -3362,7 +3402,7 @@ class Repository[M]:
             if unsure:
                 raise self._not_sent(instance, f"{operation}()", _why_unsure(unsure))
         held = {name: _copied(value) for name, value in schema.values(instance).items()}
-        return _View(seen, (earlier, *(view.found if view is not None else ())), held)
+        return _View(seen, (earlier, *(view.found if view is not None else ())), held, (item, frozenset(kept)))
 
     def _later_than_put(self, instance: M, basis: _Basis) -> bool:
         """Whether ``instance`` holds anything in its fields that the put of ``basis``, found stored, did not store."""
@@ -3402,9 +3442,13 @@ class Repository[M]:
                 raise self._version_conflict(self._write_key(instance), held, item)
             self._fall_behind(instance)
             self._refuse_partial(instance, operation)
-        if basis.stores is None:
-            return
         kept = self._kept(instance, basis, address=False)
+        if basis.stores is None:
+            # One that was made on what a cut update left stored another writer's values with its own.
+            theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if state.last else None
+            if theirs:
+                raise self._not_sent(instance, operation, self._why_astray(theirs))
+            return
         doubtful: set[str] = set()
         if state.last is None:
             unsaved = schema.unsaved(instance, None)
@@ -3445,9 +3489,10 @@ class Repository[M]:
         doubtful &= schema.unsaved(instance, item)
         if doubtful:
             raise self._mixed(instance, operation, doubtful, cut=True)
-        theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if version is None else None
-        if theirs:
-            raise self._not_sent(instance, operation, self._why_astray(theirs))
+        if version is None or (state.last is not None and not basis.is_exact()):
+            theirs = self._contradicted(instance, kept, item, (basis, *basis.settled))
+            if theirs:
+                raise self._not_sent(instance, operation, self._why_astray(theirs))
 
     @staticmethod
     def _pending_bases(state: ModelState) -> list[_Basis]:
@@ -3625,15 +3670,16 @@ class Repository[M]:
     def _may_be_renamed(self, instance: M, pending: list[_WritePlan]) -> bool:
         """Whether a cut write of ``instance`` may have replaced the unique values that it was loaded with.
 
-        A write guarded on those values is canceled then, and has no version that tells that it can never
-        be applied: its token would be refused to the write planned again (ADR 0056).
+        Or have given its item the first version. A write that requires those values, or that the item has none, is
+        canceled then, and names no version that tells that it can never be applied: its token would be refused to
+        the write planned again (ADR 0056).
         """
-        return (
-            bool(self.schema.unique_fields)
-            and self.schema.version_field is None
-            and self._stored(instance) is not None
-            and any(write.mode != "delete" for write in pending)
-        )
+        if not any(write.mode != "delete" for write in pending):
+            return False
+        field = self.schema.version_field
+        if field is None:
+            return bool(self.schema.unique_fields) and self._stored(instance) is not None
+        return self.schema.adapter.get(instance, field.name) is None and self._no_version_yet(instance) is not None
 
     async def _look_for_pending(
         self, instance: M, pending: list[_WritePlan], token: str
@@ -3951,6 +3997,7 @@ class Repository[M]:
         # Automatic fields the update changes: their new value, or MISSING when DynamoDB computes it.
         automatic: dict[str, Any] = {}
         stored_version: Any = None
+        same_version: Condition | None = None
         if schema.version_field is not None:
             if changing:
                 version = new_version(version_seed)
@@ -3961,7 +4008,12 @@ class Repository[M]:
             if instance is not None:
                 expected = schema.adapter.get(source, schema.version_field.name)
                 if expected is not None:
-                    parts.append(schema._path(schema.version_field.attribute) == expected)
+                    same_version = schema._path(schema.version_field.attribute) == expected
+                else:
+                    same_version = self._no_version_yet(source)
+                if same_version is not None:
+                    parts.append(same_version)
+        checked = same_version is not None
         if changing and schema.updated_at_field is not None and schema.updated_at_field.name not in touched:
             field = schema.updated_at_field
             time = schema.automatic_time(field, now)
@@ -4050,7 +4102,7 @@ class Repository[M]:
         needs_item = (
             upsert
             and not creates
-            and expected is None  # a version that is checked requires the item
+            and not checked  # a version that is checked requires the item
             and held is not None
             and any(
                 spec not in unique_touched
@@ -4065,16 +4117,40 @@ class Repository[M]:
         )
         if needs_item:
             parts.append(schema._path(schema.partition_key.attribute).exists())
+        by_key: dict[str, Any] = {}
+        if schema._derived and (upsert or (derived_specs and stored_old is None)):
+            by_key = self._known_by_key(target, source, key)
+        # Derived attributes that the actions leave alone: a created item gets them. An existing one keeps its own, and
+        # when one is missing (stored before the model had it), it is made of the item's values, not of those that only
+        # a created item is known to have: `made_of` holds the attributes that such an item needs for that (#560).
+        created: dict[str, str] = {}
+        made_of: dict[str, tuple[FieldSpec, set[str]]] = {}
+        if upsert and schema._derived:
+            values = {**completion, **literals, **by_key}
+            for spec in schema._derived:
+                # (A unique one is written with its guard only: a save() of the instance writes both.)
+                if spec.role is not None or spec.unique or spec in derived_specs:
+                    continue
+                rendered = schema.render_update(spec, values)
+                if rendered is None:  # a value that is missing, or that a default factory makes from the others
+                    continue
+                created[spec.attribute] = rendered
+                others = [schema.fields[name] for name in set(spec.template.fields) - by_key.keys()]  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                if others:
+                    filled_in = {other.attribute for other in others if other.name in completion and other.stored}
+                    made_of[spec.attribute] = (spec, {spec.attribute, *filled_in})
         needs_read = (bool(unique_touched) or bool(unfit)) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
         if derived_specs and stored_old is None:
             needs_read = needs_read or any(
-                name not in assigned
+                name not in assigned and name not in by_key
                 for spec in derived_specs
                 for name in spec.template.fields  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-union-attribute]
             )
-        if needs_read:
+        # An upsert whose item turns out to lack one is planned again, unless its request must stay the same.
+        looks = bool(made_of) and stored_old is None and (fresh or not standalone or write_seed is not None)
+        if needs_read or looks:
             stored_old = await self._get_raw(key)
             if stored_old is None and not upsert:
                 raise ItemNotFoundError(
@@ -4085,6 +4161,11 @@ class Repository[M]:
             schema.check_separators(
                 [spec.name for spec in unfit if stored_old is None or spec.attribute not in stored_old], given_values
             )
+        if made_of and stored_old is not None:
+            for name, (spec, needed) in list(made_of.items()):
+                if not needed <= stored_old.keys():
+                    derived_specs.append(spec)
+                    del created[name], made_of[name]
         if derived_specs:
             known: dict[str, Any] = {}
             given: list[str] = []  # fields of `separated` that the update gives another value
@@ -4122,7 +4203,7 @@ class Repository[M]:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
             if stored_old is None:
-                known.update(self._key_field_values(key))  # a template may use them; a created item has them
+                known.update(by_key)  # a template may use them; a created item has them
             else:
                 while storing := self._read_missing(source, stored_old, actions_list, derived_specs, known, now):
                     # Changes of the item like those of the caller's actions: a unique value needs its guard,
@@ -4163,7 +4244,7 @@ class Repository[M]:
             if stored_old is not None and expected is None:
                 # Rendered from the item as read (or loaded): the write requires that the fields it
                 # took from it are unchanged, or another writer's change would leave the derived
-                # attributes behind. A version that is checked already guarantees it.
+                # attributes behind. A version that is checked already guarantees it (that there is none does not).
                 rendered_from = {}
                 for spec in derived_specs:
                     for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
@@ -4178,24 +4259,18 @@ class Repository[M]:
                         for attribute in operand_roots(action.operand):
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
                 parts.extend(_unchanged_conditions(rendered_from))
-        if upsert:
-            # Derived attributes the actions do not affect: rendered from what a created item holds,
-            # and only written when missing (existing items keep theirs). A value of a default
-            # factory that the completion left to the reads is not known: derived attributes built
-            # from it are left out too, rather than rendered from made-up values.
-            created = {**completion, **literals}
-            for spec in schema.fields.values():
-                if spec.template is None or spec.role is not None or spec in derived_specs:
-                    continue
-                if spec.unique:  # only with its guard: a save() of the instance writes both
-                    continue
-                rendered = schema.render_update(spec, created)
-                if rendered is not None:
-                    actions_list.append(schema._path(spec.attribute).set_if_not_exists(rendered))
+        if created:
+            actions_list.extend(schema._path(name).set_if_not_exists(rendered) for name, rendered in created.items())
         # The read (for unique values or derived attributes) found no item: an upsert creates it
         # only if it is still missing, since an item another writer created meanwhile has a guard
         # of its own unique value to delete, and its own values to render derived attributes from.
         absent = needs_read and stored_old is None
+        # The same condition whether it found an item or not: a repeat with a token must be the same request.
+        kept: list[str] = []
+        if made_of and not absent and expected is None:
+            kept = sorted(set().union(*(needed for _, needed in made_of.values())))
+            whole = and_(*(schema._path(name).exists() for name in kept))
+            parts.append(schema._path(schema.partition_key.attribute).not_exists() | whole)
         guarded: dict[str, Any] | None = None
         if unique_touched and stored_old is not None:
             parts.extend(self._guard_conditions(stored_old, unique_touched))
@@ -4206,7 +4281,7 @@ class Repository[M]:
         if user_condition is not None:
             parts.append(user_condition)
         # Guards of the values the instance was loaded with, and no version or caller's condition.
-        stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
+        stale = bool(unique_touched) and loaded is not None and not checked and user_condition is None
         storing = changing and schema.write_ids and (standalone or write_seed is not None)
         write_id = new_write_id(write_seed) if storing else None
         cut = list(state.pending or ()) if state is not None else []
@@ -4300,8 +4375,12 @@ class Repository[M]:
             guarded=guarded,
         )
         write.evaluated = evaluated
+        if checked:
+            write.checked = True
         write.stores_version = stored_version
         write.needs_item = needs_item
+        if kept:
+            write.kept = tuple(kept)
         if instance is not None:
             write.call = (tuple(actions), condition, upsert)
             write.new_version = stored_version
@@ -4309,10 +4388,34 @@ class Repository[M]:
             write.basis, write.known = basis, cut
             write.found = view.found if view is not None else ()
             assert basis is not None
-            basis.checked, basis.left = expected is not None, stored_version
+            # (Another task's answer may have given the instance another version since the call, which this one checks.)
+            basis.checked = checked and (view is not None or state is None or state.last is basis.base)
+            basis.exact = basis.checked and expected is not None
+            basis.left = stored_version
             if not changing and expected is not None and schema.version_field is not None:
                 basis.left = schema.version_field.codec.encode(expected)  # the item stays as it is
         return write
+
+    def _no_version_yet(self, instance: M | None) -> Condition | None:
+        """The condition that the item of ``instance``, which holds no version, still has none.
+
+        Such an item was stored before the model had a version: each write of the model gives it one. ``None``: no item
+        is known, of an instance that was made, or whose projection did not read the version.
+        """
+        field = self.schema.version_field
+        state = self.schema.state(instance) if instance is not None else None
+        if field is None or state is None:
+            return None
+        known = field.attribute in (state.read or ()) if state.partial else state.last is not None
+        return self._no_version() if known else None
+
+    def _no_version(self) -> Condition:
+        """The condition that the item exists and has no version."""
+        schema = self.schema
+        assert schema.partition_key is not None
+        assert schema.version_field is not None
+        version = schema._path(schema.version_field.attribute)
+        return schema._path(schema.partition_key.attribute).exists() & (version.not_exists() | version.is_type("NULL"))
 
     def _update_basis(self, instance: M, actions: Sequence[UpdateAction], *, upsert: bool) -> _Basis:
         """What ``instance`` holds as an update of it with ``actions`` is made."""
@@ -4491,6 +4594,29 @@ class Repository[M]:
                     values[spec.name] = spec.codec.decode(target[spec.attribute])
                 except (ValueError, TypeError):
                     continue
+        return values
+
+    def _known_by_key(self, target: Any, source: M | None, key: dict[str, Any]) -> dict[str, Any]:
+        """The values, by field, that every item stored under ``key`` has: those that ``target`` gave for it.
+
+        A field that a template of the key formats (``{created_at:%Y-%m}``) is not one: the key says a part of it.
+        """
+        schema = self.schema
+        values = {**self._key_field_values(key), **schema._key_part(key, [])}
+        exact = {
+            name
+            for spec in schema._templated_keys
+            if spec.template is not None and not spec.template.allow_ambiguous
+            for name, form in spec.template.placeholders
+            if name not in values and what_is_lost(schema.fields[name].codec, form) is None
+        }
+        if exact and source is not None:
+            state = schema.state(source)
+            if state is None or not state.partial:  # (a projection may not have read them)
+                values |= {name: schema.adapter.get(source, name) for name in exact}
+        elif exact:
+            given = self._field_values_of(target)
+            values |= {name: schema.fields[name].validate(given[name]) for name in exact & given.keys()}
         return values
 
     def _values_in_key(self, key: dict[str, Any]) -> dict[str, Any]:
@@ -4728,6 +4854,7 @@ class Repository[M]:
         without a default must be set by the actions (``User.name.set_if_not_exists("Ada")``).
         Key targets give ``X | None`` and set fields no default, since ``if_not_exists`` would
         replace an existing item's ``None`` or empty set: a created item reads those.
+        An older item that lacks a derived attribute is read, and gets it made of its own values (ADR 0068).
 
         Example::
 
@@ -4893,10 +5020,13 @@ class Repository[M]:
         version = schema.version_field
         expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
         basis: _Basis | None = None
+        checked = False
         if own is not None:
             # What the patch changes, a hook's fields included, is known once it is made (_patched_basis).
             held = {name: schema.adapter.get(own, name) for name in {**given, **schema._changeable_encoders}}
-            basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=bool(expected))
+            checked = expected is not None or self._no_version_yet(own) is not None
+            basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=checked)
+            basis.exact = expected is not None
             paths = {name: schema._path(schema.fields[name].attribute) for name in given}
             basis.actions = [
                 path.remove() if given[name].encoded is None else UpdateAction("SET", path, Value(given[name].encoded))
@@ -4925,7 +5055,7 @@ class Repository[M]:
                 if not any(earlier is one for one in found):
                     found.insert(0, earlier)
                 self._emit_settled("patch")
-            elif version is not None and expected and item.get(version.attribute) != expected:
+            elif version is not None and checked and item.get(version.attribute) != expected:
                 raise self._version_conflict(key, expected, item)
             instance = self._load(copy.deepcopy(item))
             # Only what the patch names, and what is made of that, is stored although the item reads so already.
@@ -5212,7 +5342,7 @@ class Repository[M]:
         if before is not None:
             basis.settled = before.settled  # it was made on their items, which the instance never took
             if before.reads is basis.reads:
-                basis.checked, basis.left = before.checked, before.left
+                basis.checked, basis.exact, basis.left = before.checked, before.exact, before.left
         return basis
 
     async def _update_once(
@@ -5434,6 +5564,9 @@ class Repository[M]:
             expected = schema.adapter.get(source, schema.version_field.name)
             if expected is not None:
                 parts.append(schema._path(schema.version_field.attribute) == expected)
+            elif (same_version := self._no_version_yet(source)) is not None:
+                parts.append(same_version)
+        checked = bool(parts)
         user_condition = schema.check_expression(condition)
         if user_condition is not None:
             parts.append(user_condition)
@@ -5495,6 +5628,8 @@ class Repository[M]:
         )
         write.owner, write.puts, write.known = instance, puts, known
         write.left = left
+        if checked:
+            write.checked = True
         write.found = view.found if view is not None else ()
         write.checks_absence_only = absent and len(parts) == 1
         # Its conditions require only that the item holds the unique values it read: when another
@@ -5732,8 +5867,12 @@ class Repository[M]:
             return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key, cause=error)
         if write.needs_item and stored is None:
             return self._item_gone(key, error)
-        if version is not None and (mode in ("save", "update", "delete")) and (expected or mode == "save"):
-            if stored is None and (expected or write.loaded):
+        if (
+            version is not None
+            and (mode in ("save", "update", "delete"))
+            and (expected or write.checked or mode == "save")
+        ):
+            if stored is None and (expected or write.checked or write.loaded):
                 return self._version_conflict(key, expected, None, error)
             if stored is not None and stored_version != (expected or None):
                 return self._version_conflict(key, expected, stored, error)

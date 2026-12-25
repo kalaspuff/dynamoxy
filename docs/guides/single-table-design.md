@@ -202,8 +202,8 @@ formatted in UTC, so an item read back renders the same key. DynamoDB sorts keys
 - are rendered, not parsed: items must store the fields a template uses, unless those are declared
   with `from_key` (see [Values that only the keys hold](#values-that-only-the-keys-hold));
 - are recomputed by `update()` when a field they use changes, including `updated_at` and
-  `version` (dynamoxy reads the item first if an update by key does not set every field the template
-  needs; an instance that was not loaded counts as a key, since its values need not be the
+  `version` (dynamoxy reads the item first if the template needs a field that an update by key neither sets
+  nor has in its key; an instance that was not loaded counts as a key, since its values need not be the
   stored ones). Changes by arithmetic or functions (`add`, `increment`, `set(path + 1)`,
   `set_if_not_exists`) are evaluated on the item as dynamoxy last read it, and the update
   requires that the fields it took from that item are unchanged (for a loaded versioned instance,

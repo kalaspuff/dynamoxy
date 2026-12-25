@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from dynamoxy.schema import FieldSpec, KeyTemplate
 
-__all__ = ["KeyFormError", "KeyParser"]
+__all__ = ["KeyFormError", "KeyParser", "what_is_lost"]
 
 
 class KeyFormError(ValueError):
@@ -45,7 +45,7 @@ class KeyFormError(ValueError):
 _PADDED = re.compile(r"(0[0-9]+)?d")
 
 
-def _readable(codec: Codec[Any], spec: str) -> str | None:
+def what_is_lost(codec: Codec[Any], spec: str) -> str | None:
     """Why the text of a value does not say what the value was (``None``: it does)."""
     if spec:
         if type(codec) is IntCodec and _PADDED.fullmatch(spec):
@@ -118,7 +118,7 @@ class KeyParser:
             if name not in self.names:
                 continue
             codec = fields[name].codec
-            problem = _readable(codec, spec)
+            problem = what_is_lost(codec, spec)
             if problem is not None:
                 raise TypeError(f"{where}: {name} cannot be read from a key of {template.template!r}: {problem}")
             normalizes = bool(fields[name].validators) or fields[name].outside_validator is not None
@@ -166,7 +166,7 @@ class KeyParser:
         if field.name in template.allow_separators:
             return "named in allow_separators"
         codec = field.codec.inner if isinstance(field.codec, OptionalCodec) else field.codec
-        if spec and _readable(codec, spec) is not None:
+        if spec and what_is_lost(codec, spec) is not None:
             return f"formatted with {spec!r}"
         if type(codec) is StrCodec:
             return ""  # the field refuses them

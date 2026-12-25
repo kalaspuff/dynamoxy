@@ -1130,3 +1130,47 @@ async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
     expected = {"nothing": loaded, "in place": f"c{loaded[1:]}", "another": "c"}[change]
     stored = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
     assert (stored.raw, stored.count) == (expected, int(cut == "update of another field"))
+
+
+FIRST = pytest.mark.parametrize("first", ["update", "save", "put"])
+
+
+@EACH_MODEL
+@PUTS
+@FIRST
+@pytest.mark.parametrize("name", ["number", "holder"])
+async def test_ones_own_value_is_saved_after_two_cut_writes_whatever_the_hook_made_of_it(
+    client: dynamoxy.Client, model: type[Any], first: str, put: str, name: str
+) -> None:
+    """The second one was made on the item of the first, and stored what the hook made: that is no other writer's."""
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    repository = cards.repository
+    await cards.cut_call(
+        repository.update(card, F("uses").add(1)) if first == "update" else getattr(repository, first)(card)
+    )
+    setattr(card, name, "55 ")
+    await cards.cut_call(repository.save(card))
+    setattr(card, name, "66 ")
+    await getattr(repository, put)(card)
+    item = await cards.stored()
+    assert (item[name], item["search"]) == (("# 66", "ada") if name == "number" else ("66", "66"))
+    assert item.get("uses", 0) == (first == "update")
+
+
+@pytest.mark.parametrize("model", [Card, PydanticCard])
+@PUTS
+@pytest.mark.parametrize("name", ["number", "holder"])
+async def test_another_writers_value_that_a_hook_made_anew_is_still_theirs(
+    client: dynamoxy.Client, model: type[Any], put: str, name: str
+) -> None:
+    cards = Cards(client, model)
+    card = await cards.loaded(model)
+    theirs = "#999" if name == "number" else " Bob "  # which the hook stores in another form
+    await cards.repository.table.update(ID, F(name).set(theirs))
+    await cards.cut_call(cards.repository.update(card, F("uses").add(1)))
+    await cards.cut_call(cards.repository.save(card))
+    setattr(card, name, "66")
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await getattr(cards.repository, put)(card)
+    assert (await cards.stored())[name].strip() == theirs.strip()

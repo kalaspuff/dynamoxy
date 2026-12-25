@@ -458,7 +458,10 @@ created item must be a complete model item, so dynamoxy:
   no attribute, which `if_not_exists` cannot tell from a new item, so it would replace an
   existing item's. A created item reads `None` or an empty set there unless the actions set it
   (an instance's value fills an existing item's `None` or empty set the same way);
-- renders derived (templated) attributes from those values, also only where missing. A `unique` one needs its guard item:
+- renders derived (templated) attributes from those values. An existing item keeps its own. One that lacks such an attribute, as it was stored
+  before the model had it, gets it made of the item's values, not of the defaults: the upsert reads that item, and writes on condition that nothing changed
+  since. For an item that has the attributes, and for a new one, a plain upsert reads nothing. With `token=` and in a transaction, whose request
+  cannot be changed once it was sent, it reads the item first when a template uses a field that neither the key nor an action gives. A `unique` attribute needs its guard item:
   an upsert by key, or of an instance that was not loaded, reads the item first and writes the value with its guard.
   One of a loaded instance leaves it to the item, also when an older item lacks it: the next `save()` writes both;
 - refuses, before any I/O, an upsert that leaves a required field without a value. Provide it in

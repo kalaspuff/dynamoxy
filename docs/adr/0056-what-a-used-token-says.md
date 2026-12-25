@@ -43,6 +43,10 @@ Option 4, and the guides lead with the record of option 3.
   from the application's (a UUID of it and a count). A `patch()` that DynamoDB canceled does the same when
   the item no longer has the write id that its condition named. Write ids and versions still derive from
   the application's token, so that a repeat anywhere finds an applied write by its id.
+- So can one that required that its item has no version yet (stored before the model had one), once the item has one
+  ([#559](https://github.com/kalaspuff/dynamoxy/issues/559)). Only a writer that does not know the version and replaces the whole item, such as a `put()` of an older
+  release, takes it away again. That also takes what the write made with the derived token stored in that item, though not in the others of its transaction. We accept that. An item that
+  is gone does not use the token up: an older release may create it again without a version.
 - The client remembers used-up tokens, not the instance, so that a loop that loads the item again after a
   `VersionConflictError` can use its token again. It goes on with the derived token for a minute: other processes
   send the application's token, whose ten minutes run since its first request at the earliest, so that a write applied

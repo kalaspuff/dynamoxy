@@ -186,7 +186,7 @@ upsert by key stores its value, and derived attributes built from it, only when 
 reads is one the upsert knows an item holds (the key, the values the actions set), and leaves them
 out otherwise: the item reads the factory's value, and the next write that knows it (`save()`)
 stores the derived attributes. (An existing item that lacks a derived attribute, stored before the template was
-declared, can get one from the upsert's values instead of its own, issue #560: `save()` or `rewrite()` such items first.) `remove()` of such a field is refused
+declared, gets it made of its own values: [upserts](writing-data.md) read such an item.) `remove()` of such a field is refused
 (see [updates](writing-data.md)), since what an item without it reads is known only to a read.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,

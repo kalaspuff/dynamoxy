@@ -122,7 +122,7 @@ jobs:
           path: coverage.xml
 
   # Every sequence of three calls on one instance, against a plain model of the item, in one job for each way that the
-  # instance begins: they take equally long, about five minutes. The job above tries those of two, and draws some longer
+  # instance begins, and one for items stored before their model had a version. The job above tries those of two, and draws some longer
   # ones by a fixed seed; the Fuzz workflow draws many more every week. Each finished case is a line of the output.
   sequences:
     name: Sequences of three calls (${{ matrix.start }})
@@ -133,11 +133,13 @@ jobs:
       matrix:
         include:
           - start: loaded
-            cases: not created and not never
+            cases: not created and not never and not EarlierSheet
           - start: created
-            cases: created
+            cases: created and not EarlierSheet
           - start: never loaded
-            cases: never
+            cases: never and not EarlierSheet
+          - start: item without a version
+            cases: EarlierSheet
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,6 +180,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
+      # A closed connection keeps its port for two minutes, and Windows hands out 16,384 of them. The tests make some
+      # 24,000 in five minutes, one of them for each event loop, as there are no socket pairs on Windows: calls failed
+      # with "Only one usage of each socket address".
+      - name: Hand out more ports on Windows
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=15000 num=50000
       - run: uv sync
       - name: Install git-cliff once, the version of scripts/release.py (the changelog template test runs it)
         run: |
@@ -196,6 +204,10 @@ jobs:
         if: matrix.python == '3.15'
         timeout-minutes: 15
         run: uv run pytest -n auto --dist worksteal --durations=15
+      - name: Count the ports that closed connections still keep on Windows
+        if: always() && runner.os == 'Windows'
+        run: (Get-NetTCPConnection -State TimeWait -ErrorAction SilentlyContinue | Measure-Object).Count
+        shell: pwsh
 
   package:
     name: Packaging (sdist + cross-built wheel)

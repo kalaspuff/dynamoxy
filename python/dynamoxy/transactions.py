@@ -651,7 +651,9 @@ class Transaction:
         """Whether the canceled request can never be applied: it requires a version its item no longer has.
 
         A version is never stored again once another write replaced it, so sending the same request again,
-        by anyone, is canceled again (ADR 0056). Any other condition may hold later.
+        by anyone, is canceled again (ADR 0056). Nor does an item that has one lose it, for a request that requires
+        that there is none yet. (An item that is gone may be stored again without one, by an older release of the
+        application.) Any other condition may hold later.
         """
         for reason in cancellation_reasons(error):
             if reason.code != "ConditionalCheckFailed" or reason.index >= len(owners):
@@ -660,9 +662,14 @@ class Transaction:
             if plan is None or explain is None or explain[0] != "item" or plan.mode not in ("save", "update", "delete"):
                 continue
             version = plan.repository.schema.version_field
-            if version is None or plan.expected is None:
+            if version is None:
                 continue
-            if (reason.item or {}).get(version.attribute) != version.codec.encode(plan.expected):
+            stored = (reason.item or {}).get(version.attribute)
+            if plan.expected is None:
+                # A save() requires so of an instance that was loaded, and otherwise that there is no item.
+                if stored is not None and (plan.checked or (plan.mode == "save" and plan.loaded)):
+                    return True
+            elif stored != version.codec.encode(plan.expected):
                 return True
         return False
 

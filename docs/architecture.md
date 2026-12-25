@@ -81,7 +81,9 @@ mutable state dynamoxy keeps on purpose), and raise `RuntimeError` before any I/
    the values they set (`updated_at` and the version token included), or, for arithmetic and
    functions, from the update evaluated on the item as last read (`_core._apply_update`). A field
    that the item lacks is rendered as what the item reads as (its default), on condition that the
-   item lacks it still.
+   item lacks it still. An update by key reads the item for fields that neither the key nor an
+   action gives. An upsert renders the attributes that no action touches from its defaults, on condition that there is no
+   item or it has them ([ADR 0068](adr/0068-an-upsert-goes-by-the-items-values.md)).
 2. **Python, `_plan_*`**: build a `_WritePlan`: one operation (put, update or delete with its
    condition: key existence for `create`, version for `save`, the caller's condition) or, for
    models with unique attributes, a transaction with guard puts and deletes
@@ -287,8 +289,8 @@ These are relied upon across layers; tests cover each of them.
    and every delete of an item that has one, updates the item and its guard items in one transaction. Batch writes of
    such models are refused.
 7. **Optimistic locking is checked on every write of a loaded versioned instance** (`save`,
-   `update`, `delete`, in repositories and transactions alike); of an instance loaded without a version, on `save` alone
-   (issue #559).
+   `update`, `delete`, in repositories and transactions alike). One loaded from an item that has
+   no version yet requires that it still has none (`Repository._no_version_yet()`).
 8. **Both backends behave the same.** The in-memory backend models DynamoDB's semantics, limits,
    error codes and capacity; integration tests run every scenario on both it and MiniStack
    (Python) and the Rust parity scenarios run on both (`tests/emulator.rs`).

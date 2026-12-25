@@ -127,6 +127,43 @@ def test_a_history_in_which_a_write_vanishes_is_a_problem() -> None:
 # ---- the budget --------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("applied", [True, False])
+async def test_a_write_that_was_refused_after_an_unknown_attempt_may_be_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, applied: bool
+) -> None:
+    """The answer of an update's first attempt is lost, and the next one is refused before it is sent."""
+    workload = script("probe_workload")
+    async with memory_client(tables=(workload.Big,), logging=None) as client:
+        crew = argparse.Namespace(
+            job=argparse.Namespace(name="a0", seed=1),
+            client=client,
+            ledger=script("probe_ledger").Ledger(tmp_path / "journal.jsonl"),
+            counts=workload.Counts(),
+            cut=0.01,
+        )
+        writer = workload.Large(crew, 0)
+        writer.cuts = 0
+        await writer.put(3)
+        assert writer.large == {3: "a00.1"}
+        call = writer.call
+        told = [workload.Told("refused", error=dynamoxy.ThrottlingError("too much")), workload.Told("unknown")]
+        told[0].error.retryable = False
+
+        async def ends(what: str, make: Any, *expected: type[Exception]) -> Any:
+            if applied and len(told) == 2:
+                assert (await call(what, make, *expected)).outcome == "done"
+            return told.pop()
+
+        monkeypatch.setattr(writer.random, "random", lambda: 0.0)  # it is made again
+        monkeypatch.setattr(writer, "call", ends)
+        await writer.put(3)
+        assert not told
+        monkeypatch.setattr(writer, "call", call)
+        await writer.pages()
+    crew.ledger.close()
+    assert "problem" not in (tmp_path / "journal.jsonl").read_text()
+
+
 async def test_a_call_over_the_budget_is_not_sent() -> None:
     budget = script("probe_budget")
     async with memory_client(logging=None) as client:
