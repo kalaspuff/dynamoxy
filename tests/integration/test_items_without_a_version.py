@@ -6,12 +6,13 @@ As a ``save()`` always did (#559); each write gives the item its first version, 
 from __future__ import annotations
 
 import asyncio
+import uuid
 from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, testing
+from dynamoxy import Attr, F, Model, field, partition_key, testing
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -269,3 +270,114 @@ async def test_a_cut_write_made_again(
             again = applied and write in {save_in_transaction, update_in_transaction, delete_in_transaction}
             assert refused(failed) if again and failed is not None else failed is None, repr(failed)
             assert (item is None) if write in DELETES else (item is not None and item["count"] == 7)
+
+
+class Ticket(Model, table="early-tickets"):
+    """With a derived attribute, and written by older versions of the application still, which store no version."""
+
+    shelf: Attr[str] = partition_key()
+    status: Attr[str] = field(default="new")
+    owner: Attr[str] = field(default="")
+    count: Attr[int] = field(default=0)
+    scope: Attr[str] = field(template="{status}#{owner}")
+    version: Attr[str | None] = dynamoxy.version()
+
+
+class NamedTicket(Ticket, table="early-named-tickets"):
+    name: Attr[str] = field(unique=True)
+
+
+TICKETS = pytest.mark.parametrize("model", [Ticket, NamedTicket])
+
+
+async def store_ticket(client: dynamoxy.Client, model: type[Any]) -> tuple[dynamoxy.Repository[Any], Any]:
+    await client.create_tables(model)
+    tickets = client.model(model)
+    await tickets.create(model(shelf="s1", owner="ada", **({"name": "n"} if model is NamedTicket else {})))
+    await tickets.table.update({"shelf": "s1"}, F("version").remove())
+    return tickets, await tickets.get_or_raise({"shelf": "s1"}, consistent=True)
+
+
+async def set_status(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await tickets.update(one, Ticket.status.set("paid"))
+
+
+async def set_status_with_a_token(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await tickets.update(one, Ticket.status.set("paid"), token=str(uuid.uuid4()))
+
+
+async def set_status_in_a_transaction(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await in_transaction(tickets, "update", one, Ticket.status.set("paid"))
+
+
+async def patch_status(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await tickets.patch(one, {"status": "paid"}, fields=["status"])
+
+
+async def add_to_the_count(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await tickets.update(one, Ticket.count.add(1))
+
+
+async def add_to_the_count_with_a_token(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await tickets.update(one, Ticket.count.add(1), token=str(uuid.uuid4()))
+
+
+async def add_to_the_count_in_a_transaction(tickets: dynamoxy.Repository[Any], one: Any) -> None:
+    await in_transaction(tickets, "update", one, Ticket.count.add(1))
+
+
+UPDATES = pytest.mark.parametrize(
+    "write",
+    [
+        set_status,
+        set_status_with_a_token,
+        set_status_in_a_transaction,
+        patch_status,
+        add_to_the_count,
+        add_to_the_count_with_a_token,
+        add_to_the_count_in_a_transaction,
+    ],
+)
+
+
+@UPDATES
+@TICKETS
+async def test_a_writer_that_stores_no_version_is_seen(
+    tables: dynamoxy.Client, model: type[Any], write: Callable[..., Awaitable[None]]
+) -> None:
+    """That the item has no version yet does not say that nothing changed in it."""
+    tickets, one = await store_ticket(tables, model)
+    await tickets.table.update({"shelf": "s1"}, F("owner").set("bo"), F("scope").set("new#bo"), F("count").set(5))
+    try:
+        await write(tickets, one)
+    except (dynamoxy.TransactionCanceledError, dynamoxy.ConditionalCheckFailedError):
+        # A transaction or a token's request is not made anew: the caller tries again.
+        await one.refresh()
+        await write(tickets, one)
+    item = await stored(tickets)
+    assert item is not None
+    assert (item["owner"], item["scope"]) == ("bo", f"{item['status']}#bo")
+    assert (one.owner, one.count, one.version) == ("bo", item["count"], item["version"]), "it holds the item"
+    one.status = "closed"
+    await tickets.save(one)
+    item = await stored(tickets) or {}
+    assert (item["owner"], item["scope"]) == ("bo", "closed#bo")
+    assert item["count"] >= 5
+
+
+@UPDATES
+@TICKETS
+async def test_what_was_assigned_does_not_undo_a_writer_that_stores_no_version(
+    tables: dynamoxy.Client, model: type[Any], write: Callable[..., Awaitable[None]]
+) -> None:
+    tickets, one = await store_ticket(tables, model)
+    one.owner = "mine"
+    await tickets.table.update({"shelf": "s1"}, F("owner").set("bo"), F("scope").set("new#bo"))
+    try:
+        await write(tickets, one)
+    except (dynamoxy.TransactionCanceledError, dynamoxy.ConditionalCheckFailedError):
+        return  # nothing was stored
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await tickets.save(one)
+    item = await stored(tickets) or {}
+    assert (item["owner"], item["scope"]) == ("bo", f"{item['status']}#bo")

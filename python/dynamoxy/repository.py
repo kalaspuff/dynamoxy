@@ -279,6 +279,7 @@ class _Basis:
         "at",
         "base",
         "checked",
+        "exact",
         "fell",
         "found",
         "item",
@@ -326,8 +327,11 @@ class _Basis:
         self.values: dict[str, Any] | None = values
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
         self.settled: tuple[_Basis, ...] = settled
-        #: Whether an update checked the version that the instance held.
+        #: Whether an update checked the version that the instance held, or that the item still had none.
         self.checked: bool = checked
+        #: Whether it checked a version, so that nothing else changed in the item. That it has none does not tell so: a
+        #: writer that knows of no version, such as an older release of the application, leaves none.
+        self.exact: bool = False
         #: How many writes of the instance had been called when a later one found this one stored (``None``: none has).
         self.found: int | None = None
         #: The version that it leaves, if any: a later attempt of an update stores another (:func:`_same_version`).
@@ -1233,7 +1237,8 @@ class Repository[M]:
             # until a transaction's was read: then it holds another version than the one that this write stored.
             version = item.get(schema.version_field.attribute)
             its_own = basis.stores is None or (
-                basis.checked and (basis.left is None or _same_version(version, basis.left))
+                (basis.left is None or _same_version(version, basis.left))
+                and all(one.exact or one.stores is None for one in basis.chain())
             )
             follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
@@ -3678,10 +3683,10 @@ class Repository[M]:
                 actions_list.append(
                     UpdateAction("SET", path, Value(rendered)) if rendered is not None else path.remove()
                 )
-            if stored_old is not None and not checked:
+            if stored_old is not None and expected is None:
                 # Rendered from the item as read (or loaded): the write requires that the fields it
                 # took from it are unchanged, or another writer's change would leave the derived
-                # attributes behind. A version that is checked already guarantees it.
+                # attributes behind. A version that is checked already guarantees it (that there is none does not).
                 rendered_from = {}
                 for spec in derived_specs:
                     for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
@@ -3704,7 +3709,7 @@ class Repository[M]:
         absent = needs_read and stored_old is None
         # The same condition whether it found an item or not: a repeat with a token must be the same request.
         kept: list[str] = []
-        if made_of and not (absent or checked):
+        if made_of and not absent and expected is None:
             kept = sorted(set().union(*(needed for _, needed in made_of.values())))
             whole = and_(*(schema._path(name).exists() for name in kept))
             parts.append(schema._path(schema.partition_key.attribute).not_exists() | whole)
@@ -3776,10 +3781,9 @@ class Repository[M]:
                 # a save() of it would pass the version check and replace the other writer's values.
                 # Read for this plan, it may be another version than the one that a repeated token had checked.
                 field = schema.version_field
-                exact = checked and stored_old is not None and field is not None
+                exact = expected is not None and stored_old is not None and field is not None
                 if exact and field is not None and stored_old is not None and stored_old is not loaded:
-                    wanted = None if expected is None else field.codec.encode(expected)
-                    exact = stored_old.get(field.attribute) == wanted
+                    exact = stored_old.get(field.attribute) == field.codec.encode(expected)
                 attributes = await self._refreshed_after_commit(
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read, view=view
                 )
@@ -3828,6 +3832,7 @@ class Repository[M]:
             assert basis is not None
             # (Another task's answer may have given the instance another version since the call, which this one checks.)
             basis.checked = checked and (view is not None or state is None or state.last is basis.base)
+            basis.exact = basis.checked and expected is not None
             basis.left = stored_version
             if not changing and expected is not None and schema.version_field is not None:
                 basis.left = schema.version_field.codec.encode(expected)  # the item stays as it is
@@ -4461,6 +4466,7 @@ class Repository[M]:
             held = {name: schema.adapter.get(own, name) for name in {**given, **schema._changeable_encoders}}
             checked = expected is not None or self._no_version_yet(own) is not None
             basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=checked)
+            basis.exact = expected is not None
             paths = {name: schema._path(schema.fields[name].attribute) for name in given}
             basis.actions = [
                 path.remove() if given[name].encoded is None else UpdateAction("SET", path, Value(given[name].encoded))
@@ -4776,7 +4782,7 @@ class Repository[M]:
         if before is not None:
             basis.settled = before.settled  # it was made on their items, which the instance never took
             if before.reads is basis.reads:
-                basis.checked, basis.left = before.checked, before.left
+                basis.checked, basis.exact, basis.left = before.checked, before.exact, before.left
         return basis
 
     async def _update_once(
@@ -4840,7 +4846,7 @@ class Repository[M]:
         read is cancelled, which is raised after).
         """
         state = self.schema.state(own) if own is not None else None
-        if own is not None and write.checked and not (state is not None and state.behind):
+        if own is not None and write.expected is not None and not (state is not None and state.behind):
             # Its version was checked: evaluated locally, as in client.transaction().
             await write.finalize(None)
             return None

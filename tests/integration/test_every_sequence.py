@@ -520,7 +520,13 @@ async def test_no_answered_update_lets_a_save_undo_what_another_writer_changed(m
                 for number, step in enumerate((*steps[:place], "theirs", *steps[place:], "save+", "put+")):
                     if step == "theirs":
                         theirs = 1000
-                        await sequence.reader.update(key, model.clicks.set(theirs))
+                        table, address = sequence.reader.table, {"sheet_id": sequence.sheet_id}
+                        item = await table.get(address, consistent=True)
+                        if model is EarlierSheet and number % 2 and item is not None and "version" not in item:
+                            # An older release of the application still runs, and stores none.
+                            await table.update(address, dynamoxy.F("clicks").set(theirs))
+                        else:
+                            await sequence.reader.update(key, model.clicks.set(theirs))
                         continue
                     if step == "assign":
                         sequence.sheet.clicks = 10 + number

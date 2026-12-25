@@ -32,6 +32,8 @@ keeping the count in `put()` would not cover delete-and-create.
 * An instance loaded from an item that has no version, stored before the model had one, requires in every write that the item exists and
   still has none (#559; `save()` alone did before): each write of the model gives it one. An instance that was made and never loaded knows of no item, and its
   `update()` and `delete()` check nothing, as by key.
+  That an item has no version does not say that it is unchanged, as an older release of the application leaves none: an update still requires the fields that it
+  renders attributes from to be as read, a transaction reads the item back, and an unsaved change of a field that such a writer changed too is refused.
 * Carl Oscar decided it, accepting the breaking change: dynamoxy has no users to migrate yet.
   Stored numeric versions are not read (`ItemDecodeError`).
 
