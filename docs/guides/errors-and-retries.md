@@ -680,12 +680,13 @@ again whatever the write, increments too, and never leave the outcome unknown; w
 fail to connect, the call raises the last one's retryable `TransportError`. An attempt whose
 `timeout` ends while it is still connecting is one of them.
 After an attempt that may have been applied, dynamoxy never reports a conflict that the write
-may have caused itself, and never applies a write twice:
+may have caused itself, and never sends one again that would then have another effect:
 
 - Transactions are sent again: their idempotency token makes the second attempt return the
   first one's result.
 - Writes that apply once even when sent twice are sent again: `put()`, `delete()`, and updates
-  that only `SET` values, `REMOVE` attributes or add to and remove from sets. Each attempt of an
+  that only `SET` values, `REMOVE` attributes or add to and remove from sets. Without a
+  condition, the second attempt also replaces what another writer stored in between. Each attempt of an
   update stores a `version()` of its own, so that an instance read between two of them never passes
   its version check on what another writer stored since.
 - Updates that would apply twice are not sent again (`add()` and `increment()` of numbers,
