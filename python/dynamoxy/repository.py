@@ -5911,17 +5911,15 @@ def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = 
 
 
 #: Formats of a date or time that begin with the year and go on to smaller units, in order.
-_ORDERED_TIME = re.compile(r"%Y(-?%m(-?%d([T ]?%H(:?%M(:?%S)?)?)?)?)?")
+_ORDERED_TIME = re.compile(r"%Y([-/]?%m([-/]?%d([T ]?%H(:?%M(:?%S(\.?%f)?)?)?Z?)?)?)?")
 
 
 def _text_keeps_order(field: FieldSpec, form: str) -> bool:
     """Whether the text that a key template renders of ``field`` with the format ``form`` sorts as its values do."""
-    kind = field.codec.key_type()
     if form == "":
-        return kind == "S"
-    if kind == "N":  # whole numbers with leading zeros
-        return re.fullmatch(r"0\d+d?", form) is not None
-    return _ORDERED_TIME.fullmatch(form) is not None
+        return field.codec.key_type() == "S"
+    # Whole numbers with leading zeros: "d", as fractions, which refuse it, are padded to a width only.
+    return re.fullmatch(r"0\d+d", form) is not None or _ORDERED_TIME.fullmatch(form) is not None
 
 
 def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:

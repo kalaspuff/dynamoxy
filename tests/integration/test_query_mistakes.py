@@ -13,13 +13,13 @@ import functools
 import socket
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 
 import dynamoxy
 from dynamoxy import Attr, F, LocalIndex, Model, field, partition_key, sort_key
-from dynamoxy.codecs import resolve_codec
+from dynamoxy.codecs import DateTimeCodec, UseCodec, resolve_codec
 from dynamoxy.repository import key_schema
 from dynamoxy.schema import schema_of
 from tests.models import Event, User
@@ -102,10 +102,16 @@ async def test_a_range_of_a_field_in_a_templated_sort_key(client: dynamoxy.Clien
         (int, "OFFER#{first:08d}", True),
         (int, "OFFER#{first:8d}", False),
         (Decimal, "OFFER#{first}", False),
+        (Decimal, "OFFER#{first:08}", False),  # '0001.125' sorts before '000001.5', and that before '00000001'
+        (float, "OFFER#{first:08}", False),
         (str, "OFFER#{first}", True),
         (datetime, "OFFER#{first}", True),
         (datetime, "OFFER#{first:%Y-%m}", True),
+        (datetime, "OFFER#{first:%Y-%m-%dT%H:%M:%SZ}", True),
+        (datetime, "OFFER#{first:%Y%m%d%H%M%S%f}", True),
         (datetime, "OFFER#{first:%d.%m.%Y}", False),
+        (Annotated[datetime, UseCodec(DateTimeCodec("epoch"))], "OFFER#{first:%Y-%m-%d}", True),
+        (Annotated[datetime, UseCodec(DateTimeCodec("epoch"))], "OFFER#{first}", False),
     ],
 )
 def test_a_range_of_the_key_is_named_only_where_its_text_is_in_order(
