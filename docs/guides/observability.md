@@ -76,7 +76,7 @@ async def alert(event: dynamoxy.Event) -> None:
 `event.fields` of the events the core emits (`request.*`, `batch.*`, `table.*`, `credentials.*`) are text (`"attempts":
 "4"`), those of `operation.*` Python values (`4`). Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`). A failing hook
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
-returns, however many there are; async hooks run as tasks, at most `Client(hook_tasks=...)`
+returns, unless more than `event_buffer` (10,000) of them wait; async hooks run as tasks, at most `Client(hook_tasks=...)`
 (1000) at once: past it, events are dropped for async hooks (`client.events.dropped_hooks`
 counts them, and a warning is logged when dropping starts and when it ends), so keep async
 hooks quick, or queue slow work yourself. `await client.wait_for_hooks()` waits for those
