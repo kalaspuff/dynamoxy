@@ -1116,3 +1116,13 @@ def test_invalid_datetime_formats_fail_on_declaration() -> None:
 
     with pytest.raises(ValueError, match="format must be one of"):
         created_at(format="weekly")  # type: ignore[arg-type]
+
+
+class Route(Model, table="routes"):
+    route_id: Attr[str] = partition_key()
+    stops: Attr[tuple[LineItem, ...]] = field(default=())
+
+
+def test_to_dict_makes_dicts_of_the_documents_in_a_tuple() -> None:
+    route = Route(route_id="r1", stops=(LineItem(sku="A", quantity=2, price=Decimal(1)),))
+    assert route.to_dict()["stops"] == ({"sku": "A", "quantity": 2, "price": Decimal(1)},)

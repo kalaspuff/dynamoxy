@@ -57,6 +57,10 @@ GUARD_PREFIX = "_unique#"
 GUARD_TYPE = "_unique"
 
 
+#: The values of a key attribute of each DynamoDB type, as items hold them.
+_KEY_VALUES: dict[str, tuple[type[Any], ...]] = {"S": (str,), "N": (int, float, Decimal), "B": (bytes, bytearray)}
+
+
 def _text(value: Any) -> str:
     """A stored unique value as guard key text.
 
@@ -147,9 +151,10 @@ class OrphanedGuard:
         reason: Why it is orphaned: its owner is not stored (``"owner missing"``), holds another
             value (``"owner changed"``), the guard names no complete owner key (``"no owner"``),
             or the attribute is not unique in the model (``"not unique"``).
-        owner: The owner key the guard records (``None``: none, or not a complete key).
+        owner: The owner key the guard records (``None``: none, or not a key of the table).
         holder: The key of the one item that holds the value, which a repair makes the owner
-            (``None``: no item holds it, and a repair deletes the guard).
+            (``None``: no item holds it, or several do, see ``UniqueReport.duplicates``: a repair
+            deletes the guard).
         stored: The holder's value as stored (``None`` without a holder).
         owner_found: Whether the owner was stored, as an item of this model, at the scan.
         owner_value: The owner's value of the attribute at the scan (as stored; ``None`` when it
@@ -175,7 +180,9 @@ class DuplicateValue:
         field: The Python name of the unique field.
         value: The value (decoded; as stored when it does not decode).
         keys: The keys of the items that hold it.
-        owner: The key of the item among them that owns the value's guard (``None``: none does).
+        owner: The key of the item among them that owns the value's guard (``None``: none does. A
+            guard that is there all the same is ``orphaned``, and refuses the change of the data
+            until ``repair_unique(skip_duplicates=True)`` deleted it).
     """
 
     field: str
@@ -196,7 +203,7 @@ class UniqueReport:
         orphaned: Guards that the item holding the value does not own (``repair_unique()``
             deletes them, or makes that item the owner).
         duplicates: Values that several items hold: change the data (``repair_unique()`` leaves
-            them, and raises unless asked to skip them).
+            their items as they are, and raises unless asked to skip them).
         invalid: Values that cannot be unique (collections stored in ``Any`` fields): change
             them.
     """
@@ -227,7 +234,7 @@ class UniqueRepair:
         reassigned: Guards whose owner became the item that holds the value.
         skipped: Fixes not applied because the data changed since the scan (their conditions
             failed): verify again.
-        duplicates: Values that several items hold, left as they are.
+        duplicates: Values that several items hold, whose items are left as they are.
     """
 
     report: UniqueReport
@@ -247,9 +254,22 @@ def _decoded(spec: FieldSpec, value: Any) -> Any:
 
 
 def _complete_key(schema: ModelSchema, owner: Any) -> dict[str, Any] | None:
+    """The key that a guard's ``_owner`` holds, or ``None`` when it is none that an item could have."""
     if not isinstance(owner, dict) or set(owner) != set(schema._key_attributes):
         return None
+    for name, kind in key_types(schema).items():
+        value = owner[name]
+        if isinstance(value, bool) or not isinstance(value, _KEY_VALUES[kind]) or value in ("", b""):
+            return None
     return dict(owner)
+
+
+def key_types(schema: ModelSchema) -> dict[str, Literal["S", "N", "B"]]:
+    """The DynamoDB type of each key attribute of the table."""
+    types: dict[str, Any] = {
+        spec.attribute: spec.codec.key_type() or "S" for spec in (schema.partition_key, schema.sort_key) if spec
+    }
+    return types
 
 
 def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueReport:
@@ -295,7 +315,7 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
             held.setdefault(guard, (spec, value, []))[2].append(key)
     missing: list[MissingGuard] = []
     duplicates: list[DuplicateValue] = []
-    claimed: dict[Any, dict[str, Any] | None] = {}  # guard identity -> its single holder (None: several)
+    claimed: dict[Any, list[dict[str, Any]]] = {}  # guard identity -> the holders of its value
     for guard_identity, (spec, value, holders) in held.items():
         guard = guards.get(guard_identity)
         owner = _complete_key(schema, guard.get("_owner")) if guard is not None else None
@@ -304,11 +324,9 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
             duplicates.append(
                 DuplicateValue(spec.name, _decoded(spec, value), tuple(holders), owners[0] if owners else None)
             )
-            claimed[guard_identity] = None
         elif guard is None:
             missing.append(MissingGuard(spec.name, _decoded(spec, value), value, holders[0]))
-        else:
-            claimed[guard_identity] = holders[0]
+        claimed[guard_identity] = holders
     orphaned: list[OrphanedGuard] = []
     for guard_identity, guard in guards.items():
         key = schema.key_values(guard)
@@ -329,13 +347,11 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
                 )
             )
             continue
-        if guard_identity in claimed:
-            holder = claimed[guard_identity]
-            if holder is None or (owner is not None and stored_identity(holder) == stored_identity(owner)):
-                continue  # owned by its holder, or a duplicate
-            stored = items[stored_identity(holder)][attribute]
-        else:
-            holder = stored = None
+        holders = claimed.get(guard_identity, [])
+        if owner is not None and any(stored_identity(one) == stored_identity(owner) for one in holders):
+            continue  # owned by its holder, or by one of several
+        holder = holders[0] if len(holders) == 1 else None
+        stored = items[stored_identity(holder)][attribute] if holder is not None else None
         reason: Literal["owner missing", "owner changed", "no owner"]
         if owner is None:
             reason = "no owner"

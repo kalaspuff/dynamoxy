@@ -13,11 +13,12 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
-from pydantic import field_validator
+from pydantic import BaseModel, Field, field_validator
 
 import dynamoxy
 from dynamoxy import (
     Attr,
+    Document,
     GlobalIndex,
     Model,
     PartitionKey,
@@ -372,6 +373,59 @@ async def test_batch_get_returns_the_others_in_the_order_of_the_keys(logs: dynam
     assert reports.seqs == [3, 0, 11]
     with dynamoxy.use(logs.client):
         assert len(await Log.batch_get(keys, on_decode_error=Reports())) == 3
+
+
+class Line(Document):
+    qty: Attr[int]
+    sku: Attr[str] = field(attribute_name="s")
+
+
+class PydanticLine(BaseModel):
+    qty: int
+    sku: str = "a"
+
+
+class Basket(Model, table="decode-errors-baskets"):
+    basket_id: Attr[str] = partition_key()
+    note: Attr[str] = field(default="")
+    first: Attr[Line | None] = field(default=None)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    by_name: Attr[dict[str, Line]] = field(default_factory=dict)
+
+
+class PydanticBasket(PydanticModel, table="decode-errors-pydantic-baskets"):
+    basket_id: Annotated[str, PartitionKey()]
+    note: str = ""
+    first: PydanticLine | None = None
+    lines: list[PydanticLine] = Field(default_factory=list)
+    by_name: dict[str, PydanticLine] = Field(default_factory=dict)
+
+
+@pytest.mark.parametrize("model", [Basket, PydanticBasket])
+async def test_a_bad_value_inside_a_document_names_the_item_and_the_way_to_it(
+    client: dynamoxy.Client, model: type[Any]
+) -> None:
+    await client.create_tables(model)
+    baskets = client.model(model)
+    good, bad = {"qty": 1, "s": "a"}, {"qty": "many", "s": "a"}
+    cases: dict[str, dict[str, Any]] = {
+        "first.qty": {"first": bad},
+        "lines[1].qty": {"lines": [good, bad]},
+        "by_name": {"by_name": {"x": good, "y": bad}},
+    }
+    for path, attributes in cases.items():
+        await baskets.table.put({"basket_id": "b1", "note": "n", **attributes})
+        for read in (
+            lambda: baskets.get(model.basket_id.eq("b1")),
+            lambda: baskets.query(model.basket_id.eq("b1")).all(),
+            lambda: baskets.update(model.basket_id.eq("b1"), model.note.set("read back")),
+        ):
+            with pytest.raises(dynamoxy.ItemDecodeError) as caught:
+                await read()
+            error = caught.value
+            assert (error.model, error.key) == (model, {"basket_id": "b1"})
+            assert [problem.path[: len(path)] for problem in error.errors] == [path]
+            assert "many" not in str(error)
 
 
 async def test_a_handler_must_be_callable(logs: dynamoxy.Repository[Log]) -> None:

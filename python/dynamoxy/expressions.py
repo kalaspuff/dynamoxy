@@ -331,6 +331,15 @@ class IfNotExists(Operand):
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"if_not_exists({builder.path(self.path)}, {self.default.compile(builder)})"
 
+    # What is added to the attribute's value, or to the default, is checked as ``path + n`` checks it.
+    @override
+    def __add__(self, other: Any) -> Operand:
+        return Arithmetic(self, "+", self.path._value(other))
+
+    @override
+    def __sub__(self, other: Any) -> Operand:
+        return Arithmetic(self, "-", self.path._value(other))
+
 
 class ListAppend(Operand):
     """``list_append(a, b)`` (``SET`` values only)."""
@@ -480,10 +489,30 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         return hash(self._elements)
 
     def _value(self, value: Any) -> Operand:
+        """``value`` validated and encoded as the codec of the path stores it.
+
+        ``None`` is DynamoDB's ``NULL`` in conditions, whatever the codec (see :meth:`_stored`).
+        """
+        encoder = self._encoder
+        if encoder is None or value is None or isinstance(value, (Operand, Condition)):
+            return _operand(value, None)
+        validate = getattr(encoder, "validate", None)  # not in the protocol: a codec may only encode
         try:
-            return _operand(value, self._encoder)
-        except ValidationError as error:
+            return Value(encoder.encode(validate(value) if validate is not None else value))
+        except (ValueError, ValidationError) as error:
+            if isinstance(error, ValidationError) and error.errors:
+                raise  # it names the field of a nested document
             raise self._refused(value, error) from None
+
+    def _stored(self, value: Any) -> Operand:
+        """:meth:`_value` of a value that an update stores: ``None`` only where it reads back."""
+        decode = getattr(self._encoder, "decode", None)
+        if value is None and decode is not None:
+            try:
+                decode(None)
+            except (ValueError, TypeError, ArithmeticError):
+                raise self._refused(value, ValueError("must not be None: use remove()")) from None
+        return self._value(value)
 
     def _refused(self, value: Any, error: Exception) -> Exception:
         """``error`` of encoding ``value`` for this path, with the name of the model field it is in."""
@@ -503,7 +532,10 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def _amount(self, amount: Any, *, negate: bool) -> Operand:
         """The value ``increment()`` (``negate=False``) or ``decrement()`` adds."""
-        return Value(negated(amount) if negate else amount)
+        operand = self._value(amount)
+        if not isinstance(operand, Value):
+            raise TypeError(f"{self.shown()}: increment() and decrement() take a number, not {type(amount).__name__}")
+        return Value(negated(operand.value) if negate else operand.value)
 
     def __add__(self, other: Any) -> Operand:
         return Arithmetic(self, "+", self._value(other))
@@ -618,12 +650,8 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element."""
-        encoder = self._encoder.element() if self._encoder is not None else None
-        try:
-            operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
-        except ValidationError as error:
-            raise self._refused(value, error) from None
-        return Function("contains", self, operand)
+        element = self._encoder.element() if self._encoder is not None else None
+        return Function("contains", self, Path(*self._elements, encoder=element, field=self._field)._value(value))
 
     def exists(self) -> Condition[_O]:
         """``attribute_exists(path)``."""
@@ -654,7 +682,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         empty sets are not stored (as ``put()`` and ``save()`` do), never stored as DynamoDB's
         ``NULL``, and a missing attribute reads back as them.
         """
-        operand = self._value(value)
+        operand = self._stored(value)
         if self._stores_nothing(operand):
             return UpdateAction("REMOVE", self, None)
         return UpdateAction("SET", self, operand)
@@ -667,11 +695,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def set_if_not_exists(self, value: _T) -> UpdateAction[_O]: ...
     def set_if_not_exists(self, value: Any) -> UpdateAction:
         """``SET path = if_not_exists(path, value)``: set only when missing."""
-        operand = self._value(value)
-        if self._stores_nothing(operand):
-            what = "None" if value is None else "an empty set"
-            raise ValueError(f"{self.shown()}.set_if_not_exists() of {what} would store nothing: give a value")
-        return UpdateAction("SET", self, IfNotExists(self, operand))
+        return UpdateAction("SET", self, self._or(value, "set_if_not_exists"))
 
     @overload
     def if_not_exists(self: Path[Decimal, _O] | Path[Decimal | None, _O], default: Decimal | int) -> Operand: ...
@@ -679,7 +703,19 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def if_not_exists(self, default: _T) -> Operand: ...
     def if_not_exists(self, default: Any) -> Operand:
         """``if_not_exists(path, default)`` as a value (``User.n.set(User.n.if_not_exists(0) + 1)``)."""
-        return IfNotExists(self, self._value(default))
+        return self._or(default, "if_not_exists")
+
+    def _or(self, default: Any, method: str) -> IfNotExists:
+        """``if_not_exists(path, default)``, for ``method``.
+
+        Raises:
+            ValueError: ``default`` is stored as no attribute.
+        """
+        operand = self._stored(default)
+        if self._stores_nothing(operand):
+            what = "None" if default is None else "an empty set"
+            raise ValueError(f"{self.shown()}.{method}() of {what} would store nothing: give a value")
+        return IfNotExists(self, operand)
 
     @overload
     def add(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int) -> UpdateAction[_O]: ...

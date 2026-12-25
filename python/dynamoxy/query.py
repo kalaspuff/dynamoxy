@@ -672,6 +672,9 @@ _GROWTH = 4
 #: about 16 growing pages exceeded, and so could a large ``limit()`` or ``page_size()``.
 _MAX_REQUEST_LIMIT = 1 << 20
 
+#: The Python types of key values as stored, by DynamoDB type.
+_KEY_TYPES: dict[str, tuple[type[Any], ...]] = {"S": (str,), "N": (int, float, Decimal), "B": (bytes,)}
+
 
 class _Reader[T]:
     """Shared behaviour of :class:`Query` and :class:`Scan`."""
@@ -1043,12 +1046,24 @@ class _Reader[T]:
         names = self._key_names
         if self._client._cursor_keys or not isinstance(names, tuple):
             return start
-        if set(start) != set(names):
+        if set(start) != set(names) or not self._holds_key_values(start):
             raise cursor_error(
                 "it does not hold the key attributes of what this query reads; "
                 "give a cursor only to the query whose page returned it"
             )
         return start
+
+    def _holds_key_values(self, start: Mapping[str, Any]) -> bool:
+        """Whether the values of a start key are of the types that the models' key attributes store, and not empty."""
+        from dynamoxy.schema import schema_of
+
+        schemas = [schema_of(model) for model in self._models]
+        for name, value in start.items():
+            spec = next((schema.attributes[name] for schema in schemas if name in schema.attributes), None)
+            kind = _KEY_TYPES.get(spec.codec.key_type() or "") if spec is not None else None
+            if kind is not None and (not isinstance(value, kind) or value in ("", b"") or isinstance(value, bool)):
+                return False
+        return True
 
     def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:
         if not paths:
@@ -1542,6 +1557,8 @@ class _Reader[T]:
     async def count(self) -> int:
         """The number of matching items (``Select=COUNT``; reads every page, returns no items).
 
+        With ``limit(n)``, it counts to ``n`` and reads what that takes, as iterating does.
+
         DynamoDB counts what matches the key condition and the filters. A read whose items
         dynamoxy checks on the client, for a condition on a key attribute of what a query reads
         (where DynamoDB refuses filters: the prefix of a model's sort keys once ``where()``
@@ -1592,9 +1609,12 @@ class _Reader[T]:
         )
         total = 0
         start = self._first_start()
+        growth = 1
         while True:
             builder = ExpressionBuilder()
-            params = self._params(builder, start, self._page_size)
+            # What the limit still needs, as iteration requests it.
+            remaining = self._limit - total if self._limit is not None else None
+            params = self._params(builder, start, self._request_limit(remaining, growth))
             if self._segment is not None:
                 params["segment"], params["total_segments"] = self._segment
             if checks:
@@ -1611,9 +1631,12 @@ class _Reader[T]:
                 self._method, self._operation, table=self._table, model=self._model, **params
             )
             if checks:
-                total += sum(1 for item in output["items"] if all(check(item) for check in checks))
+                found = sum(1 for item in output["items"] if all(check(item) for check in checks))
             else:
-                total += output["count"]
+                found = output["count"]
+            total += found
+            if found < output["scanned_count"]:
+                growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
             if self._limit is not None and total >= self._limit:
                 return self._limit
             start = output["last_evaluated_key"]

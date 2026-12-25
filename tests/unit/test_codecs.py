@@ -514,6 +514,9 @@ def test_json_values_are_stored_as_dynamodb_types_and_read_as_json() -> None:
     ):
         with pytest.raises(ValueError, match=problem):
             json_value.validate(invalid)
+    for stored in ({"a"}, b"x", {"a": [{1, 2}]}, [{"b": b"x"}]):
+        with pytest.raises(ValueError, match="expected JsonValue, got"):
+            json_value.decode(stored)
 
 
 def test_annotated_use_codec_wins() -> None:
