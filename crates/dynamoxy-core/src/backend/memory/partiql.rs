@@ -3,7 +3,7 @@
 //! ```text
 //! SELECT * | path, ... FROM "table"["index"] [WHERE condition] [ORDER BY key [ASC|DESC], ...]
 //! INSERT INTO "table" VALUE {'attr': value, ...}
-//! UPDATE "table" SET path = value [, ...] [REMOVE path [, ...]] WHERE key = value [AND ...] [RETURNING (ALL|MODIFIED) (OLD|NEW) *]
+//! UPDATE "table" SET path = value [, ...] [REMOVE path] [SET ...] WHERE key = value [AND ...] [RETURNING (ALL|MODIFIED) (OLD|NEW) *]
 //! DELETE FROM "table" WHERE key = value [AND ...] [RETURNING ALL OLD *]
 //! ```
 //!
@@ -55,12 +55,71 @@ use crate::types::{
 };
 use crate::value::{AttributeValue, Item, Number, item_size};
 
+/// The words that a path's component after a dot cannot be without double quotes: `m.date` is
+/// refused and `m."date"` is not. Captured against DynamoDB by dynoxide-rs (`src/partiql/parser.rs`),
+/// each in eu-west-2 and us-east-1 on 2026-10-09.
+const RESERVED: &str = "\
+    absolute action add all allocate alter and any are as asc assertion at authorization avg bag begin between \
+    bigint bit bit_length blob bool boolean by can_cast can_lossless_cast cascade cascaded case cast catalog char \
+    char_length character character_length check clob close coalesce collate collation column commit conflict \
+    connect connection constraint constraints continue convert corresponding count create cross current \
+    current_date current_time current_timestamp current_user cursor date date_add date_diff deallocate dec decimal \
+    declare default deferrable deferred delete desc describe descriptor diagnostics disconnect distinct do domain \
+    double drop else end escape except exception exec execute exists external extract false fetch first float for \
+    foreign found from full get global go goto grant group having identity immediate in index indicator initially \
+    inner input insensitive insert int integer integer2 integer4 integer8 intersect interval into is isolation \
+    join key language last left let level like limit list local lower match max min missing modified module names \
+    national natural nchar new next no not nothing null nullif nulls numeric octet_length of offset old on only \
+    open option or order outer output overlaps pad partial pivot position precision prepare preserve primary prior \
+    privileges procedure public read real references relative remove restrict returning revoke right rollback rows \
+    schema scroll section select session session_user set sexp size smallint some space sql sqlcode sqlerror \
+    sqlstate string struct substring sum symbol system_user table temporary then time timestamp to transaction \
+    translate trim true tuple union unique unknown unpivot update upper usage user using value values varchar \
+    varying view when whenever where with work write zone";
+
+/// Words of a statement that start no term of a WHERE clause (`tests/partiql_is_and_grammar.rs` and
+/// `tests/partiql_number_literals.rs` of dynoxide-rs).
+const OPERATORS: &[&str] = &["and", "between", "in", "is", "like", "or"];
+const CLAUSES: &[&str] = &[
+    "as",
+    "asc",
+    "at",
+    "by",
+    "delete",
+    "desc",
+    "from",
+    "group",
+    "having",
+    "insert",
+    "into",
+    "limit",
+    "on",
+    "order",
+    "remove",
+    "returning",
+    "select",
+    "set",
+    "union",
+    "update",
+    "value",
+    "values",
+    "where",
+];
+
+fn is_reserved(word: &str) -> bool {
+    RESERVED.split(' ').any(|reserved| word.eq_ignore_ascii_case(reserved))
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_exception(message)
 }
 
+fn not_well_formed(why: &str) -> Error {
+    invalid(format!("Statement wasn't well formed, can't be processed: {why}"))
+}
+
 fn syntax(near: &str) -> Error {
-    invalid(format!("Statement wasn't well formed, can't be processed: unexpected token near '{near}'"))
+    not_well_formed(&format!("unexpected token near '{near}'"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +165,7 @@ fn lex(text: &str) -> Result<(Vec<Token>, Vec<Span>)> {
             close(&tokens, &mut spans, index);
             continue;
         }
-        if let Some(symbol) = ["(", ")", "[", "]", "{", "}", ",", ".", ":", "*", "=", "<", ">", "+", "-"]
+        if let Some(symbol) = ["(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "*", "=", "<", ">", "+", "-"]
             .into_iter()
             .find(|symbol| symbol.starts_with(c))
         {
@@ -292,6 +351,8 @@ struct Parser<'a> {
     /// While the item of an `INSERT` is read (outside its lists), the keys that enclose the
     /// current position, without the attribute they are in.
     item_path: Option<String>,
+    /// Whether the literal being read is the item of an `INSERT`, at any depth.
+    in_item: bool,
 }
 
 /// DynamoDB's refusal of a `<<set>>` whose first member is a parameter.
@@ -387,6 +448,9 @@ impl Parser<'_> {
         loop {
             if self.at_symbol(".") {
                 self.position += 1;
+                if matches!(self.peek(), Some(Token::Word(word)) if is_reserved(word)) {
+                    return Err(not_well_formed("Invalid path dot component"));
+                }
                 elements.push(PathElement::Name(self.identifier()?));
             } else if self.at_symbol("[") {
                 self.position += 1;
@@ -436,13 +500,10 @@ impl Parser<'_> {
             Some(Token::Symbol("[")) => self.nested(|parser| {
                 let item_path = parser.item_path.take();
                 let mut values = Vec::new();
-                while !parser.at_symbol("]") {
+                parser.members("]", |parser| {
                     values.push(parser.literal()?);
-                    if !parser.at_symbol("]") {
-                        parser.symbol(",")?;
-                    }
-                }
-                parser.symbol("]")?;
+                    Ok(())
+                })?;
                 parser.item_path = item_path;
                 Ok(AttributeValue::L(values))
             }),
@@ -450,11 +511,22 @@ impl Parser<'_> {
                 // The item itself, or a map in it (whose keys a refusal names).
                 let within = parser.item_path.clone().filter(|_| parser.depth > 1);
                 let mut map = Item::new();
-                while !parser.at_symbol("}") {
-                    let key = match parser.next() {
+                parser.members("}", |parser| {
+                    let key = match parser.peek().cloned() {
                         Some(Token::Str(key) | Token::Quoted(key)) => key,
                         _ => return Err(parser.error()),
                     };
+                    // Captured against DynamoDB by dynoxide-rs in eu-west-2 and us-west-2 on 2026-11-30.
+                    if parser.in_item && matches!(parser.peek(), Some(Token::Quoted(_))) {
+                        let at = parser.at(parser.position);
+                        return Err(invalid(format!(
+                            "Tuple keys must be of type String. Actual type: Id under root at {at}"
+                        )));
+                    }
+                    if key.is_empty() {
+                        return Err(invalid("Path component cannot be an empty string"));
+                    }
+                    parser.position += 1;
                     parser.symbol(":")?;
                     if let Some(path) = &within {
                         parser.item_path = Some(format!("{path}.{key}"));
@@ -466,16 +538,13 @@ impl Parser<'_> {
                     if within.is_some() {
                         parser.item_path.clone_from(&within);
                     }
-                    if !parser.at_symbol("}") {
-                        parser.symbol(",")?;
-                    }
-                }
-                parser.symbol("}")?;
+                    Ok(())
+                })?;
                 Ok(AttributeValue::M(map))
             }),
             Some(Token::Symbol("<<")) => self.nested(|parser| {
                 let mut values = Vec::new();
-                while !parser.at_symbol(">>") {
+                parser.members(">>", |parser| {
                     // Captured against DynamoDB by dynoxide-rs (tests/partiql_literal_refusals.rs).
                     if parser.peek() == Some(&Token::Param) {
                         return Err(if values.is_empty() {
@@ -485,11 +554,8 @@ impl Parser<'_> {
                         });
                     }
                     values.push(parser.literal()?);
-                    if !parser.at_symbol(">>") {
-                        parser.symbol(",")?;
-                    }
-                }
-                parser.symbol(">>")?;
+                    Ok(())
+                })?;
                 set_value(values)
             }),
             _ => {
@@ -497,6 +563,18 @@ impl Parser<'_> {
                 Err(self.error())
             }
         }
+    }
+
+    /// The members of a list, which one comma separates, up to and with the symbol that closes it.
+    fn members(&mut self, close: &'static str, mut member: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        if !self.at_symbol(close) {
+            member(self)?;
+            while self.at_symbol(",") {
+                self.position += 1;
+                member(self)?;
+            }
+        }
+        self.symbol(close)
     }
 
     fn is_value_start(&self) -> bool {
@@ -507,6 +585,22 @@ impl Parser<'_> {
                 ["true", "false", "null"].iter().any(|literal| word.eq_ignore_ascii_case(literal))
             }
             _ => false,
+        }
+    }
+
+    /// Refuses a word that starts no term. Other reserved words are read as names here: what DynamoDB
+    /// says of them outside a path is an open question (docs/parity).
+    fn check_term(&self) -> Result<()> {
+        let Some(Token::Word(word)) = self.peek() else { return Ok(()) };
+        let is_one_of = |words: &[&str]| words.iter().any(|keyword| word.eq_ignore_ascii_case(keyword));
+        if is_one_of(OPERATORS) {
+            Err(not_well_formed("Unexpected operator"))
+        } else if is_one_of(CLAUSES) {
+            Err(not_well_formed("Unexpected keyword"))
+        } else if word.eq_ignore_ascii_case("missing") {
+            Err(invalid("MISSING must be compared using IS operator"))
+        } else {
+            Ok(())
         }
     }
 
@@ -522,6 +616,7 @@ impl Parser<'_> {
             self.symbol(")")?;
             return Ok(Operand::Size(path));
         }
+        self.check_term()?;
         Ok(Operand::Path(self.path()?))
     }
 
@@ -607,7 +702,7 @@ impl Parser<'_> {
             } else if let Some((_, kind)) = IS_TYPES.iter().find(|(word, _)| self.at_keyword(word)) {
                 Condition::AttributeType(path, Operand::Value(AttributeValue::s(*kind)))
             } else {
-                return Err(invalid("Statement wasn't well formed, can't be processed: Expected type name"));
+                return Err(not_well_formed("Expected type name"));
             };
             self.position += 1;
             return Ok(if negated { Condition::Not(Box::new(condition)) } else { condition });
@@ -625,16 +720,25 @@ impl Parser<'_> {
         }
         if self.at_keyword("IN") {
             self.position += 1;
-            let close = if self.at_symbol("[") { "]" } else { ")" };
-            self.position += 1;
+            let close = if self.at_symbol("[") {
+                self.position += 1;
+                "]"
+            } else {
+                self.symbol("(")?;
+                ")"
+            };
             let mut candidates = Vec::new();
-            while !self.at_symbol(close) {
-                candidates.push(self.operand()?);
-                if !self.at_symbol(close) {
-                    self.symbol(",")?;
-                }
+            self.members(close, |parser| {
+                candidates.push(parser.operand()?);
+                Ok(())
+            })?;
+            // Captured against DynamoDB by dynoxide-rs in eu-west-2 on 2026-10-10.
+            if candidates.len() > 100 {
+                return Err(invalid(format!(
+                    "The IN operator is provided with too many operands; number of operands: {}",
+                    candidates.len()
+                )));
             }
-            self.position += 1;
             return Ok(negate(Condition::In(left, candidates)));
         }
         if negated {
@@ -659,7 +763,27 @@ impl Parser<'_> {
         if self.is_value_start() {
             return Ok(UpdateOperand::Value(self.literal()?));
         }
-        Ok(UpdateOperand::Path(self.path()?))
+        let function = match self.peek() {
+            Some(Token::Word(name)) if self.tokens.get(self.position + 1) == Some(&Token::Symbol("(")) => {
+                name.to_ascii_lowercase()
+            }
+            _ => return Ok(UpdateOperand::Path(self.path()?)),
+        };
+        if !["list_append", "if_not_exists"].contains(&function.as_str()) {
+            return Ok(UpdateOperand::Path(self.path()?));
+        }
+        self.nested(|parser| {
+            parser.position += 2;
+            let first = parser.update_operand()?;
+            parser.symbol(",")?;
+            let second = Box::new(parser.update_operand()?);
+            parser.symbol(")")?;
+            match first {
+                first if function == "list_append" => Ok(UpdateOperand::ListAppend(Box::new(first), second)),
+                UpdateOperand::Path(existing) => Ok(UpdateOperand::IfNotExists(existing, second)),
+                _ => Err(parser.error()),
+            }
+        })
     }
 
     fn returning(&mut self) -> Result<Returning> {
@@ -728,8 +852,10 @@ impl Parser<'_> {
             }
             self.keyword("VALUE")?;
             self.item_path = Some(String::new());
+            self.in_item = true;
             let value = self.literal()?;
             self.item_path = None;
+            self.in_item = false;
             let AttributeValue::M(item) = value else {
                 return Err(invalid("Unsupported operation: Inserting a value that is not a tuple is not supported"));
             };
@@ -746,30 +872,19 @@ impl Parser<'_> {
                     "Statement wasn't well formed, can't be processed: UPDATE requires at least one SET or REMOVE clause",
                 ));
             }
+            // Any number of clauses: `SET` takes a list of assignments, `REMOVE` one path (captured
+            // against DynamoDB by dynoxide-rs in eu-west-2 on 2026-10-09 and 2026-10-18).
             loop {
                 if self.at_keyword("SET") {
                     self.position += 1;
-                    let path = self.path()?;
-                    self.symbol("=")?;
-                    self.set_value(path, &mut update)?;
+                    self.assignment(&mut update)?;
+                    while self.at_symbol(",") {
+                        self.position += 1;
+                        self.assignment(&mut update)?;
+                    }
                 } else if self.at_keyword("REMOVE") {
                     self.position += 1;
                     update.remove.push(self.path()?);
-                } else if self.at_symbol(",") {
-                    self.position += 1;
-                    // A comma continues the previous clause: `SET a = 1, b = 2`.
-                    if matches!(self.peek(), Some(Token::Word(_) | Token::Quoted(_)))
-                        && !self.at_keyword("SET")
-                        && !self.at_keyword("REMOVE")
-                    {
-                        let path = self.path()?;
-                        if self.at_symbol("=") {
-                            self.position += 1;
-                            self.set_value(path, &mut update)?;
-                        } else {
-                            update.remove.push(path);
-                        }
-                    }
                 } else {
                     break;
                 }
@@ -803,6 +918,10 @@ impl Parser<'_> {
         } else {
             return Err(self.error());
         };
+        // One semicolon may end a statement.
+        if self.at_symbol(";") {
+            self.position += 1;
+        }
         if self.position < self.tokens.len() {
             return Err(self.error());
         }
@@ -833,13 +952,10 @@ impl Parser<'_> {
         let upper = name.to_ascii_uppercase();
         self.position += 2;
         let mut arguments = Vec::new();
-        while !self.at_symbol(")") {
-            arguments.push((self.position, self.update_operand()?));
-            if !self.at_symbol(")") {
-                self.symbol(",")?;
-            }
-        }
-        self.symbol(")")?;
+        self.members(")", |parser| {
+            arguments.push((parser.position, parser.update_operand()?));
+            Ok(())
+        })?;
         let [(first_at, first), (_, second)] = <[_; 2]>::try_from(arguments)
             .map_err(|_| invalid(format!("{upper} must have exactly two arguments at {}", self.at(function))))?;
         if first != UpdateOperand::Path(path.clone()) {
@@ -864,6 +980,13 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// `path = value` of a `SET` clause.
+    fn assignment(&mut self, update: &mut UpdateExpression) -> Result<()> {
+        let path = self.path()?;
+        self.symbol("=")?;
+        self.set_value(path, update)
+    }
+
     fn set_value(&mut self, path: Path, update: &mut UpdateExpression) -> Result<()> {
         if let Some(Token::Word(name)) = self.peek().cloned()
             && self.tokens.get(self.position + 1) == Some(&Token::Symbol("("))
@@ -871,29 +994,6 @@ impl Parser<'_> {
             let lower = name.to_ascii_lowercase();
             if lower == "set_add" || lower == "set_delete" {
                 return self.set_function(path, &lower, update);
-            }
-            if ["list_append", "if_not_exists"].contains(&lower.as_str()) {
-                self.position += 2;
-                let first = self.update_operand()?;
-                self.symbol(",")?;
-                let second = self.update_operand()?;
-                self.symbol(")")?;
-                match (lower.as_str(), second) {
-                    ("list_append", second) => {
-                        update.set.push((
-                            path,
-                            SetValue::Operand(UpdateOperand::ListAppend(Box::new(first), Box::new(second))),
-                        ));
-                    }
-                    ("if_not_exists", second) => {
-                        let UpdateOperand::Path(existing) = first else { return Err(self.error()) };
-                        update
-                            .set
-                            .push((path, SetValue::Operand(UpdateOperand::IfNotExists(existing, Box::new(second)))));
-                    }
-                    _ => return Err(self.error()),
-                }
-                return Ok(());
             }
         }
         let left = self.update_operand()?;
@@ -958,7 +1058,18 @@ fn parse(statement: &str, parameters: &[AttributeValue]) -> Result<Statement> {
     check_length(statement, "statement")?;
     let (tokens, spans) = lex(statement)?;
     let text = statement.chars().collect();
-    Parser { tokens, spans, text, position: 0, parameters, next_parameter: 0, depth: 0, item_path: None }.statement()
+    Parser {
+        tokens,
+        spans,
+        text,
+        position: 0,
+        parameters,
+        next_parameter: 0,
+        depth: 0,
+        item_path: None,
+        in_item: false,
+    }
+    .statement()
 }
 
 /// What a statement does, for the client's retries of attempts that may have been applied (any
@@ -1892,10 +2003,11 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         ));
     }
     if let Some(token) = &input.client_request_token
-        && token.chars().count() > 36
+        && (token.is_empty() || token.chars().count() > 36)
     {
+        let bound = if token.is_empty() { "greater than or equal to 1" } else { "less than or equal to 36" };
         return Err(invalid(format!(
-            "1 validation error detected: Value '{token}' at 'clientRequestToken' failed to satisfy constraint: Member must have length less than or equal to 36"
+            "1 validation error detected: Value '{token}' at 'clientRequestToken' failed to satisfy constraint: Member must have length {bound}"
         )));
     }
     for (index, request) in input.transact_statements.iter().enumerate() {

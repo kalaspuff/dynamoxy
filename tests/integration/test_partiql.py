@@ -27,6 +27,13 @@ async def test_insert_select_update_delete(client: dynamoxy.Client, table: str) 
         await client.execute(f"INSERT INTO \"{table}\" VALUE {{'pk': ?, 'sk': ?}}", "a", 1)
 
 
+async def test_an_update_counts_from_nothing(client: dynamoxy.Client, table: str) -> None:
+    await client.execute(f"INSERT INTO \"{table}\" VALUE {{'pk': 'a', 'sk': 1}}")
+    for step in (1, 2):
+        await client.execute(f"UPDATE \"{table}\" SET n = if_not_exists(n, 0) + ? WHERE pk = 'a' AND sk = 1", step)
+    assert await client.execute(f"SELECT n FROM \"{table}\" WHERE pk = 'a' AND sk = 1") == [{"n": 3}]
+
+
 async def test_a_statement_returns_the_rows_of_every_page(client: dynamoxy.Client, table: str) -> None:
     text = "x" * 300_000  # a page ends at 1 MB
     await client.table("items").batch_write(puts=[{"pk": "a", "sk": sk, "text": text} for sk in range(8)])

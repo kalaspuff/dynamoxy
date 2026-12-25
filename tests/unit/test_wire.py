@@ -149,9 +149,16 @@ def test_values_nest_at_most_32_levels_deep() -> None:
     assert _core.value_from_wire(wire_nested(31)) == nested(31)
     # The elements of a set are no level of their own.
     assert dynamoxy.from_wire(dynamoxy.to_wire({"v": nested(31, {"a"})})) == {"v": nested(31, {"a"})}
+    # An item that is another mapping than a dict is no level either.
+    proxy = MappingProxyType({"v": nested(31)})
+    assert dynamoxy.to_wire(proxy) == dynamoxy.to_wire(dict(proxy))
+    assert _core.item_size(proxy) == _core.item_size(dict(proxy))
     message = "Nesting Levels have exceeded supported limits"
-    with pytest.raises(dynamoxy.ValidationError, match=message):
-        dynamoxy.to_wire({"v": nested(32)})
+    for item in ({"v": nested(32)}, MappingProxyType({"v": nested(32)})):
+        with pytest.raises(dynamoxy.ValidationError, match=message):
+            dynamoxy.to_wire(item)
+        with pytest.raises(dynamoxy.ValidationError, match=message):
+            _core.item_size(item)
     with pytest.raises(dynamoxy.ValidationError, match=message):
         dynamoxy.from_wire({"v": wire_nested(32)})
 
