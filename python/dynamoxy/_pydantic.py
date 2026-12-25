@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import copy
 import functools
-import itertools
+import threading
 import types
 import typing
 import warnings
@@ -37,7 +37,6 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, cast, overload, override
 
-from pydantic import VERSION as PYDANTIC_VERSION
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -117,7 +116,7 @@ class PydanticAdapter:
         # The fields that pydantic reads under another key than their name (their alias), by name:
         # decoded values come by field name, and pydantic would ignore them under it.
         self._renamed = {name: key for name, key in _input_keys(model).items() if key != name}
-        self._options = _input_options(model)
+        self._crossed = _crossed_fields(model) is not None
         self._constructs_by_name = _constructs_by_name(model)
         #: The names of the fields by the aliases that pydantic reads them from.
         self.aliases: dict[str, tuple[str, ...]] = _aliases(model)
@@ -184,8 +183,7 @@ class PydanticAdapter:
 
     def _validated(self, values: dict[str, Any]) -> tuple[Any, list[FieldError]]:
         try:
-            validator = self.model.__pydantic_validator__
-            return validator.validate_python(self._inputs(values), **self._options), []
+            return self.validator.validate_python(self._inputs(values)), []
         except PydanticValidationError as error:
             problems = error.errors(include_url=False)
         names = {key: name for name, key in _input_keys(self.model).items()}
@@ -202,6 +200,15 @@ class PydanticAdapter:
             errors.append(FieldError(name, message, values.get(name)))
         return None, errors
 
+    @property
+    def validator(self) -> SchemaValidator:
+        """The validator of the model's instances from field values, under the keys of :func:`_input_keys`."""
+        return self._name_validator if self._crossed else cast("SchemaValidator", self.model.__pydantic_validator__)
+
+    @functools.cached_property
+    def _name_validator(self) -> SchemaValidator:
+        return _name_validator(self.model)
+
     def _inputs(self, values: dict[str, Any]) -> dict[str, Any]:
         """Decoded ``values`` (by field name) under the keys pydantic reads them from."""
         renamed = self._renamed
@@ -212,7 +219,9 @@ class PydanticAdapter:
     def load(self, values: dict[str, Any]) -> Any:
         """An instance from decoded values, by field name."""
         try:
-            return self.model.model_validate(self._inputs(values), **self._options)
+            if self._crossed:
+                return self._name_validator.validate_python(values)
+            return self.model.model_validate(self._inputs(values))
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
 
@@ -226,9 +235,8 @@ class PydanticAdapter:
             ValueError: Pydantic refused the values (the message leaves out the input values).
         """
         try:
-            validate = self.model.__pydantic_validator__.validate_python
-            options = self._options  # few models have any, and ** costs each read some time
-            instance = validate(self._inputs(values), **options) if options else validate(self._inputs(values))
+            validator = self._name_validator if self._crossed else self.model.__pydantic_validator__
+            instance = validator.validate_python(self._inputs(values))
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
         if self._tracks_state:
@@ -292,11 +300,11 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
     A model takes its fields by name only when its configuration says so (``populate_by_name``,
     ``validate_by_name``); otherwise a field with an alias (its own, or one of the model's
     ``alias_generator``) takes the alias, and one with ``AliasChoices`` its first string choice.
-    A model whose aliases name its own fields takes names too (see :func:`_input_options`).
+    A model whose aliases name its own fields takes names too (see :func:`_crossed_fields`).
 
     Raises:
         TypeError: A field's validation alias is a path, which no flat key gives, or pydantic would read a
-            field from another one's key and is older than 2.11.
+            field from another one's key and the model has an ``__init__()`` of its own.
     """
     if _takes_names(model):
         return {name: name for name in model.model_fields}
@@ -310,20 +318,23 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
                 "cannot give a value: use a string alias, or set populate_by_name=True in the model's configuration"
             )
         keys[name] = name if key is None else key
-    return {name: name for name in keys} if _input_options(model) else keys
+    return {name: name for name in keys} if _crossed_fields(model) else keys
 
 
-def _input_options(model: type[BaseModel]) -> dict[str, Any]:
-    """What to tell pydantic's validator with the values of a read: nothing, or to take names and no aliases.
+def _crossed_fields(model: type[BaseModel]) -> tuple[str, str] | None:
+    """A field that pydantic could read with the stored value of another, and that other: ``None`` for most models.
 
     Pydantic looks for the aliases of a field before its name. When an alias is, or a path starts at,
-    the key of another field, it would read that field's stored value.
+    the key of another field, it takes that field's value for this one, or does when this one has none.
+    Such a model is read by name with a validator of its own (:func:`_name_validator`).
 
     Raises:
-        TypeError: The model needs the option, and pydantic is older than 2.11, which has it.
+        TypeError: The model has an ``__init__()`` of its own, which pydantic's validation calls with the
+            aliases in force, and a field would never be read with its own value.
     """
-    if model.model_config.get("validate_by_alias") is False:
-        return {}
+    custom_init = getattr(model, "__pydantic_custom_init__", False)
+    if custom_init and model.model_config.get("validate_by_alias") is False:
+        return None
     by_name = _takes_names(model)
     fields = {name: _lookups(info) for name, info in model.model_fields.items()}
     keys = {
@@ -332,24 +343,62 @@ def _input_options(model: type[BaseModel]) -> dict[str, Any]:
     }
     owners = {key: name for name, key in keys.items()}
     for name, aliases in fields.items():
-        other = owners[keys[name]]  # another one when two fields have the same key
-        if other == name:
-            before = itertools.takewhile(lambda alias, key=keys[name]: alias != key, aliases)
-            starts = [alias if isinstance(alias, str) else alias.path[0] for alias in before]
-            other = next((owners[str(start)] for start in starts if start in owners), None)
+        key = keys[name]
+        other = owners[key] if owners[key] != name else None  # two fields have the same key
+        before = True  # whether the aliases so far come before the field's own key
+        for alias in aliases if other is None else ():
+            if alias == key:
+                before = False
+                continue
+            other = owners.get(alias if isinstance(alias, str) else str(alias.path[0]))
+            if other is not None:
+                break
         if other is None:
             continue
-        if _VALIDATES_BY_NAME:
-            return {"by_alias": False, "by_name": True}
-        raise TypeError(
-            f"{model.__name__}.{name}: pydantic {PYDANTIC_VERSION} would read it with the stored value of {other}, "
-            "which its alias names: give it another alias, or use pydantic 2.11 or later"
-        )
-    return {}
+        if not custom_init:
+            return name, other
+        if before:
+            raise TypeError(
+                f"{model.__name__}.{name}: pydantic would read it with the stored value of {other}, which its alias "
+                f"names: give it another alias, or {model.__name__} no __init__() of its own"
+            )
+    return None
 
 
-#: Whether pydantic's validator can be told to take names and no aliases (2.11 and later).
-_VALIDATES_BY_NAME = tuple(int(part) for part in PYDANTIC_VERSION.split(".")[:2]) >= (2, 11)
+#: Held while a class is marked as incomplete (see :func:`_name_validator`).
+_INCOMPLETE = threading.Lock()
+
+
+def _name_validator(model: type[BaseModel]) -> SchemaValidator:
+    """The model's validator with its fields read by name alone; models within it keep their aliases."""
+    definitions: list[Any] = []
+
+    def renamed(node: Any) -> Any:
+        node = dict(node)
+        if node["type"] == "definitions":
+            definitions.extend(node["definitions"])
+        elif node["type"] == "definition-ref":  # a copy: a model within the model may refer to it too
+            node = renamed(next(entry for entry in definitions if entry.get("ref") == node["schema_ref"]))
+            node.pop("ref", None)
+            return node
+        if node["type"] == "model-fields":
+            node["fields"] = {
+                name: {key: value for key, value in field.items() if key != "validation_alias"}
+                for name, field in node["fields"].items()
+            }
+        else:
+            node["schema"] = renamed(node["schema"])
+        return node
+
+    schema = cast("CoreSchema", renamed(model.__pydantic_core_schema__))
+    with _INCOMPLETE:
+        # Of a complete class, pydantic would take the validator it has, with the aliases.
+        complete = model.__pydantic_complete__
+        model.__pydantic_complete__ = False
+        try:
+            return SchemaValidator(schema)
+        finally:
+            model.__pydantic_complete__ = complete
 
 
 def _constructs_by_name(model: type[BaseModel]) -> bool:
@@ -1044,9 +1093,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
                 )
         keys = _input_keys(model)
         current = self.__dict__
-        validated = model.__pydantic_validator__.validate_python(
-            {keys[name]: changes[name] if name in changes else current.get(name) for name in model.model_fields},
-            **_input_options(model),
+        validated = cast(PydanticAdapter, schema.adapter).validator.validate_python(
+            {keys[name]: changes[name] if name in changes else current.get(name) for name in model.model_fields}
         )
         clone = copy.copy(self)
         clone.__dict__.update({name: validated.__dict__[name] for name in model.model_fields})

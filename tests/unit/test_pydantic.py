@@ -16,7 +16,7 @@ from pydantic.alias_generators import to_camel
 import dynamoxy
 import dynamoxy.testing
 from dynamoxy import F, schema_of
-from dynamoxy._pydantic import build_plain_schema
+from dynamoxy._pydantic import PydanticAdapter, build_plain_schema
 from dynamoxy.codecs import DateTimeCodec, JsonCodec
 from dynamoxy.expressions import ExpressionBuilder
 from tests.models import Account, Contact, ContactRecord
@@ -461,19 +461,95 @@ async def test_a_field_whose_alias_is_a_path_into_another_field_reads_its_own_va
         assert (await entries.get_or_raise(dynamoxy.attr(Entry.entry_id).eq("e1"))).first == "none"
 
 
+class Street(pydantic.BaseModel):
+    post_code: str = pydantic.Field(default="none", alias="postCode")
+
+
+class CrossedAddress(dynamoxy.PydanticModel, table="crossed-nested"):
+    """Read by its own field names, while the models it holds keep their aliases, also those of its own class."""
+
+    model_config = pydantic.ConfigDict(populate_by_name=True)
+
+    entry_id: Annotated[str, dynamoxy.PartitionKey()] = "e1"
+    name: str = pydantic.Field(default="", alias="title")
+    author: str = pydantic.Field(default="", alias="name")
+    street: Street = pydantic.Field(default_factory=Street)
+
+    @pydantic.model_validator(mode="after")
+    def check(self) -> CrossedAddress:
+        assert self.author != "refused"
+        return self
+
+
+async def test_models_within_a_model_that_is_read_by_name_keep_their_aliases() -> None:
+    async with dynamoxy.testing.memory_client(tables=(CrossedAddress,)) as client:
+        entries = client.model(CrossedAddress)
+        await entries.table.put({"entry_id": "e1", "author": "Ada", "name": "notes", "street": {"post_code": "OLD"}})
+        entry = await entries.get_or_raise(dynamoxy.attr(CrossedAddress.entry_id).eq("e1"))
+        assert (entry.author, entry.name, entry.street.post_code) == ("Ada", "notes", "OLD")
+        changed = entry.__replace__(street={"postCode": "NEW"})
+        assert (changed.author, changed.name, changed.street.post_code) == ("Ada", "notes", "NEW")
+        key = dynamoxy.attr(CrossedAddress.entry_id).eq("e1")
+        await entries.patch(key, {"street": {"postCode": "NEW"}}, fields=["street"])
+        item = await entries.table.get({"entry_id": "e1"})
+        assert item is not None
+        assert (item["author"], item["name"], item["street"]) == ("Ada", "notes", {"post_code": "NEW"})
+        with pytest.raises(pydantic.ValidationError):  # the model's own rules hold
+            entry.__replace__(author="refused")
+
+
+def test_a_model_that_holds_its_own_kind_is_read_by_name() -> None:
+    class Node(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(populate_by_name=True)
+
+        name: str = pydantic.Field(alias="title")
+        author: str = pydantic.Field(alias="name")
+        inner: Node | None = None
+
+    adapter = PydanticAdapter(Node)
+    node = adapter.load({"name": "a", "author": "b", "inner": {"title": "c", "name": "d"}})
+    assert type(node) is Node
+    assert (node.name, node.author) == ("a", "b")
+    assert node.inner is not None
+    assert (node.inner.name, node.inner.author) == ("c", "d")  # input: by its aliases
+    assert Node.model_validate({"title": "a", "name": "b"}).author == "b"  # pydantic's own validator is as it was
+
+
+async def test_a_later_alias_that_names_another_field_is_not_read_in_its_place() -> None:
+    class Entry(dynamoxy.PydanticModel, table="later-aliases"):
+        entry_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = ""
+        author: str = pydantic.Field(
+            validation_alias=pydantic.AliasChoices("author", "title"), default_factory=lambda data: "made"
+        )
+
+    read = schema_of(Entry).decode({"entry_id": "e1", "title": "Notes"})
+    assert (read.title, read.author) == ("Notes", "made")
+
+
 @pytest.mark.parametrize("by_name", [False, True])
-def test_aliases_that_name_other_fields_need_a_pydantic_that_validates_by_name(
-    monkeypatch: pytest.MonkeyPatch, by_name: bool
-) -> None:
+def test_a_model_with_its_own_init_whose_alias_names_another_field_is_refused(by_name: bool) -> None:
+    # Pydantic's validation calls that __init__(), which reads the aliases, so no read could tell the fields apart.
     class Entry(pydantic.BaseModel):
         model_config = pydantic.ConfigDict(populate_by_name=by_name)
 
         author: str = pydantic.Field(alias="name")
         name: str = ""
 
-    monkeypatch.setattr(dynamoxy._pydantic, "_VALIDATES_BY_NAME", False)
-    with pytest.raises(TypeError, match=r"Entry\.author: .* the stored value of name, .* use pydantic 2\.11 or later"):
+        def __init__(self, **data: Any) -> None:
+            super().__init__(**data)
+
+    with pytest.raises(TypeError, match=r"Entry\.author: .* stored value of name, .* or Entry no __init__\(\)"):
         build_plain_schema(Entry)
+
+    class Later(pydantic.BaseModel):
+        title: str = ""
+        author: str = pydantic.Field(default="none", validation_alias=pydantic.AliasChoices("author", "title"))
+
+        def __init__(self, **data: Any) -> None:
+            super().__init__(**data)
+
+    assert build_plain_schema(Later).decode({"title": "a", "author": "b"}).author == "b"
 
 
 def test_fields_named_by_an_alias_generator_read_back_their_stored_values() -> None:

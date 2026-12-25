@@ -78,8 +78,8 @@ under the old ones, which only scans return. Stop the writers while you move the
   how to go on after a record that never decodes, which holds up its shard for a day by default.
 - A pydantic field whose alias is the name of another field (`author: str = Field(alias="name")` beside `name`), or a path into one, could be read with
   the stored value of the other, and the next `save()` stored it: in models with `populate_by_name` or `validate_by_name`, in `project(..., as_model=True)`, and where both
-  fields are read from one key. Each field reads its own value now. With pydantic older than 2.11, which cannot be told to read by name alone, such a model raises `TypeError` when it
-  is first used: give the field another alias, or upgrade pydantic.
+  fields are read from one key. Each field reads its own value now. Only a model with an `__init__()` of its own cannot be read so, as pydantic calls it with the aliases in
+  force: it raises `TypeError` when it is first used, if a field would be read with another's value.
 - `client.collection(...).query(..., index=...)` and `.scan(index=...)` with an index that none of the models declares raise `ValueError` with the indexes there are. The scan was sent to DynamoDB, and the
   query failed with an error about the partition key.
 - `streams.changes(event, user)` with an instance instead of a model class says so. It raised `TypeError` about an unhashable dict key.

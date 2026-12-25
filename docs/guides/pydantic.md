@@ -117,8 +117,8 @@ Reads hand pydantic each value under the key it reads, so aliased fields read ba
 value whether or not the model sets `populate_by_name=True`: the alias (the first string of
 `AliasChoices`), or the name when the model takes fields by name. When an alias is the name of
 another field, or a path into one, reads take every field by its name, so that none gets the
-value of another; that needs pydantic 2.11, and with an older one the model raises `TypeError`
-when it is first used. Model validators of
+value of another. A model with an `__init__()` of its own cannot be read so, as pydantic calls
+it with the aliases in force: it raises `TypeError` when it is first used. Model validators of
 `mode="before"` see the values of a read under those keys too, as they see an application's
 input. A `validation_alias` that is a path (`AliasPath("names", 0)`), which no single key gives,
 needs `populate_by_name=True`: without it the model raises `TypeError` when it is first used.
