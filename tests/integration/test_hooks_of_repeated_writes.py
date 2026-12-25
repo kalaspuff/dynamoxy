@@ -404,3 +404,59 @@ async def test_the_hooks_see_an_attribute_as_it_was_assigned(
     assert stored is not None
     expected = "new" if assigned else ("old" if cut == "of another field" else "cut")
     assert (stored["sealed"], stored["count"]) == (f"sealed:{expected}", int(cut == "of another field"))
+
+
+class Parsed:
+    """What a text says, without an ``__eq__``."""
+
+    def __init__(self, text: str) -> None:
+        self.parts = [Part(part) for part in text.split(",")]
+        self.whole = self  # as a tree refers to its root
+
+    def text(self) -> str:
+        return ",".join(part.text for part in self.parts)
+
+
+class Part:
+    __slots__ = ("__weakref__", "text")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Parsing(dynamoxy.Model, table="parsed-notes"):
+    row_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    raw: dynamoxy.Attr[str] = dynamoxy.field(default="")
+
+    @dynamoxy.after_load
+    @dynamoxy.after_save
+    def parse(self) -> None:
+        vars(self)["parsed"] = Parsed(self.raw)
+
+    @dynamoxy.before_save
+    def write(self) -> None:
+        if "parsed" in vars(self):
+            self.raw = vars(self)["parsed"].text()
+
+
+@pytest.mark.parametrize("change", ["nothing", "in place", "another"])
+async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
+    client: dynamoxy.Client, change: str
+) -> None:
+    """Such an object is equal to no other: made of the older item, it was taken for one that was assigned."""
+    await client.create_tables(Parsing)
+    rows = client.model(Parsing)
+    await rows.create(Parsing(row_id="1", raw="a"))
+    row = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
+    remove = client.use(cut_after_a_put)
+    with pytest.raises(asyncio.CancelledError):
+        await rows.update(row, Parsing.raw.set("a,b"))
+    remove()
+    if change == "in place":
+        vars(row)["parsed"].parts[0].text = "c"
+    elif change == "another":
+        vars(row)["parsed"] = Parsed("c")
+    await rows.save(row)
+    assert (await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)).raw == (
+        "a,b" if change == "nothing" else "c"
+    )

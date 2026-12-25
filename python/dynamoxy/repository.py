@@ -426,13 +426,47 @@ def _share_beside(
             object.__setattr__(seen, "__pydantic_private__", private)
     for now, then, into in zip(held, read or ({}, {}), (vars(seen), private), strict=True):
         for name, value in now.items():
-            if name not in into or name not in then or not _is_equal(value, then[name]):
+            if name not in into or not _is_given(name, value, then):
                 into[name] = value
 
 
-def _is_equal(one: Any, other: Any) -> bool:
+def _is_alike(one: Any, other: Any, seen: set[tuple[int, int]] | None = None) -> bool:
+    """Whether two values are equal, or hold the same where their class does not say when they are (no ``__eq__``)."""
+    if one is other:
+        return True
+    if type(one) is not type(other):
+        return False
+    seen = set() if seen is None else seen
+    if (id(one), id(other)) in seen:  # a cycle: what is beside it decides
+        return True
+    seen.add((id(one), id(other)))
+    if isinstance(one, Mapping):
+        return one.keys() == other.keys() and all(_is_alike(one[key], other[key], seen) for key in one)
+    if isinstance(one, list | tuple):
+        return len(one) == len(other) and all(_is_alike(a, b, seen) for a, b in zip(one, other, strict=True))
+    if type(one).__eq__ is not object.__eq__ and one == other:
+        return True
+    names = [name for kind in type(one).__mro__ for name in _slots(kind)]
+    held = [{name: getattr(each, name) for name in names if hasattr(each, name)} for each in (one, other)]
+    for each, values in zip((one, other), held, strict=True):
+        values.update(getattr(each, "__dict__", {}))
+    return bool(held[0]) and _is_alike(held[0], held[1], seen)
+
+
+def _slots(kind: type) -> tuple[str, ...]:
+    slots = vars(kind).get("__slots__", ())
+    names = (slots,) if isinstance(slots, str) else tuple(slots)
+    return tuple(
+        f"_{kind.__name__.lstrip('_')}{name}" if name.startswith("__") and not name.endswith("__") else name
+        for name in names
+        if name not in ("__dict__", "__weakref__")
+    )
+
+
+def _is_given(name: str, value: Any, then: Mapping[str, Any]) -> bool:
+    """Whether the ``value`` of an attribute is what a read of the item gave: it may be of any kind."""
     try:
-        return one is other or bool(one == other)
+        return name in then and _is_alike(value, then[name])
     except Exception:  # noqa: BLE001 - objects of any kind
         return False
 
