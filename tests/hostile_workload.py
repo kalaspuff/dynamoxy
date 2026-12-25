@@ -1644,9 +1644,13 @@ class SharedCuts(Cuts):
                     applied = self.breaks.random() < 0.5 and (
                         request.params.get("version") is None or "version" in checked
                     )
-                    testing.inject_fault(
+                    fault = testing.inject_fault(
                         self.client, operation=request.operation, lose_response=applied, refuse_connection=not applied
                     )
+                    try:
+                        return await self.deliver(call, request, call_next)
+                    finally:
+                        fault.cancel()  # the deadline may have passed before the request met it
                 return await self.deliver(call, request, call_next)
 
         # A caller that is cancelled does not take its request back. Nor does one whose deadline passes, on the
