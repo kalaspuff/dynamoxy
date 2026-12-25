@@ -647,8 +647,6 @@ def _unwrap_attr(annotation: Any) -> Any:
         return typing.Annotated[_unwrap_attr(base), *metadata]  # pyrefly: ignore[invalid-annotation]
     if isinstance(origin, type) and issubclass(origin, FieldPath):
         return typing.get_args(annotation)[0]  # Attr[T, Owner]: the owner is for type checkers
-    if typing.get_origin(annotation) is typing.ClassVar:
-        return annotation
     return annotation
 
 

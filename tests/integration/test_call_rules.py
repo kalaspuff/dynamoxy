@@ -1,4 +1,4 @@
-"""Rules of a repository's calls that mutation testing found without a test: each names what it keeps."""
+"""Rules of a repository's calls that no other test holds: found by changing the code and seeing no test fail."""
 
 from __future__ import annotations
 
