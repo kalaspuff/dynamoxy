@@ -193,6 +193,8 @@ by [#562](https://github.com/kalaspuff/dynamoxy/issues/562) and [#570](https://g
   sets the value right. Give such an update a condition that says the rule (`condition=attr(Stock.available) >= 3` for `add(-3)`). Other models read a number, list, set or map that is out of bounds, and refuse the next `save()` until it is set right.
 - pydantic 2.11.0 does not check the members of a strict `Mapping`. Later and earlier versions that we tried do.
 - The in-memory backend reads and deletes with keys longer than DynamoDB takes, and counts the bytes of a `token=`: keep tokens to 36 ASCII characters.
+- The in-memory backend takes some PartiQL that DynamoDB refuses ([#584](https://github.com/kalaspuff/dynamoxy/issues/584)): a `?` within a list or map in `list_append()`, `if_not_exists()` or a condition (pass the whole list as a parameter), more than 50 keys of one statement
+  named by partition and sort key together, an empty bound or prefix of a sort key, and a map with one key twice outside `INSERT`.
 
 ### Using 0.11.0 in production
 
@@ -200,9 +202,9 @@ by [#562](https://github.com/kalaspuff/dynamoxy/issues/562) and [#570](https://g
 - **Make one `token=` for each request**, before its first attempt, where a repeat must not count twice.
 - **Bound handlers with `dynamoxy.deadline()`** or the client's `total_timeout`, which settle a write that they cut, rather than `asyncio.timeout()`, which leaves open whether it was applied.
 - **One instance for each task**, and nothing on an instance that must not be stored.
-- **How far our evidence goes**: the tests run against an emulator and the in-memory backend, with random orders of calls, cuts and other writers. DynamoDB itself was asked for its answers, and ran a
-  [workload that checks its results](docs/parity/README.md#a-workload-that-checks-its-results) for less than an hour at a time. The first version is from October 2026, so nobody has run dynamoxy in production for long. Start with data that you can restore: turn on
-  point-in-time recovery, and alert on `WriteOutcomeUnknownError` and `ItemDecodeError`.
+- **How far our evidence goes**: the tests run against an emulator and the in-memory backend, with random orders of calls, cuts and other writers. The code of this release (commit f5cab5b) also ran on DynamoDB for 25 minutes, with a
+  [workload that checks its results](docs/parity/README.md#a-workload-that-checks-its-results) while connections broke, answers were lost and tables were throttled: 48,262 requests, and 11,552 writes, 385 of which ended without telling the caller whether they were made. The checks
+  found nothing wrong. That is not long, and the first version is from October 2026, so nobody has run dynamoxy in production for long. Start with data that you can restore: turn on point-in-time recovery, and alert on `WriteOutcomeUnknownError` and `ItemDecodeError`.
 
 ### Added
 
@@ -304,8 +306,10 @@ by [#562](https://github.com/kalaspuff/dynamoxy/issues/562) and [#570](https://g
 
 ### Performance
 
-- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
-- `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` of 100 items.
+- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, about 40% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
+- `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` and for `batch_get()` of 100 items.
+- Some calls take a little longer than in 0.10.0: decoding an item of a `PydanticModel` about 0.45 µs (2.4 µs rather than 2.0), `create()` and `update()` 2 to 4 µs, and a cold start (import to first read) 5 ms (58 ms rather than 53). `GetItem`, `PutItem` and `Query`
+  against an emulator cost the same within 3%.
 
 ## [0.10.0] - 2026-12-24
 
