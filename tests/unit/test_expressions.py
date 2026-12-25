@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import operator
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -301,8 +302,9 @@ def test_model_paths_encode_values_with_their_codec() -> None:
 def test_describe_renders_attribute_names() -> None:
     assert describe((F("status") == "x") & F("n").exists()) == "(status = :v0) AND (attribute_exists(n))"
     assert describe(Event.kind.set("x")) == "kind = :v0"
-    many = [F(f"n{index}").exists() for index in range(12)]
-    assert "attribute_exists(n10)" in describe(functools.reduce(operator.and_, many))
+    names = "abcdefghijkl"  # more than ten: the placeholder #a1 begins #a10
+    many = describe(functools.reduce(operator.and_, [F(name).exists() for name in names]))
+    assert re.findall(r"attribute_exists\((.*?)\)", many) == list(names)
 
 
 def test_update_action_repr_and_literal() -> None:
