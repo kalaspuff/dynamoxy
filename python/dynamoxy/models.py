@@ -129,7 +129,8 @@ def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
 def validator[F: Callable[..., Any]](function: F) -> F:
     """Marks a method as a model validator: ``def check(self) -> None`` raising ``ValueError``.
 
-    Validators run after field validation, on construction and before every write.
+    Validators run after field validation, on construction (not of a ``PydanticModel``: use pydantic's
+    ``model_validator`` there) and before every write.
     """
     return _mark(function, "validator")
 
