@@ -497,6 +497,12 @@ the date of each). Where MiniStack disagrees with those captures, the captures d
 | a transaction with a key of the wrong type | cancelled, with a `ValidationError` reason; other mistakes refuse it whole: `Validation failed in TransactStatements[0]: ...` |
 | a transaction's `DELETE` of a missing item | the reason `ConditionalCheckFailed` when it is cancelled for another; two units when it is not |
 | a statement of more than 8,192 characters | the whole batch or transaction is refused |
+| `m.date`, `m.count`, `m.value` and the other 246 reserved words after a dot | `Statement wasn't well formed, can't be processed: Invalid path dot component`; `m."date"` runs |
+| `= MISSING`, `IN [MISSING]` | `MISSING must be compared using IS operator` |
+| `WHERE pk = AND`, `WHERE pk = WHERE`, `WHERE ORDER BY pk` | `... Unexpected operator`, `... Unexpected keyword` |
+| an `IN` with more than 100 values | `The IN operator is provided with too many operands; number of operands: 101` |
+| `INSERT INTO t VALUE {"pk": 'a'}`; an empty key in any map | `Tuple keys must be of type String. Actual type: Id under root at 1:22:4`; `Path component cannot be an empty string` |
+| `UPDATE t REMOVE a, b`, `[1,]` | not well formed: a `REMOVE` for each path (`REMOVE a REMOVE b`), no comma at the end |
 
 ### MiniStack's differences
 
@@ -591,7 +597,15 @@ either answer until then:
   (`token_*`);
 - whether `pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')` runs, as in the in-memory backend and dynoxide-rs, or is refused, as beside `pk = 'a'` and
   in MiniStack (`negated_key_*`);
-- which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`).
+- which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`);
+- which reserved words need quotes outside a path (`SELECT size`, `WHERE size = 1`, `SET size = 1`, `ORDER BY`). The in-memory backend refuses only the words of
+  a statement, in the `WHERE` clause (`reserved_*`);
+- what an empty `IN ()` or `IN []` gives, which the in-memory backend takes, matching nothing, and how DynamoDB refuses more than 50 partition key values in an `IN`, which its
+  documentation rules out and the in-memory backend takes (`in_none`, `in_51_partitions`);
+- what an `INSERT` with a key given twice stores (`{'a': 1, 'a': 2}`): the last value in the in-memory backend (`insert_key_twice`).
+
+No scenario asks yet what DynamoDB answers to the restore of an on-demand table as a provisioned one without a capacity, or without that of its indexes: the in-memory backend
+restores it, described without a capacity.
 
 ### What no probe settles
 
