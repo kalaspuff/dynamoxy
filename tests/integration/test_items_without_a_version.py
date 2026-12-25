@@ -381,3 +381,29 @@ async def test_what_was_assigned_does_not_undo_a_writer_that_stores_no_version(
         await tickets.save(one)
     item = await stored(tickets) or {}
     assert (item["owner"], item["scope"]) == ("bo", f"{item['status']}#bo")
+
+
+@pytest.mark.parametrize("again", ["update", "token", "patch"])
+async def test_a_later_value_of_ones_own_is_saved_after_a_cut_update(again: str) -> None:
+    """The item holds what the cut update stored: that is no other writer's."""
+    async with testing.memory_client(tables=(Shelf,), retry=dynamoxy.RetryPolicy(max_attempts=1)) as client:
+        shelves = await store(client, Shelf)
+        one = await shelves.get_or_raise(Shelf.shelf.eq("s1"), consistent=True)
+
+        async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            await call_next(request)
+            raise asyncio.CancelledError
+
+        remove = client.use(lose)
+        with pytest.raises(asyncio.CancelledError):
+            await shelves.update(one, Shelf.label.set("a"))
+        remove()
+        one.label = "b"
+        match again:
+            case "patch":
+                await shelves.patch(one, {"count": 9}, fields=["count"])
+            case _:
+                await shelves.update(one, Shelf.count.add(1), token=str(uuid.uuid4()) if again == "token" else None)
+        assert one.label == "b"
+        await shelves.save(one)
+        assert (await stored(shelves) or {})["label"] == "b"

@@ -1245,9 +1245,10 @@ class Repository[M]:
             # A write with a token that was made before checks nothing, and another writer may have written the item
             # until a transaction's was read: then it holds another version than the one that this write stored.
             version = item.get(schema.version_field.attribute)
+            chain = basis.chain()
             its_own = basis.stores is None or (
                 (basis.left is None or _same_version(version, basis.left))
-                and all(one.exact or one.stores is None for one in basis.chain())
+                and all(one.checked or one.stores is None for one in chain)
             )
             follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
@@ -1257,6 +1258,9 @@ class Repository[M]:
                     known = not state.partial or state.read is None or attribute in state.read
                     if known and not schema.reads_alike(name, now, item):
                         astray.add(name)
+            elif now is not None and kept and not all(one.exact or one.stores is None for one in chain):
+                # The item had no version, which another writer that stores none left so.
+                astray |= self._contradicted(instance, kept, item, chain)
             elif (
                 now is None
                 and kept
