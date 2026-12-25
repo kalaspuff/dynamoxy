@@ -5,7 +5,7 @@
 - Create one `Client` per process at startup and share it; it is safe to use from many tasks
   concurrently.
 - Create clients *after* forking. Servers that fork workers (gunicorn, uvicorn `--workers`,
-  multiprocessing, Celery prefork) must create the client in each worker. A client created before
+  multiprocessing, Celery prefork) must create the client in each worker. A client used before
   a fork refuses to work in the child process.
 - Close the client at shutdown (`async with` or `await client.close()`) so buffered events reach
   hooks. dynamoxy also stops its runtime cleanly when the interpreter exits. A shutdown deadline
@@ -145,7 +145,7 @@ A handler that works for minutes stops taking up new work well before the deadli
 
 ## Connections and concurrency
 
-A client has at most `max_connections` requests in flight (128 by default), and so at most that
+A client has at most `max_connections` requests in flight (128 by default), and so about that
 many HTTP connections: hyper opens a connection only when no idle one is free, and each carries
 one request at a time. More calls at once wait for a slot, in the order they came, for at most
 the attempt's `timeout` (then a retryable `TransportError` that sent nothing, or the error a
@@ -251,14 +251,15 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   new client, to change who the application is.
 - **A slow first load** counts against the first call's `timeout`. Load the credentials before you serve
   traffic, with a cheap read at startup, when their source takes long.
-- **Proxies**: with `HTTPS_PROXY` or `HTTP_PROXY`, requests to the container and instance metadata addresses and to
-  `localhost` never go to the proxy; requests to STS and SSO do, unless `NO_PROXY` names them.
+- **Proxies**: with `HTTPS_PROXY` (`HTTP_PROXY` is for `http://` endpoints only), credential requests to the container and instance metadata addresses and to
+  `localhost` never go to the proxy; those to STS and SSO, and every DynamoDB request, do, unless `NO_PROXY` names them.
 - **`credential_process`** has 30 seconds. Give the command a timeout of its own: one that hangs blocks no call
   longer than its `timeout`, but it is not killed.
-  It runs in the environment that the client connected in. On Windows, and when a variable that holds a secret changed, that cannot be
-  arranged: after a change of the `AWS_*` variables that select credentials, or of `HOME` or `USERPROFILE`, the client cannot renew.
+  It runs with the `AWS_*` variables that select credentials, `HOME` and `USERPROFILE` as they were when the client connected. On Windows,
+  and when a variable that holds a secret changed, that cannot be arranged: after a change of one of these, the client cannot renew.
 
-`CredentialsError` messages say what failed and what to do, and leave out what the source answered or printed.
+`CredentialsError` messages say what failed and what to do, and leave out what the source answered or printed,
+except a refusal of STS or SSO that names users, roles or times.
 
 ## Region
 
@@ -307,8 +308,8 @@ Grant the actions you use on the table ARNs and `arn:...:table/<name>/index/*`:
 | Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, and `GetItem`: model writes and `client.transaction()` commits read the item to settle an unknown outcome, and updates with a token or of a unique field to return it. `DescribeTable` lets `Table.batch_write()` refuse two writes of one key in different requests |
 | Transactions and unique attributes | `dynamodb:TransactWriteItems` is not a separate IAM action: grant the item actions above (and `ConditionCheckItem`) |
 | PartiQL | `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate`, `PartiQLDelete` |
-| `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource` |
-| Backups | `dynamodb:CreateBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, `DescribeBackup` (`restore_backup()` with provisioned `billing=`), `UpdateContinuousBackups`, `DescribeContinuousBackups`, `RestoreTableToPointInTime` |
+| `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `DeleteTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource`, `UntagResource`, `ListTagsOfResource` |
+| Backups | `dynamodb:CreateBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, `DescribeBackup` (`restore_backup()` with provisioned `billing=`), `UpdateContinuousBackups`, `DescribeContinuousBackups`, `RestoreTableToPointInTime`, and `DescribeTable` to wait for a restore |
 
 Grant them on the service's own tables and indexes only, and keep the admin actions for deploy
 roles ([Security](security.md) lists what else an application must do).

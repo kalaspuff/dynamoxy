@@ -440,14 +440,14 @@ its `updated_at` and its write id stay, and `after_save` hooks do not run. What 
 default for a field that the item lacks, a time stored in another format, what an `after_load` hook upgraded. (So don't return
 items of a model whose `after_load` hook masks a field: the mask would be stored.) A field that a hook or a codec stores
 differently each time (encryption with a nonce) is always a change. A write costs the write units of a `put()` of the item, twice in the
-transaction of a model with unique fields, and those of the indexes that change. `max_read_units` does not limit writes. Each
+transaction that a changed unique value needs, and those of the indexes that change. `max_read_units` does not limit writes. Each
 segment writes one item after the other, so `segments` does: start with one and add more while the table's write capacity allows it.
 
 **`updated_at()`** moves for each item written. With `keep_updated_at=True` it stays as stored, for a backfill that
 is no change to the item's readers; the version and the write id still change, for other writers.
 
 **A dry run** is a function that counts and returns `None`, as `on_decode_error` must then. `dynamoxy.changes(item)` says
-which fields it would write:
+which fields the function changed (not the defaults that a write would add; once it changed one, also those that a `before_save` hook changes):
 
 ```python
 wanted: set[str] = set()  # a set: an item may be given twice
@@ -477,7 +477,7 @@ unknown outcomes always end it: continue from the cursor.
 
 **The service meanwhile** meets items in the old shape until the rewrite is done. An `update()` by key of
 one is applied, and then raises `ItemDecodeError`, because the item it returns does not decode: don't make
-it again. Give the field a codec that reads both shapes and writes the new one. `client.table(...).update()`
+it again when the message says that the update was applied (an update that reads the item first fails before it). Give the field a codec that reads both shapes and writes the new one. `client.table(...).update()`
 decodes nothing, but knows nothing of the model either: it leaves `version()` as it was, so a stale `save()`
 overwrites it, leaves the guard items of `unique` fields, and creates an item that is missing.
 

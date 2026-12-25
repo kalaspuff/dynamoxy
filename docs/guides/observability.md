@@ -76,7 +76,7 @@ async def alert(event: dynamoxy.Event) -> None:
 `event.fields` of the events the core emits (`request.*`, `batch.*`, `table.*`, `credentials.*`) are text (`"attempts":
 "4"`), those of `operation.*` Python values (`4`). Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`). A failing hook
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
-returns, however many there are; async hooks run as tasks, at most `Client(hook_tasks=...)`
+returns, unless more than `event_buffer` (10,000) of them wait; async hooks run as tasks, at most `Client(hook_tasks=...)`
 (1000) at once: past it, events are dropped for async hooks (`client.events.dropped_hooks`
 counts them, and a warning is logged when dropping starts and when it ends), so keep async
 hooks quick, or queue slow work yourself. `await client.wait_for_hooks()` waits for those
@@ -135,7 +135,7 @@ Metrics:
 `returned_rows` counts the items that reads return (`GetItem`, `Query`, `Scan`, `BatchGetItem`,
 `TransactGetItems`, PartiQL `SELECT`s); writes, PartiQL ones included, record none. Capacity of PartiQL statements counts
 as reads for `SELECT` and as writes otherwise, also when DynamoDB reports only a total. A
-call that is cancelled (`asyncio.timeout()` around it, a client that went away) carries `asyncio.CancelledError` by its name as `error.type`: on its span, without the status
+call that is cancelled (`asyncio.timeout()` around it, a client that went away) carries `"CancelledError"` as `error.type`: on its span, without the status
 `ERROR`, in its metrics and in `collect()` records, which count one attempt, as nobody waited to learn more; it emits no `operation.failed`.
 Requests that dynamoxy cancels itself, as a read with `prefetch()` or `segments()` has all it needs, are not reported. A
 managed batch that leaves items unprocessed (`UnprocessedItemsError`) is a
