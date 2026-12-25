@@ -753,6 +753,45 @@ async fn if_not_exists_gives_a_value_where_there_is_none() {
 }
 
 #[tokio::test]
+async fn if_not_exists_and_list_append_stand_wherever_an_operand_may() {
+    // Each result as DynamoDB gave it to dynoxide-rs (`tests/partiql_small_differences.rs`), or as
+    // dynoxide-rs 5.0.1 answers.
+    let backend = backend().await;
+    let list = |values: &[i64]| AttributeValue::L(values.iter().copied().map(n).collect());
+    let set = async |value: &str| {
+        let update = format!("UPDATE items SET z = {value} WHERE pk = 'b' AND sk = 1 RETURNING MODIFIED NEW *");
+        run(&backend, &update, vec![]).await.map(|items| items[0]["z"].clone())
+    };
+    for (value, expected) in [
+        ("if_not_exists(q, 0) + 1", n(1)),
+        ("1 + if_not_exists(q, 1)", n(2)),
+        ("if_not_exists(sk, 5) - if_not_exists(q, 3)", n(-2)),
+        ("list_append(if_not_exists(q, []), [4])", list(&[4])),
+        ("list_append(if_not_exists(l, []), [4])", list(&[1, 2, 3, 4])),
+        ("list_append(l, list_append([8], [9]))", list(&[1, 2, 3, 8, 9])),
+        ("if_not_exists(q, if_not_exists(sk, 7))", n(1)),
+    ] {
+        assert_eq!(set(value).await, Ok(expected), "{value}");
+    }
+    let operand = |operator: &str, kind: &str| {
+        let function = "Incorrect operand type for operator or function; operator or function";
+        format!("{function}: {operator}, operand type: {kind}")
+    };
+    let incorrect = "An operand in the update expression has an incorrect data type";
+    for (value, expected) in [
+        ("1 + if_not_exists(q, 'a')", incorrect.to_owned()),
+        ("list_append(if_not_exists(q, 1), [1])", incorrect.to_owned()),
+        ("list_append(l, [1]) + 1", operand("+", "L")),
+        ("list_append(l, 1)", operand("list_append", "N")),
+        ("if_not_exists(1, 2)", format!("{NOT_WELL_FORMED}unexpected token near 'WHERE'")),
+    ] {
+        assert_eq!(set(value).await, Err(expected), "{value}");
+    }
+    let deep = format!("{}q{}", "if_not_exists(q, ".repeat(300), ")".repeat(300));
+    assert!(set(&deep).await.unwrap_err().contains("levels deep"));
+}
+
+#[tokio::test]
 async fn pages_of_a_table_with_binary_keys_continue() {
     let backend = MemoryBackend::default();
     let definition = |name: &str, kind| AttributeDefinition { name: name.into(), attribute_type: kind };

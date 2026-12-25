@@ -763,7 +763,27 @@ impl Parser<'_> {
         if self.is_value_start() {
             return Ok(UpdateOperand::Value(self.literal()?));
         }
-        Ok(UpdateOperand::Path(self.path()?))
+        let function = match self.peek() {
+            Some(Token::Word(name)) if self.tokens.get(self.position + 1) == Some(&Token::Symbol("(")) => {
+                name.to_ascii_lowercase()
+            }
+            _ => return Ok(UpdateOperand::Path(self.path()?)),
+        };
+        if !["list_append", "if_not_exists"].contains(&function.as_str()) {
+            return Ok(UpdateOperand::Path(self.path()?));
+        }
+        self.nested(|parser| {
+            parser.position += 2;
+            let first = parser.update_operand()?;
+            parser.symbol(",")?;
+            let second = Box::new(parser.update_operand()?);
+            parser.symbol(")")?;
+            match first {
+                first if function == "list_append" => Ok(UpdateOperand::ListAppend(Box::new(first), second)),
+                UpdateOperand::Path(existing) => Ok(UpdateOperand::IfNotExists(existing, second)),
+                _ => Err(parser.error()),
+            }
+        })
     }
 
     fn returning(&mut self) -> Result<Returning> {
@@ -974,29 +994,6 @@ impl Parser<'_> {
             let lower = name.to_ascii_lowercase();
             if lower == "set_add" || lower == "set_delete" {
                 return self.set_function(path, &lower, update);
-            }
-            if ["list_append", "if_not_exists"].contains(&lower.as_str()) {
-                self.position += 2;
-                let first = self.update_operand()?;
-                self.symbol(",")?;
-                let second = self.update_operand()?;
-                self.symbol(")")?;
-                match (lower.as_str(), second) {
-                    ("list_append", second) => {
-                        update.set.push((
-                            path,
-                            SetValue::Operand(UpdateOperand::ListAppend(Box::new(first), Box::new(second))),
-                        ));
-                    }
-                    ("if_not_exists", second) => {
-                        let UpdateOperand::Path(existing) = first else { return Err(self.error()) };
-                        update
-                            .set
-                            .push((path, SetValue::Operand(UpdateOperand::IfNotExists(existing, Box::new(second)))));
-                    }
-                    _ => return Err(self.error()),
-                }
-                return Ok(());
             }
         }
         let left = self.update_operand()?;

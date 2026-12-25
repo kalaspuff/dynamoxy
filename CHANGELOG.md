@@ -86,6 +86,7 @@ under the old ones, which only scans return. Stop the writers while you move the
 - **The in-memory backend refuses PartiQL that DynamoDB refuses**, where a test passed and the statement failed in production: a reserved word in a path
   without quotes (`m.date`, `m.count`, `m.value`; write `m."date"`), a comma with nothing after it (`[1,]`, `IN ('a',)`), `REMOVE a, b`, which needs a `REMOVE` for each
   path, more than 100 values in an `IN`, `= MISSING`, a word of the statement as an operand (`WHERE pk = ORDER`), and an item's keys in double quotes or empty.
+- The in-memory backend takes `if_not_exists()` and `list_append()` as operands of each other and of `+` and `-` in PartiQL, as DynamoDB does: it refused `SET n = if_not_exists(n, 0) + 1`.
 - A PartiQL statement may end in a semicolon. The in-memory backend refused it, and on DynamoDB an `UPDATE` with one was not sent again after a lost
   answer: it raised `WriteOutcomeUnknownError`, although it could be repeated.
 - `ExecuteTransaction` with an empty `client_request_token` is refused by the in-memory backend, as `TransactWriteItems` is. It took it for a token like any other.
