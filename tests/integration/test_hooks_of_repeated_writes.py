@@ -7,7 +7,10 @@ left. Its hooks run on that item with the application's changes: they encrypt it
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
+import threading
+from decimal import Decimal
 from typing import Annotated, Any
 
 import pytest
@@ -15,6 +18,7 @@ from pydantic import Field
 
 import dynamoxy
 from dynamoxy import Attr, F, HookContext, Model, PartitionKey, PydanticModel, field, partition_key
+from dynamoxy.repository import _is_given
 
 ID = {"id": "1"}
 
@@ -439,24 +443,67 @@ class Parsing(dynamoxy.Model, table="parsed-notes"):
             self.raw = vars(self)["parsed"].text()
 
 
-@pytest.mark.parametrize("change", ["nothing", "in place", "another"])
+@pytest.mark.parametrize("change", ["nothing", "in place", "in place, further on", "another"])
 async def test_an_object_that_a_hook_made_of_the_item_undoes_no_cut_update(
     client: dynamoxy.Client, change: str
 ) -> None:
     """Such an object is equal to no other: made of the older item, it was taken for one that was assigned."""
     await client.create_tables(Parsing)
     rows = client.model(Parsing)
-    await rows.create(Parsing(row_id="1", raw="a"))
+    await rows.create(Parsing(row_id="1", raw="a,b"))
     row = await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)
     remove = client.use(cut_after_a_put)
     with pytest.raises(asyncio.CancelledError):
-        await rows.update(row, Parsing.raw.set("a,b"))
+        await rows.update(row, Parsing.raw.set("a,b,c"))
     remove()
-    if change == "in place":
-        vars(row)["parsed"].parts[0].text = "c"
+    if change.startswith("in place"):
+        vars(row)["parsed"].parts[-1 if "further" in change else 0].text = "c"
     elif change == "another":
         vars(row)["parsed"] = Parsed("c")
     await rows.save(row)
-    assert (await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)).raw == (
-        "a,b" if change == "nothing" else "c"
-    )
+    expected = {"nothing": "a,b,c", "in place": "c,b", "in place, further on": "a,c", "another": "c"}[change]
+    assert (await rows.get_or_raise(Parsing.row_id.eq("1"), consistent=True)).raw == expected
+
+
+class Named(str):
+    """A text with an attribute of its own."""
+
+    def __init__(self, _: str) -> None:
+        self.kind = "name"
+
+
+@dataclasses.dataclass
+class Holder:
+    parsed: Parsed
+
+
+class FailedError(Exception):
+    kind = "failed"
+
+
+class Rows(list[Any]):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("make", "says"),
+    [
+        (Parsed, True),
+        (Named, True),
+        (lambda text: Holder(Parsed(text)), True),
+        (lambda text: {"parsed": [Parsed(text)]}, True),
+        (lambda text: Rows([text]), True),
+        (set, True),
+        (FailedError, True),
+        (Decimal, True),
+        (lambda _: threading.Lock(), False),
+        (lambda _: lambda: None, False),
+    ],
+)
+def test_objects_are_told_apart_by_what_they_hold(make: Any, says: bool) -> None:
+    """What cannot be told is taken for another object: one that was assigned."""
+    texts = ["1", "2", "12"] if make in (Decimal, set) else ["a,b", "a,c", "a,b,c", "c,b"]
+    for one in texts:
+        for other in texts:
+            alike = _is_given("name", make(one), {"name": make(other)})
+            assert alike == (says and one == other), (one, other)

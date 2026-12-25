@@ -430,37 +430,41 @@ def _share_beside(
                 into[name] = value
 
 
-def _is_alike(one: Any, other: Any, seen: set[tuple[int, int]] | None = None) -> bool:
-    """Whether two values are equal, or hold the same where their class does not say when they are (no ``__eq__``)."""
+def _is_alike(one: Any, other: Any, seen: dict[tuple[int, int], tuple[Any, Any]] | None = None) -> bool:
+    """Whether two values are equal, or hold the same where their class does not say when they are (no ``__eq__``).
+
+    What an object holds is what ``pickle`` would store of it.
+
+    Raises:
+        Exception: Of the class of a value, or as it cannot be pickled.
+    """
     if one is other:
         return True
     if type(one) is not type(other):
         return False
-    seen = set() if seen is None else seen
-    if (id(one), id(other)) in seen:  # a cycle: what is beside it decides
+    seen = {} if seen is None else seen
+    pair = id(one), id(other)
+    if pair in seen:  # a cycle: what is beside it decides
         return True
-    seen.add((id(one), id(other)))
-    if isinstance(one, Mapping):
+    seen[pair] = one, other  # which keeps them, and so their ids
+    if type(one) is dict:
         return one.keys() == other.keys() and all(_is_alike(one[key], other[key], seen) for key in one)
-    if isinstance(one, list | tuple):
+    if type(one) in (list, tuple):
         return len(one) == len(other) and all(_is_alike(a, b, seen) for a, b in zip(one, other, strict=True))
-    if type(one).__eq__ is not object.__eq__ and one == other:
-        return True
-    names = [name for kind in type(one).__mro__ for name in _slots(kind)]
-    held = [{name: getattr(each, name) for name in names if hasattr(each, name)} for each in (one, other)]
-    for each, values in zip((one, other), held, strict=True):
-        values.update(getattr(each, "__dict__", {}))
-    return bool(held[0]) and _is_alike(held[0], held[1], seen)
-
-
-def _slots(kind: type) -> tuple[str, ...]:
-    slots = vars(kind).get("__slots__", ())
-    names = (slots,) if isinstance(slots, str) else tuple(slots)
-    return tuple(
-        f"_{kind.__name__.lstrip('_')}{name}" if name.startswith("__") and not name.endswith("__") else name
-        for name in names
-        if name not in ("__dict__", "__weakref__")
-    )
+    generated = "__eq__" in vars(type(one)) and getattr(type(one), "__dataclass_params__", None) is not None
+    if type(one).__eq__ is not object.__eq__:
+        if one == other:
+            return True
+        if not generated:  # a dataclass compares its fields, of which one may be such an object
+            return False
+    states = []
+    for each in (one, other):
+        reduced = each.__reduce_ex__(2)
+        # The last two of a class of lists or dicts are iterators.
+        states.append(
+            reduced if isinstance(reduced, str) else [*reduced[:3], *(list(more or ()) for more in reduced[3:5])]
+        )
+    return _is_alike(states[0], states[1], seen)
 
 
 def _is_given(name: str, value: Any, then: Mapping[str, Any]) -> bool:
