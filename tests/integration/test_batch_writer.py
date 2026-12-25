@@ -846,3 +846,238 @@ async def test_a_put_tells_its_instance_the_key_that_is_made_of_its_time(client:
     await arrivals.save(reused)
     assert [item.note for item in await arrivals.query(Arrival.gate.eq("a")).all()] == ["saved"]
     assert [item.note for item in await arrivals.query(Arrival.gate.eq("b")).all()] == ["", "", "saved"]
+
+
+@pytest.mark.parametrize("how", ["update", "save", "read", "batch after update"])
+async def test_an_instance_written_in_another_way_since_its_flush_keeps_its_key(
+    client: dynamoxy.Client, how: str
+) -> None:
+    """Only what batch writers alone wrote is reused for another item: DynamoDB cannot change a key."""
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    reading = Reading(sensor="s", seq=0)
+    async with client.batch_writer() as batch:
+        await batch.put(reading)
+        await batch.flush()
+        if how == "save":
+            await readings.save(reading)
+        elif how == "read":
+            await readings.refresh(reading, consistent=True)
+        else:
+            await readings.update(reading, Reading.value.set(5))
+        if how == "batch after update":
+            await batch.put(reading)
+            await batch.flush()
+        stored = await raw(client, Reading)
+        reading.seq = 1
+        with pytest.raises(ValueError, match="key of this instance changed"):
+            await batch.put(reading)
+    assert await raw(client, Reading) == stored
+
+
+async def test_a_reused_instance_keeps_a_time_of_the_application_and_not_one_of_its_former_item(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Reading)
+    reading = Reading(sensor="s", seq=0)
+    given = datetime(2020, 1, 1, tzinfo=UTC)
+    async with client.batch_writer() as batch:
+        await batch.put(reading)
+        await batch.flush()
+        first = reading.created_at
+        await batch.put(reading)  # the same item again: it is as old as it was
+        await batch.flush()
+        reading.seq, reading.created_at = 1, given
+        await batch.put(reading)
+        await batch.flush()
+        reading.seq, reading.created_at = 2, None
+        await batch.put(reading)
+    items = await raw(client, Reading)
+    created = [datetime.fromisoformat(item["created_at"]) for item in items]
+    assert created[:2] == [first, given]
+    assert first is not None
+    assert created[2] > first
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_an_unprocessed_put_may_have_been_applied(applied: bool) -> None:
+    """A value set back to what it was before the put is a change, as the item may hold the one of the put."""
+    async with testing.memory_client(tables=(PlainReading,), batch_max_rounds=1) as client:
+        readings = client.model(PlainReading)
+        reading = await readings.create(PlainReading(sensor="s", value=1))
+        reading.value = 2
+
+        async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            requests = request.params.get("requests")
+            if request.operation != "BatchWriteItem":
+                return await call_next(request)
+            if not applied:
+                request.params["requests"] = [("batch-writer-plain", "put", {"sensor": "other"})]
+            answer = await call_next(request)
+            answer.output["unprocessed"] = requests
+            return answer
+
+        client.use(lose)
+        batch = client.batch_writer()
+        await batch.put(reading)
+        with pytest.raises(dynamoxy.UnprocessedItemsError):
+            await batch.flush()
+        assert batch.written == 0
+        reading.value = 1
+        await readings.update(reading, PlainReading.clicks.add(1))
+        assert (reading.value, reading.clicks) == (1, 1)
+        await readings.save(reading)
+        stored = await readings.get_or_raise(PlainReading.sensor.eq("s"), consistent=True)
+        assert (stored.value, stored.clicks) == (1, 1)
+
+
+async def test_a_block_that_raised_flushes_again_from_the_next_block_on(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    batch = client.batch_writer(flush_size=2)
+    with pytest.raises(RuntimeError):  # noqa: PT012
+        async with batch:
+            await batch.put(Event(stream="s", seq=0, kind="k"))
+            raise RuntimeError
+    await batch.put(Event(stream="s", seq=1, kind="k"))
+    assert (len(batch), batch.written) == (2, 0), "nothing is sent behind the back of who handles the error"
+    async with batch:
+        await batch.put(Event(stream="s", seq=2, kind="k"))
+        assert (len(batch), batch.written) == (0, 3)
+
+
+async def test_an_empty_flush_sends_nothing(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    sent: list[str] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        sent.append(request.operation)
+        return await call_next(request)
+
+    client.use(record)
+    batch = client.batch_writer()
+    await batch.flush()
+    async with batch:
+        pass
+    assert sent == []
+
+
+async def test_the_after_delete_hook_of_a_reused_instance_gets_one_that_is_not_stored(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    reused = await readings.create(Reading(sensor="s", seq=0))
+    seen: list[tuple[int, bool]] = []
+    client.hooks.add("after_delete", lambda one, _: seen.append((one.seq, one.is_loaded)), Reading)
+    async with client.batch_writer() as batch:
+        await batch.delete(reused)
+        reused.seq = 7
+    assert seen == [(0, False)]
+    assert reused.seq == 7
+
+
+async def test_an_instance_that_fell_behind_may_be_deleted() -> None:
+    async with testing.memory_client(tables=(PlainReading,)) as client:
+        readings = client.model(PlainReading)
+        reading = await readings.create(PlainReading(sensor="s"))
+        batch = client.batch_writer()
+        await batch.delete(reading)
+        testing.inject_fault(client, operation="GetItem", error="access_denied", times=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await readings.update(reading, PlainReading.clicks.add(1), token="t1")
+        await batch.flush()
+        assert await raw(client, PlainReading) == []
+
+
+async def test_a_flush_waits_for_an_earlier_one_of_the_same_key(client: dynamoxy.Client) -> None:
+    """The older put is held before it is sent: the newer one must not overtake it."""
+    await client.create_tables(PlainReading)
+    batch = client.batch_writer()
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "BatchWriteItem" and not held.is_set():
+            held.set()
+            await release.wait()
+        return await call_next(request)
+
+    client.use(hold)
+    await batch.put(PlainReading(sensor="s", value=1))
+    older = asyncio.create_task(batch.flush())
+    await held.wait()
+    await batch.put(PlainReading(sensor="s", value=2))
+    newer = asyncio.create_task(batch.flush())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not newer.done()
+    release.set()
+    await asyncio.gather(older, newer)
+    assert [item["value"] for item in await raw(client, PlainReading)] == [2]
+
+
+async def test_a_hook_that_gives_a_reused_instance_its_former_key_again_leaves_the_item_its_time(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Reading)
+
+    def first(reading: Reading, _: dynamoxy.HookContext) -> None:
+        reading.seq = 0
+
+    client.hooks.add("before_save", first, Reading)
+    reading = Reading(sensor="s", seq=0)
+    async with client.batch_writer() as batch:
+        await batch.put(reading)
+        await batch.flush()
+        created = reading.created_at
+        reading.seq, reading.value = 5, 1
+        await batch.put(reading)
+    [item] = await raw(client, Reading)
+    assert created is not None
+    assert (item["value"], item["created_at"]) == (1, created.isoformat(timespec="microseconds"))
+    reading.value = 2
+    await client.model(Reading).save(reading)  # it is the item's instance still
+
+
+async def test_the_last_put_of_an_instance_whose_key_is_made_of_its_time_is_its_item(client: dynamoxy.Client) -> None:
+    await client.create_tables(Arrival)
+    arrival = Arrival(gate="a")
+    async with client.batch_writer() as batch:
+        for number in range(3):
+            arrival.note = str(number)
+            await batch.put(arrival)
+            await asyncio.sleep(0.02)  # another time for each, also where the clock is coarse
+    items = await client.model(Arrival).table.scan(consistent=True).all()
+    assert {item["note"]: item["sk"] for item in items}.get("2") == arrival.sk
+    assert len(items) == 3
+
+
+async def test_an_instance_stays_bound_to_the_repository_that_read_it(client: dynamoxy.Client) -> None:
+    class Readings(dynamoxy.Repository[PlainReading]):
+        saved = 0
+
+        async def save(self, item: PlainReading, *, condition: dynamoxy.Condition | None = None) -> PlainReading:
+            self.saved += 1
+            return await super().save(item, condition=condition)
+
+    await client.create_tables(PlainReading)
+    readings = Readings(client)
+    reading = await readings.create(PlainReading(sensor="s"))
+    async with client.batch_writer() as batch:
+        await batch.put(reading)
+    await reading.save()
+    assert readings.saved == 1, "its own save(), not that of client.model()"
+
+
+async def test_what_happened_to_an_instances_former_item_does_not_concern_its_next() -> None:
+    """A put is queued, and its instance reused: a write of the next item that fell behind does not refuse the put."""
+    async with testing.memory_client(tables=(PlainReading,)) as client:
+        readings = client.model(PlainReading)
+        await readings.create(PlainReading(sensor="b"))
+        reading = PlainReading(sensor="a", value=7)
+        batch = client.batch_writer()
+        await batch.put(reading)
+        reading.sensor = "b"
+        testing.inject_fault(client, operation="GetItem", error="access_denied", times=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await readings.update(reading, PlainReading.clicks.add(1), token="t1")
+        await batch.flush()
+        assert await readings.get(PlainReading.sensor.eq("a"), consistent=True) is not None
+        assert reading.sensor == "b"
