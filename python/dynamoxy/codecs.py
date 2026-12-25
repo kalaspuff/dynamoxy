@@ -956,6 +956,9 @@ class JsonValueCodec(AnyCodec):
 MAX_DEPTH = 32
 
 
+_EMPTY_KEY = "a map key must not be empty (DynamoDB refuses an empty attribute name)"
+
+
 def map_member(position: int) -> str:
     """How error messages name a member of a map: by its position (``.<key 2>``), not its key.
 
@@ -991,6 +994,8 @@ def _json_value(value: Any, where: str, depth: int = 1) -> Any:
         for position, (key, element) in enumerate(_members_of(value)):
             if not isinstance(key, str):
                 raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
+            if not key:
+                raise ValueError(f"{prefix}{_EMPTY_KEY}")
             # The member by position: map keys are data (user ids, emails), and messages end up in logs.
             result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}", depth + 1)
         return result
@@ -1250,6 +1255,8 @@ class DictCodec[T](Codec[dict[str, T]]):
         for position, (key, element) in enumerate(_members_of(value)):
             if not isinstance(key, str):
                 raise ValueError(f"map keys must be str, got {type(key).__name__}")
+            if not key:
+                raise ValueError(_EMPTY_KEY)
             try:
                 result[key] = self.inner.validate(element)
             except ValueError as error:
@@ -1259,6 +1266,8 @@ class DictCodec[T](Codec[dict[str, T]]):
 
     @override
     def encode(self, value: dict[str, T]) -> dict[str, Any]:
+        if "" in value:  # put there after validation, or in a pydantic model, whose maps only pydantic validates
+            raise validation_error(_EMPTY_KEY)
         inner = self.inner
         if _encodes_unchanged(inner):
             return dict(_members_of(value))

@@ -48,6 +48,7 @@ import hashlib
 import itertools
 import os
 import random
+import re
 import types
 import typing
 from collections.abc import AsyncIterable, Mapping
@@ -6011,11 +6012,24 @@ def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = 
     return cached
 
 
+#: Formats of a date or time that begin with the year and go on to smaller units, in order.
+_ORDERED_TIME = re.compile(r"%Y([-/]?%m([-/]?%d([T ]?%H(:?%M(:?%S(\.?%f)?)?)?Z?)?)?)?")
+
+
+def _text_keeps_order(field: FieldSpec, form: str) -> bool:
+    """Whether the text that a key template renders of ``field`` with the format ``form`` sorts as its values do."""
+    if form == "":
+        return field.codec.key_type() == "S"
+    # Whole numbers with leading zeros: "d", as fractions, which refuse it, are padded to a width only.
+    return re.fullmatch(r"0\d+d", form) is not None or _ORDERED_TIME.fullmatch(form) is not None
+
+
 def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:
     partition = spec.partition_key if spec is not None else schema.partition_key
     sort = spec.sort_key if spec is not None else schema.sort_key
     assert partition is not None
     model = schema.model.__name__
+    collection = owner is not None  # whose other models may render the sort key in another form
     if owner is None:
         owner = f"{model}.query({index_argument(schema, spec) if spec is not None else ''})"
     # Targets with the same partition key whose sort key is another attribute: where() on that
@@ -6033,6 +6047,11 @@ def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) 
         alternatives[target_sort.attribute] = (
             f"with {index_argument(schema, target)}" if target is not None else "the table (without index=)"
         )
+    leading = None
+    if not collection and sort is not None and sort.template is not None and sort.template.fields:
+        first, form = sort.template.placeholders[0]
+        if _text_keeps_order(schema.fields[first], form):
+            leading = (schema.fields[first].attribute, sort.template.template)
     return QueryKeys(
         owner=owner,
         target=f"index {spec.name!r}" if spec is not None else "the table",
@@ -6041,6 +6060,7 @@ def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) 
         sort_type=sort.codec.key_type() if sort is not None else None,
         names={spec_.attribute: spec_.name for spec_ in schema.fields.values()},
         alternatives=alternatives,
+        leading=leading,
     )
 
 

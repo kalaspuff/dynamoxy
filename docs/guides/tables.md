@@ -168,6 +168,9 @@ A restore takes DynamoDB minutes for a small table too, and can take hours for a
 don't restore again, which is refused as the table exists, but wait on with `table.wait_until_active(timeout=...)` of the new
 table. With `wait=False` they return at once.
 
+`restore_backup(billing=...)` gives the new table another billing mode. DynamoDB restores an on-demand table as a provisioned one only with a
+capacity for each global index too, which `restore_backup()` cannot give: restore such a table as it is, and switch it with `table.update_settings(billing=...)` afterwards.
+
 Restores create new tables; indexes and settings come from the backup, but TTL, tags, streams
 and auto scaling must be configured again. A point-in-time restore reads the table as it was at
 `at`, between the earliest restorable time (when recovery was enabled, or the start of the

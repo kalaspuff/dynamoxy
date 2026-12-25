@@ -1,7 +1,7 @@
 //! `TransactGetItems` and `TransactWriteItems`: all-or-nothing, with cancellation reasons per
 //! operation, idempotency tokens and transactional (2x) capacity.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::State;
@@ -9,9 +9,11 @@ use super::items::{
     Failure, Prepared, action_key_error, apply, check_read_paths, prepare_check, prepare_delete, prepare_put,
     prepare_update, updated_item,
 };
-use super::table::{CapacityMeter, read_units};
+use super::table::{CapacityMeter, read_units, write_units};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
-use crate::expr::{ExpressionInput, UpdateExpression, parse_request, project, validate_update};
+use crate::expr::{
+    ExpressionInput, SetValue, UpdateExpression, UpdateOperand, parse_request, project, validate_update,
+};
 use crate::types::{
     TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
 };
@@ -33,6 +35,26 @@ fn payload_too_large(size: usize) -> Error {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_exception(message)
+}
+
+/// The size of the names behind the `#placeholders` of an expression, each as often as it is named.
+fn names_size(expression: &str, names: &BTreeMap<String, String>) -> usize {
+    let placeholders = expression.split('#').skip(1).map(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+        &rest[..end]
+    });
+    placeholders.filter_map(|name| names.get(&format!("#{name}"))).map(String::len).sum()
+}
+
+/// The values that an update gives attributes by itself (`SET a = :value`), whatever the item holds.
+fn given_values(update: &UpdateExpression) -> Item {
+    let given = update.set.iter().filter_map(|(path, value)| match value {
+        SetValue::Operand(UpdateOperand::Value(value)) if path.is_top_level() => {
+            Some((path.root().to_owned(), value.clone()))
+        }
+        _ => None,
+    });
+    given.collect()
 }
 
 fn check_count(count: usize) -> Result<()> {
@@ -149,7 +171,7 @@ fn hash_item(item: &Item, hasher: &mut DefaultHasher) {
     }
 }
 
-fn hash_value(value: &AttributeValue, hasher: &mut DefaultHasher) {
+pub(super) fn hash_value(value: &AttributeValue, hasher: &mut DefaultHasher) {
     std::mem::discriminant(value).hash(hasher);
     match value {
         AttributeValue::S(text) => text.hash(hasher),
@@ -231,8 +253,15 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         }
         // DynamoDB's payload size, from the request alone (measured in eu-north-1 on 2026-12-24,
         // docs/parity): a put's item, another action's key, and of each expression its text as
-        // sent and every value as often as it is named. What a name behind a `#placeholder` adds is not known:
-        // it counts nothing here.
+        // sent, every value as often as it is named, and the name behind a `#placeholder` (measured in
+        // eu-north-1 on 2026-12-25, run 6, payload_updates_placeholder: named once in each action, so
+        // that a name counts as often as it is named follows the values).
+        let update_text = match operation {
+            TransactWriteItem::Update { update_expression, .. } => Some(update_expression),
+            _ => None,
+        };
+        let texts = target.condition_expression.iter().chain(update_text);
+        total_size += texts.map(|text| names_size(text, &target.expression_attribute_names)).sum::<usize>();
         total_size += target.condition_expression.as_ref().map_or(0, String::len);
         total_size += expressions.condition.as_ref().map_or(0, crate::expr::condition_values_size);
         total_size += match operation {
@@ -243,9 +272,15 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             }
             TransactWriteItem::ConditionCheck { key, .. } | TransactWriteItem::Delete { key, .. } => item_size(key),
         };
-        if let TransactWriteItem::Put { item, .. } = operation {
-            invalid_index_key |= table.indexes.iter().any(|index| index.check_item(item, false).is_err());
-        }
+        let refused_by_an_index =
+            |given: &Item| table.indexes.iter().any(|index| index.check_item(given, false).is_err());
+        invalid_index_key |= match operation {
+            TransactWriteItem::Put { item, .. } => refused_by_an_index(item),
+            TransactWriteItem::Update { .. } => {
+                expressions.update.as_ref().is_some_and(|update| refused_by_an_index(&given_values(update)))
+            }
+            _ => false,
+        };
         invalid_key |= key.is_err();
         key_reasons.push(key_reason(key.as_ref().err()));
         if let Ok(key) = key
@@ -265,10 +300,10 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     if invalid_key {
         return Err(ServiceError::transaction_canceled(key_reasons).into());
     }
-    // An index key that a put gives the wrong type is refused before the token is looked at too, which stays unused,
-    // though the reasons of the other actions are given (measured in eu-north-1 on 2026-12-24,
-    // tokens.reason_index_key*; an operand of the wrong type uses the token, reason_operand*). An update of an index
-    // key was not asked: it uses the token here.
+    // An index key that a put or an update's `SET key = :value` gives the wrong type is refused before the token is
+    // looked at too, which stays unused, though the reasons of the other actions are given (measured in eu-north-1 on
+    // 2026-12-24 and 2026-12-25, tokens.reason_index_key*; an operand of the wrong type uses the token,
+    // reason_operand*).
     let token = token.filter(|_| !invalid_index_key);
     if let Some(token) = &token
         && let Some(sizes) = state.tokens.replayed(token, request_fingerprint, current)?
@@ -349,8 +384,10 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             sizes.push((write.table.clone(), old.max(write.new.as_ref().map_or(0, item_size))));
             apply(state, write, &mut meter, 2.0);
         } else {
+            // A condition check costs what a write of the item would (measured in eu-north-1 on 2026-12-25,
+            // docs/parity, run 6, units_condition_check).
             sizes.push((write.table.clone(), write.read_size));
-            meter.read(&write.table, None, 2.0 * read_units(write.read_size, true));
+            meter.write_of(&write.table, 2.0 * write_units(write.read_size));
         }
     }
     if let Some(token) = token {

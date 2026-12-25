@@ -265,7 +265,7 @@ fn page<'a>(target: &Target<'_>, candidates: impl Iterator<Item = &'a Item>, req
         output.last_evaluated_key = Some(target.last_key(item));
     }
     let mut meter = CapacityMeter::default();
-    read.charge(&mut meter, &target.table.name, target.capacity_target());
+    read.charge(&mut meter, &target.table.name, target.capacity_target(), &[]);
     output.consumed_capacity = meter.table_report(&target.table.name, request.return_consumed_capacity);
     output
 }

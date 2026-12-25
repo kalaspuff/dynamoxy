@@ -85,6 +85,9 @@ then runs one query per partition key value, so the `WHERE` clause must name the
 `... WHERE pk IN [?, ?] ORDER BY pk, sk DESC`. Name the sort key as well: with `ORDER BY pk`
 alone, DynamoDB returns each partition in descending order of the sort key. The in-memory backend
 applies the same rules (MiniStack sorts by one key only, without them).
+DynamoDB reads some 250 words as keywords, among them `count`, `date`, `group`, `key`, `size` and `value`:
+put double quotes around the name of an attribute (`SELECT "size"`, `SET "count" = ?`), which is never wrong.
+Pass a list or map to `SET` as one parameter: `SET tags = ?` runs, `SET tags = [?]` is refused.
 A nested path is returned under its last name: `SELECT profile.city` gives `{"city": ...}`, and
 `SELECT tags[0]` gives `{"tags[0]": ...}`.
 A `SELECT` of an index (`FROM "prod-users"."by_email"`) is refused (`ValidationError`, "does not

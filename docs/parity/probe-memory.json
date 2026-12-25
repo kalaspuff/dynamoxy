@@ -1,5 +1,5 @@
 {
-  "dynamoxy": "0.9.1",
+  "dynamoxy": "0.10.0",
   "facts": {
     "batch_get": {
       "1_mib_and_1_and_a_small_item": {
@@ -318,13 +318,386 @@
         ]
       }
     },
+    "partiql_rules": {
+      "collections_batch": {
+        "ok": [
+          "a",
+          "none"
+        ]
+      },
+      "collections_delete_missing": {
+        "ok": [
+          "none"
+        ]
+      },
+      "collections_transaction": {
+        "ok": [
+          "a",
+          "none"
+        ]
+      },
+      "delete_two_mistakes": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Incorrect operand type for operator or function; operator or function: begins_with, operand type: N"
+      },
+      "empty_key_batch": {
+        "ok": [
+          [
+            "ValidationError",
+            "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value."
+          ]
+        ]
+      },
+      "empty_key_delete": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value."
+      },
+      "empty_key_select": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value."
+      },
+      "empty_key_transaction": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"
+          ]
+        ]
+      },
+      "empty_key_update": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "One or more key attribute values are not valid: The AttributeValue for a key attribute cannot contain an empty string value."
+      },
+      "in_51_partitions": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Too many decomposed read operations for a given query."
+      },
+      "in_none": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "IN operator must have a left hand argument of type Variable Reference and right hand argument of type Seq with at least one member"
+      },
+      "insert_key_twice": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Duplicate keys in tuple. Key: n under root at 1:79:3"
+      },
+      "insert_key_twice_stored": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "insert_value_parameter": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Unsupported format in item expression. Please use struct format {...} to express item values for insert statement. at 1:47:1"
+      },
+      "key_as_bound": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_equal": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_in_one": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_in_two": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Filter Expression can only contain non-primary key attributes: Primary key attribute: sk"
+      },
+      "negated_key_scan": {
+        "ok": {
+          "keys": [
+            "b2",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "order_by_partition": {
+        "ok": {
+          "keys": [
+            "a3",
+            "a2",
+            "a1"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "order_by_partition_ascending": {
+        "ok": {
+          "keys": [
+            "a3",
+            "a2",
+            "a1"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "order_by_partitions": {
+        "ok": {
+          "keys": [
+            "a3",
+            "a2",
+            "a1",
+            "b2",
+            "b1"
+          ],
+          "next": false,
+          "units": 1.0
+        }
+      },
+      "put_two_mistakes": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "1 validation error detected: Invalid ConditionExpression: The expression has redundant parentheses;"
+      },
+      "reserved_count_compared": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_count_selected": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_count_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+      },
+      "reserved_date_compared": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected date string followed by the keyword DATE, found SYMBOL"
+      },
+      "reserved_date_selected": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected date string followed by the keyword DATE, found SYMBOL"
+      },
+      "reserved_date_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+      },
+      "reserved_group_compared": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_group_selected": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_group_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+      },
+      "reserved_size_compared": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_size_selected": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_size_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+      },
+      "reserved_value_compared": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Unexpected keyword"
+      },
+      "reserved_value_selected": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected data manipulation"
+      },
+      "reserved_value_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Statement wasn't well formed, can't be processed: Expected identifier for simple path"
+      },
+      "set_add_of_numbers": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_add_of_text": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The second argument to SET_ADD must be a value with type SET at 1:55:4"
+      },
+      "set_add_of_text_unmet": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The second argument to SET_ADD must be a value with type SET at 1:55:4"
+      },
+      "set_delete_of_numbers": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "An operand in the update expression has an incorrect data type"
+      },
+      "set_delete_of_text": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The second argument to SET_DELETE must be a value with type SET at 1:58:4"
+      },
+      "set_delete_of_text_unmet": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The second argument to SET_DELETE must be a value with type SET at 1:58:4"
+      },
+      "set_list_of_parameters": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Unsupported data type: Parameter under key root[0] at 1:45:1"
+      },
+      "set_map_of_parameters": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Unsupported data type: Parameter under key root.x at 1:50:1"
+      },
+      "token_other_limit": {
+        "ok": {
+          "keys": [
+            "a2",
+            "a3"
+          ],
+          "next": true,
+          "units": 0.5
+        }
+      },
+      "token_other_statement": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "NextToken does not match request"
+      },
+      "token_same_statement": {
+        "ok": {
+          "keys": [
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 0.5
+        }
+      },
+      "units_condition_check": {
+        "ok": [
+          [
+            40.0,
+            0.0,
+            40.0
+          ]
+        ]
+      },
+      "units_grown": {
+        "ok": [
+          60.0
+        ]
+      },
+      "units_keys": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_partitions": {
+        "ok": {
+          "keys": [
+            "a1",
+            "a2",
+            "a3",
+            "b1",
+            "b2"
+          ],
+          "next": false,
+          "units": 1.5
+        }
+      },
+      "units_scan": {
+        "ok": {
+          "keys": [
+            "b1",
+            "b2",
+            "a1",
+            "a2",
+            "a3"
+          ],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_scan_filter": {
+        "ok": {
+          "keys": [],
+          "next": false,
+          "units": 2.0
+        }
+      },
+      "units_shrunk": {
+        "ok": [
+          60.0
+        ]
+      }
+    },
     "restore": {
       "holds_the_item_from_before": true,
       "latest_restorable_is_behind": true,
+      "minutes_until_active": 0.0,
+      "minutes_until_backups": 0.0,
       "restore_to_now": {
         "ok": true
       },
       "writes_of_two_minutes_missing": []
+    },
+    "restore_provisioned": {
+      "without_capacity": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED"
+      },
+      "without_index_capacity": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED for index gsi"
+      }
     },
     "settling": {
       "cut-create_again": {
@@ -563,7 +936,7 @@
       "payload_updates_placeholder": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393180"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393246"
       },
       "payload_updates_plus_check": {
         "code": "ValidationException",
@@ -633,6 +1006,39 @@
           1.0
         ]
       ],
+      "tag_character": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: team#1"
+      },
+      "tag_empty_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: "
+      },
+      "tag_empty_value": {
+        "ok": true
+      },
+      "tag_long_key": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Key provided is invalid, Key: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+      },
+      "tag_long_value": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "The Tag Value provided is invalid, Value: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+      },
+      "tag_none": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Atleast one Tag needs to be provided as Input."
+      },
+      "tag_reserved": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Tag Key cannot be prefixed with aws:, Key: aws:team"
+      },
       "ttl_after_created_again": "DISABLED"
     },
     "tables": {
@@ -747,9 +1153,7 @@
         ]
       },
       "reason_index_key_update_then_another": {
-        "code": "IdempotentParameterMismatchException",
-        "error": "IdempotentParameterMismatchError",
-        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+        "ok": true
       },
       "reason_index_key_update_then_the_first": {
         "code": "TransactionCanceledException",

@@ -204,6 +204,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
     {
         return Err(parameter_error("StreamViewType is required when StreamEnabled is true"));
     }
+    check_tags(&input.tags)?;
     if state.tables.contains_key(&input.table_name) {
         return Err(ServiceError::resource_in_use(format!("Table already exists: {}", input.table_name)).into());
     }
@@ -633,8 +634,32 @@ fn table_by_arn<'a>(state: &'a mut State, arn: &str) -> Result<&'a mut Table> {
     })
 }
 
+/// Refuses a tag that DynamoDB does (measured in eu-north-1 on 2026-12-25, `docs/parity`, run 6,
+/// `tag_*`): a key that is empty, over 128 characters or of others than letters, digits, spaces and
+/// `_.:/=+-@`, one with the reserved prefix `aws:`, and a value over 256 characters. An empty value it takes.
+/// The tags a table is created with are held to the same rules, which was not asked.
+fn check_tags(tags: &BTreeMap<String, String>) -> Result<()> {
+    for (key, value) in tags {
+        if key.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:")) {
+            return Err(invalid(format!("Tag Key cannot be prefixed with aws:, Key: {key}")));
+        }
+        let taken = |c: char| c.is_alphanumeric() || c.is_whitespace() || "_.:/=+-@".contains(c);
+        if key.is_empty() || key.chars().count() > 128 || !key.chars().all(taken) {
+            return Err(invalid(format!("The Tag Key provided is invalid, Key: {key}")));
+        }
+        if value.chars().count() > 256 {
+            return Err(invalid(format!("The Tag Value provided is invalid, Value: {value}")));
+        }
+    }
+    Ok(())
+}
+
 /// `TagResource`.
 pub fn tag_resource(state: &mut State, arn: &str, tags: BTreeMap<String, String>) -> Result<()> {
+    if tags.is_empty() {
+        return Err(invalid("Atleast one Tag needs to be provided as Input."));
+    }
+    check_tags(&tags)?;
     let table = table_by_arn(state, arn)?;
     // A refused request adds none of its tags.
     let added = tags.keys().filter(|key| !table.tags.contains_key(*key)).count();
@@ -802,6 +827,22 @@ pub fn list_backups(state: &State, input: &ListBackupsInput) -> Result<ListBacku
     })
 }
 
+/// Refuses to restore as provisioned a table that has no capacity to take over, and none given for it
+/// or for each of its global indexes (measured in eu-north-1 on 2026-12-25, `docs/parity`, run 6,
+/// `restore_provisioned`: an on-demand table; one that was provisioned was not asked).
+fn check_restored_capacity(source: &Table, overrides: &RestoreOverrides) -> Result<()> {
+    const MISSING: &str =
+        "Invalid Request: Must override ProvisionedThroughput if BillingMode is overridden to PROVISIONED";
+    if overrides.billing_mode != Some(BillingMode::Provisioned) {
+        return Ok(());
+    }
+    if overrides.provisioned_throughput.is_none() && source.provisioned_throughput.is_none() {
+        return Err(invalid(MISSING));
+    }
+    let without = source.indexes.iter().find(|index| index.global && index.provisioned_throughput.is_none());
+    without.map_or(Ok(()), |index| Err(invalid(format!("{MISSING} for index {}", index.name))))
+}
+
 fn restore(
     state: &mut State,
     source: Table,
@@ -814,6 +855,7 @@ fn restore(
             ServiceError::new("TableAlreadyExistsException", format!("Table already exists: {target_name}")).into()
         );
     }
+    check_restored_capacity(&source, &overrides)?;
     let mut table = source;
     table.name = target_name.to_owned();
     table.arn = format!("arn:aws:dynamodb:{}:{}:table/{target_name}", state.region, state.account_id);

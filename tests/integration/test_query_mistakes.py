@@ -11,13 +11,17 @@ from __future__ import annotations
 import contextlib
 import functools
 import socket
+from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 
 import dynamoxy
 from dynamoxy import Attr, F, LocalIndex, Model, field, partition_key, sort_key
+from dynamoxy.codecs import DateTimeCodec, UseCodec, resolve_codec
+from dynamoxy.repository import key_schema
+from dynamoxy.schema import schema_of
 from tests.models import Event, User
 
 if TYPE_CHECKING:
@@ -65,6 +69,96 @@ async def test_a_sort_key_condition_on_another_attribute(entries: dynamoxy.Repos
     assert "or query with index=Entry.by_label, whose sort key it is" in str(error)
     assert await entries.query(Entry.account_id.eq("a"), index=Entry.by_label).where(Entry.label == "x").count() == 1
     assert await entries.query(Entry.account_id.eq("a")).filter(Entry.amount > 1).count() == 1
+
+
+class Visit(Model, table="visits"):
+    pk: Attr[str] = partition_key(template="PAGE#{page}")
+    sk: Attr[str] = sort_key(template="VISIT#{day}#{visitor}")
+    page: Attr[str]
+    day: Attr[date]
+    visitor: Attr[str]
+
+
+async def test_a_range_of_a_field_in_a_templated_sort_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Visit)
+    visits = client.model(Visit)
+    for day in (1, 7, 8):
+        await visits.create(Visit(page="home", day=date(2026, 5, day), visitor="ada"))
+    query = visits.query(Visit.page.eq("home"))
+    error = refused(lambda: query.where(Visit.day.between(date(2026, 5, 1), date(2026, 5, 7))))
+    assert "day is a part of the sort key of the table, sk ('VISIT#{day}#{visitor}')" in str(error)
+    assert ".where(sk.between('VISIT#...', 'VISIT#...'))" in str(error)
+    assert [problem.path for problem in error.errors] == ["day"]
+    week = await query.where(Visit.sk.between("VISIT#2026-05-01", "VISIT#2026-05-08")).all()  # as it says
+    assert [visit.day.day for visit in week] == [1, 7]
+    # A field further on is in no order of its own: a filter is all there is.
+    assert "filter on visitor with .filter()" in str(refused(lambda: query.where(Visit.visitor == "ada")))
+
+
+@pytest.mark.parametrize(
+    ("annotation", "template", "in_order"),
+    [
+        (int, "OFFER#{first}", False),  # 'OFFER#10' sorts before 'OFFER#9'
+        (int, "OFFER#{first:08d}", True),
+        (int, "OFFER#{first:8d}", False),
+        (Decimal, "OFFER#{first}", False),
+        (Decimal, "OFFER#{first:08}", False),  # '0001.125' sorts before '000001.5', and that before '00000001'
+        (float, "OFFER#{first:08}", False),
+        (str, "OFFER#{first}", True),
+        (datetime, "OFFER#{first}", True),
+        (datetime, "OFFER#{first:%Y-%m}", True),
+        (datetime, "OFFER#{first:%Y-%m-%dT%H:%M:%SZ}", True),
+        (datetime, "OFFER#{first:%Y%m%d%H%M%S%f}", True),
+        (datetime, "OFFER#{first:%d.%m.%Y}", False),
+        (Annotated[datetime, UseCodec(DateTimeCodec("epoch"))], "OFFER#{first:%Y-%m-%d}", True),
+        (Annotated[datetime, UseCodec(DateTimeCodec("epoch"))], "OFFER#{first}", False),
+    ],
+)
+def test_a_range_of_the_key_is_named_only_where_its_text_is_in_order(
+    annotation: Any, template: str, in_order: bool
+) -> None:
+    class Offer(Model, table="offers"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key(template=template)
+        first: Attr[Any] = field(codec=resolve_codec(annotation))
+
+    keys = key_schema(schema_of(Offer), None)
+    assert keys.leading == (("first", template) if in_order else None)
+
+
+class Shift(Model, table="shifts"):
+    pk: Attr[str] = partition_key(template="SITE#{site}")
+    sk: Attr[str] = sort_key(template="SHIFT#{day}#{person}")
+    site: Attr[str]
+    day: Attr[date]
+    person: Attr[str]
+
+    by_day = LocalIndex(sort_key="day")
+
+
+def test_an_index_on_the_field_is_offered_beside_the_range() -> None:
+    shifts = dynamoxy.testing.memory_client().model(Shift)
+    error = refused(lambda: shifts.query(Shift.site.eq("s")).where(Shift.day == date(2026, 5, 1)))
+    assert ".where(sk.begins_with('SHIFT#...')), or query with index=Shift.by_day, whose sort key it is. " in str(error)
+
+
+def test_a_collection_names_no_range_of_one_models_key() -> None:
+    class Sale(Model, table="shop", entity="Sale"):
+        pk: Attr[str] = partition_key(template="SHOP#{shop}")
+        sk: Attr[str] = sort_key(template="SALE#{day}")
+        shop: Attr[str]
+        day: Attr[date]
+
+    class Bill(Model, table="shop", entity="Bill"):
+        pk: Attr[str] = partition_key(template="SHOP#{shop}")
+        sk: Attr[str] = sort_key(template="BILL#{day}")
+        shop: Attr[str]
+        day: Attr[date]
+
+    query = dynamoxy.testing.memory_client().collection(Sale, Bill).query(Sale.shop.eq("s"))
+    message = str(refused(lambda: query.where(Bill.day >= date(2026, 5, 1))))
+    assert "filter on day with .filter()" in message
+    assert "SALE#" not in message
 
 
 async def test_is_in_in_a_key_condition(entries: dynamoxy.Repository[Entry]) -> None:
