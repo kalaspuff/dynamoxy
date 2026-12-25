@@ -2325,6 +2325,11 @@ class Repository[M]:
         state = self.schema.state(instance)
         return state.stored if state is not None and state.loaded else None
 
+    def _copy_call(self) -> str:
+        """How messages write the copy of an instance (``copy()`` of a pydantic model is pydantic's own)."""
+        method = "model_copy" if hasattr(self.model_class, "model_copy") else "copy"
+        return f"create(instance.{method}(...))"
+
     def _check_key_unchanged(self, stored: dict[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
         """The key of the ``stored`` item, which a write through a loaded instance (whose key is ``item``'s) addresses.
 
@@ -2339,7 +2344,7 @@ class Repository[M]:
         if key is None:
             raise ValueError(
                 f"{self.model_class.__name__}: the key of this instance changed since it was loaded, and DynamoDB "
-                "cannot change keys: write the new item from a copy (create(instance.copy())) and delete the old one"
+                f"cannot change keys: write the new item from a copy ({self._copy_call()}) and delete the old one"
             )
         return key
 
@@ -3386,7 +3391,7 @@ class Repository[M]:
             if spec.name in schema._key_template_fields:
                 raise ValueError(
                     f"{self.model_class.__name__}.{spec.name} is part of the key (a key template uses it) and cannot "
-                    "be updated: write the new item from a copy (create(instance.copy())) and delete the old one"
+                    f"be updated: write the new item from a copy ({self._copy_call()}) and delete the old one"
                 )
             if spec.immutable:
                 if not isinstance(action, FirstSet):

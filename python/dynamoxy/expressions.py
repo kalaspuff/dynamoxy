@@ -331,6 +331,15 @@ class IfNotExists(Operand):
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"if_not_exists({builder.path(self.path)}, {self.default.compile(builder)})"
 
+    # What is added to the attribute's value, or to the default, is checked as ``path + n`` checks it.
+    @override
+    def __add__(self, other: Any) -> Operand:
+        return Arithmetic(self, "+", self.path._value(other))
+
+    @override
+    def __sub__(self, other: Any) -> Operand:
+        return Arithmetic(self, "-", self.path._value(other))
+
 
 class ListAppend(Operand):
     """``list_append(a, b)`` (``SET`` values only)."""
@@ -686,11 +695,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def set_if_not_exists(self, value: _T) -> UpdateAction[_O]: ...
     def set_if_not_exists(self, value: Any) -> UpdateAction:
         """``SET path = if_not_exists(path, value)``: set only when missing."""
-        operand = self._stored(value)
-        if self._stores_nothing(operand):
-            what = "None" if value is None else "an empty set"
-            raise ValueError(f"{self.shown()}.set_if_not_exists() of {what} would store nothing: give a value")
-        return UpdateAction("SET", self, IfNotExists(self, operand))
+        return UpdateAction("SET", self, self._or(value, "set_if_not_exists"))
 
     @overload
     def if_not_exists(self: Path[Decimal, _O] | Path[Decimal | None, _O], default: Decimal | int) -> Operand: ...
@@ -698,7 +703,19 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def if_not_exists(self, default: _T) -> Operand: ...
     def if_not_exists(self, default: Any) -> Operand:
         """``if_not_exists(path, default)`` as a value (``User.n.set(User.n.if_not_exists(0) + 1)``)."""
-        return IfNotExists(self, self._stored(default))
+        return self._or(default, "if_not_exists")
+
+    def _or(self, default: Any, method: str) -> IfNotExists:
+        """``if_not_exists(path, default)``, for ``method``.
+
+        Raises:
+            ValueError: ``default`` is stored as no attribute.
+        """
+        operand = self._stored(default)
+        if self._stores_nothing(operand):
+            what = "None" if default is None else "an empty set"
+            raise ValueError(f"{self.shown()}.{method}() of {what} would store nothing: give a value")
+        return IfNotExists(self, operand)
 
     @overload
     def add(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int) -> UpdateAction[_O]: ...

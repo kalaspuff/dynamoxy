@@ -156,3 +156,35 @@ async def test_conditions_compare_with_what_is_stored(model: Any, client: dynamo
     assert await jobs.scan().filter(counts["a"] == names[0]).count() == 0  # another path: compared as stored
     # An untyped path takes what DynamoDB stores.
     assert await jobs.scan().filter(F("counts")["a"] == "x").count() == 0
+
+
+class Tally(Model, table="tallies"):
+    tally_id: Attr[str] = partition_key()
+    count: Attr[int] = field(default=0)
+    label: Attr[str | None] = field(default=None)
+    tags: Attr[set[str]] = field(default_factory=set)
+
+
+async def test_if_not_exists_as_an_operand_is_held_to_the_field(client: dynamoxy.Client) -> None:
+    await client.create_tables(Tally)
+    tallies = client.model(Tally)
+    await tallies.create(Tally(tally_id="1"))
+    key = Tally.tally_id.eq("1")
+    for refused in (lambda: Tally.count.if_not_exists(0) + 0.5, lambda: Tally.count.if_not_exists(0) - 0.5):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Tally\.count: expected int, got float$"):
+            refused()
+    # As set_if_not_exists(): stored, they would be a NULL, on which later add() and delete() fail.
+    for nothing in (lambda: Tally.label.if_not_exists(None), lambda: Tally.tags.if_not_exists(set())):
+        with pytest.raises(ValueError, match="would store nothing: give a value"):
+            nothing()
+    assert (await tallies.update(key, Tally.count.set(Tally.count.if_not_exists(0) + 2))).count == 2
+    assert (await tallies.update(key, Tally.count.set(Tally.count.if_not_exists(9) - 1))).count == 1
+
+
+async def test_a_changed_key_says_how_to_copy_the_instance(client: dynamoxy.Client) -> None:
+    await client.create_tables(*MODELS)
+    for model, method in ((Job, "copy"), (PydanticJob, "model_copy")):
+        loaded = await client.model(model).create(job(model))
+        loaded.job_id = "2"
+        with pytest.raises(ValueError, match=rf"create\(instance\.{method}\(\.\.\.\)\)"):
+            await loaded.save()
