@@ -1266,7 +1266,8 @@ class Repository[M]:
 
         Reads by key see this model's items only, as queries and scans do: the item of another
         model of the table (``entity=``, such as a settings row under a well-known id among ids
-        from user input), or a guard item of a unique value, is no item of this one. A model
+        from user input), or a guard item of a unique value, is no item of this one (an
+        item without an entity name, or with one that no model has, is, which queries and scans leave out). A model
         without an entity reads the items that no other model of its table claims (by an entity
         name, a ``FieldValue`` or a ``SortKeyPrefix``).
 
@@ -4688,6 +4689,8 @@ class Repository[M]:
 
         Raises:
             ItemNotFoundError: The item does not exist (unless ``upsert``).
+            ItemDecodeError: The item does not decode: as the update left it, or read before it (the message says
+                when the update was applied).
             VersionConflictError: The instance's version is stale.
             ConditionalCheckFailedError: ``condition`` did not hold; or, with ``upsert``, the item of a
                 loaded instance is gone, and the actions do not set all its unique values. Or an action changes a
@@ -4767,9 +4770,9 @@ class Repository[M]:
                 upsert by key leaves a required field without a value (``.errors`` has them all,
                 by the names in ``values``), or the model's rules refuse the changed item.
                 Nothing was written.
-            ItemDecodeError: The model cannot read the item as it is stored, before the patch (only
-                models with rules or hooks of the whole item read it): an error of the data in the
-                table, not of ``values``.
+            ItemDecodeError: The model cannot read the item as it is stored, before the patch (models with rules
+                or hooks of the whole item), or as the patch left it (the message says that it
+                was applied): an error of the data in the table, not of ``values``.
             ConditionalCheckFailedError: ``condition`` did not hold, or other writers kept changing
                 the item while the patch was made.
             ValueError: ``fields`` names something that is not a field.
@@ -6304,7 +6307,8 @@ class Repository[M]:
         safe, also after an unknown outcome or a cancellation: what the first call deleted counts as deleted.
 
         ``before_delete`` and ``after_delete`` hooks run for each instance as for ``delete()``; a ``before_delete`` hook
-        that raises keeps its item, which is reported. The items are not decoded, and ``after_load`` hooks don't run.
+        that raises keeps its item, which is reported. The deleted items are not decoded, and
+        ``after_load`` hooks don't run (but as a query or scan given as ``targets`` reads them).
         An item given twice is deleted once, for the first of its targets.
 
         A model without unique attributes works too: that checks versions, which :meth:`batch_delete` does not, at twice

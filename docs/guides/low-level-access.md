@@ -111,8 +111,8 @@ json_safe = dynamoxy.to_wire(item, base64_binary=True)          # binary as base
 ```
 
 Use these to exchange items with boto3's low-level client, DynamoDB Streams and S3 exports. They
-take any mapping, and refuse what DynamoDB would with `ValidationError`: a typed value that is not
-one (`{"N": 5}`, `{"NULL": false}`, an empty `{"SS": []}`), base64 that is not strict standard
+take any mapping, and refuse with `ValidationError` a typed value that is not
+one (`{"N": 5}`, `{"NULL": false}`, an empty `{"SS": []}`), text that is not standard
 base64, text that is not valid Unicode (a lone surrogate) and numbers out of DynamoDB's range.
 To turn stream records into changes of models, use `dynamoxy.streams.changes()` ([Streams and
 Lambda](streams.md)); one image into a model: `User.from_item(dynamoxy.from_wire(image))`, or

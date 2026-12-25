@@ -10,7 +10,7 @@
 
 ``put()`` runs the ``before_save`` hooks and prepares the item, and a flush writes that: what the application
 changes afterwards is not part of it, and one instance can be put for several items, one after the other. Only
-a later write of the instance itself (``save()``, ``update()``, ``delete()``) replaces what is queued for it.
+a later write of the instance itself (``save()``, ``update()``, ``delete()``) replaces a put that is queued for it.
 
 Batches are not atomic and have no conditions. Requests for the same key are de-duplicated
 (the last one wins). Unprocessed items, and the items of a request that failed with a retryable
@@ -337,7 +337,8 @@ class BatchWriter:
 
         Raises:
             ItemTooLargeError: The item is over DynamoDB's 400 KB limit.
-            ValidationError: The item is invalid. What was queued before stays queued, as after any error here.
+            ValidationError: The item is invalid. What was queued before stays queued.
+            UnprocessedItemsError: The writer was full, and its flush failed (see :meth:`flush`).
             ValueError: The instance was read, or written other than by a batch writer, and its key changed since.
         """
         model = type(item)
