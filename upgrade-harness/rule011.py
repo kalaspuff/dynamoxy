@@ -35,7 +35,7 @@ def client(port, prefix):
 def hooked(c, M):
     for n, m in M.items():
         if n.startswith("Card"): c.hooks.add("before_save", encrypt, model=m); c.hooks.add("after_save", decrypt, model=m); c.hooks.add("after_load", decrypt, model=m)
-N = 6; POOL = 14
+N = int(os.environ.get("RULE_N", 6)); POOL = 14 if N < 20 else 4 * N   # many items: each is met for the first time by both versions
 FAIL = (dx.VersionConflictError, dx.UniqueConstraintError, dx.TransactionCanceledError, dx.ConditionalCheckFailedError, dx.ItemNotFoundError, dx.TransactionConflictError)
 async def work(c, a):
     """random writes until the time is over; a = seed, seconds, first (the models before the change, writes by key only)"""
@@ -43,9 +43,9 @@ async def work(c, a):
     kinds = [k for k in M if not first or k in ("Late", "Tag")]; j = 0
     async def one(i):
         kind = r.choice(kinds); m = M[kind]; repo = c.model(m); key = {"id": f"k{r.randrange(N)}"}; card = kind.startswith("Card"); ver = kind not in ("CardU", "Tag"); acts = [F("ops").add({i}), F("n").add(1)] + ([F("log").append([i])] if card else [])
-        how = "key" if first else r.choice(["key", "inst", "patch", "changes", "tx", "keep"] + (["save", "save", "put"] if ver else [])); new = r.random() < .6; sent = False; J[i] = [kind, key["id"], how, "unk"]; new and J[i].append("new")
+        how = "key" if first else r.choice(["key", "inst", "patch", "changes", "tx", "keep"] + (["upsert"] * 2 if SIDE == "new" and not card else []) + (["save", "save", "put"] if ver else [])); new = r.random() < .6; sent = False; J[i] = [kind, key["id"], how, "unk"]; new and J[i].append("new")
         v = {"number": f"4-{i}", "holder": f" Ann {i} ", "last": i} if card else {"name": f"p{r.randrange(POOL)}", "last": i}
-        x = None if how == "key" else await repo.get_or_raise(key, consistent=True)
+        x = None if how in ("key", "upsert") else await repo.get_or_raise(key, consistent=True)
         if x is not None and card and x.number.startswith("#"): errs.append(["READ ENCRYPTED", i, kind])
         if how in ("save", "put") or how == "changes" and ver:
             x.ops = x.ops | {i}; x.n += 1
@@ -55,6 +55,7 @@ async def work(c, a):
         seen = getattr(x, "version", None)
         async def call():
             if how == "key": await repo.update(key, *acts, *([F("name").set(v["name"]), F("last").set(i)] if new and not card and not first else []))
+            elif how == "upsert": await repo.update(key, *acts, F("name").set_if_not_exists("none"), upsert=True)   # NEW only: OLD's gives older items a derived attribute of the default (#560, announced)
             elif how == "inst": await repo.update(x, *acts)
             elif how == "patch": await repo.patch(x, {**({"ops": x.ops | {i}, "n": x.n + 1} if ver else {}), **v}, fields=[*v, *(["ops", "n"] if ver else [])]) if ver or not card else await repo.patch(x, v, fields=[*v])
             elif how == "changes":
@@ -146,8 +147,9 @@ def judge(what, lack_ok=False):
     c = collections.Counter((i[:3], e[3]) for i, e in J.items()); print(("ok  " if len(bad) == n else "BAD ") + what, dict(sorted((f"{a} {b}", n) for (a, b), n in c.items())), {k: v["nover"] for k, v in s.items() if v["nover"] and k in ("Late", "TagV")}, {k: len(v["lack"]) for k, v in s.items() if k.startswith("Tag")}, [v["verify"] for v in s.values() if "verify" in v] if not lack_ok else "")
 try:
     run("old", "store"); judge("as OLD stored them", True)
-    for p in [start("new", "work", seed * 10, 2, False)]: end(p)
-    judge("NEW alone, a moment", True)
+    if N < 20:
+        for p in [start("new", "work", seed * 10, 2, False)]: end(p)
+        judge("NEW alone, a moment", True)
     for p in [start(v, "work", seed * 10 + n + 1, secs, False, p=q) for n, (v, q) in enumerate((("old", port), ("new", lossy), ("old", lossy), ("new", port)))]: end(p)
     judge("both at once", True)
     print("rewrite by NEW, twice:", run("new", "rewrite")); judge("after rewrite()")

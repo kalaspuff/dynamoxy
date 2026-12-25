@@ -130,6 +130,46 @@ async def _(c):
     c.on("operation.failed", h) if hasattr(c, "on") else c.hooks.on("operation.failed", h)
     with contextlib.suppress(Exception): await c.model(User).update({"id": "none"}, User.logins.add(1))
     await asyncio.sleep(.2); return n[0]
+class PlainPage(Model, table="pages"):
+    id: Attr[str] = partition_key(); title: Attr[str] = field(default="t"); views: Attr[int] = field(default=0); title_key: Attr[str] = field(template="TITLE#{title}")
+@claim("an instance whose item has no version yet: update, patch, delete, delete_many, tx are refused after another writer's save (#559)")
+async def _(c):
+    r = c.model(VUser); out = []
+    for i, f in enumerate((lambda a: r.update(a, F("logins").add(1)), lambda a: r.patch(a, {"name": "x"}, fields=["name"]), lambda a: r.delete(a), lambda a: r.delete_many([a]), "tx")):
+        await r.table.put({"id": f"o{i}", "name": "old"}); a, b = await r.get({"id": f"o{i}"}), await r.get({"id": f"o{i}"}); b.logins = 5; await r.save(b)
+        try:
+            if f == "tx":
+                async with c.transaction() as t: t.update(a, F("logins").add(1))
+            else: await f(a)
+            out.append("went through")
+        except dx.DynamoxyError as e: out.append(type(e).__name__)
+    return out
+@claim("update of an instance without a version whose item is gone: ItemNotFoundError")
+async def _(c): r = c.model(VUser); await r.table.put({"id": "o"}); a = await r.get({"id": "o"}); await r.delete({"id": "o"}); return await r.update(a, F("logins").add(1))
+@claim("an upsert of an older item: no wrong title_key; TITLE#Old")
+async def _(c):
+    from dynamoxy.testing import create_tables
+    create_tables(c, PlainPage); r = c.model(PlainPage); await r.table.put({"id": "1", "title": "Old"}); await r.update(K, PlainPage.views.add(1), upsert=True); x = (await r.table.get(K)).get("title_key"); await r.rewrite(lambda y: y); return x, (await r.table.get(K)).get("title_key")
+@claim("pydantic: a path into a field and append() are checked, and nothing is stored (#568, #573)")
+async def _(c):
+    from pydantic import Field, BeforeValidator
+    from dynamoxy import PydanticModel, PartitionKey, attr
+    from dynamoxy.testing import create_tables
+    class Player(PydanticModel, table="players"):
+        id: Annotated[str, PartitionKey()]; scores: list[Annotated[int, Field(ge=0)]] = [1]; limits: dict[str, Annotated[int, Field(ge=0)]] = {"a": 1}; tags: list[Annotated[str, BeforeValidator(str.strip)]] = ["t"]
+    create_tables(c, Player); r = c.model(Player); await r.create(Player(id="1")); out = []
+    for a in (lambda: attr(Player.scores)[0].set(-1), lambda: attr(Player.scores).append([-1]), lambda: F("scores").append([-1]), lambda: F("limits", "a").set(-1), lambda: attr(Player.tags).append([" x "])):
+        try: await r.update(K, a()); out.append("ok")
+        except dx.DynamoxyError as e: out.append(type(e).__name__)
+    i = await r.table.get(K); return out, i["scores"], i["limits"], i["tags"]
+@claim("an update by key reads nothing for a template of the key's fields and what it sets: 1 request (#546)")
+async def _(c):
+    class Ord2(Model, table="ords"):
+        tenant: Attr[str] = partition_key(); oid: Attr[str] = sort_key(); status: Attr[str] = field(default="new"); by: Attr[str] = field(template="{tenant}#{status}")
+    from dynamoxy.testing import create_tables
+    create_tables(c, Ord2); r = c.model(Ord2); await r.create(Ord2(tenant="t", oid="1")); n = []
+    async def mw(q, nx): n.append(q.operation); return await nx(q)
+    c.use(mw); await r.update({"tenant": "t", "oid": "1"}, Ord2.status.set("paid")); m = list(n); return m, (await r.get({"tenant": "t", "oid": "1"})).by
 async def main():
     for text, f in C:
         async with memory_client(tables=(User, VUser, Slug, Mail, Order, Line)) as c:

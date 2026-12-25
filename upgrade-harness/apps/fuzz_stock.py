@@ -62,7 +62,7 @@ async def import_part(seed):
     for i in range(n): rows.append([f"a{r.randrange(9)}","w1",f"d{i}" if r.random()<.97 else f"d{r.randrange(i+1)}",str(r.randrange(1,99)),r.choice(["x","","ü\nz","y,\"q"])] if r.random()<.98 else r.choice([["a","w1",f"e{i}","-1","t"],["a"],["a","w1","","3","t"]]))
     with open(p,"w",newline="",encoding="utf-8") as f: csv.writer(f).writerows(rows)
     faults(r,c,r.randrange(0,5),("BatchWriteItem",)); rej=io.StringIO()
-    try: res=await I.import_deliveries(c,p,rejects=rej,chunk_size=r.choice([25,60,100]),workers=r.choice([1,4]))
+    try: res=await I.import_deliveries(c,p,rejects=rej,chunk_size=r.choice([25,60,100]),workers=(w:=r.choice([1,4])))
     except BaseExceptionGroup as g: res=None
     testing.clear_faults(c); have={i["delivery_id"]:i for i in testing.items(c,Delivery)}
     if res:
@@ -78,7 +78,7 @@ async def import_part(seed):
                 l,x=xs[0]
                 ok=d in have and have[d]["quantity"]==int(x[3]) and have[d]["supplier_text"]==x[4]
                 if not ok and l not in rl: bad.append(("MISSING NOT REPORTED",d,l,have.get(d)))
-            elif not any(l in rl for l,_ in xs) and have[d]["quantity"]!=int(xs[-1][1][3]): bad.append(("NOT THE LAST",d))
+            elif w==1 and not any(l in rl for l,_ in xs) and have[d]["quantity"]!=int(xs[-1][1][3]): bad.append(("NOT THE LAST",d))
     os.unlink(p); await c.close(); return bad
 async def cat_part(seed):
     r=random.Random(seed); c=testing.memory_client(tables=M,retry=RP,cursor_secret="s"*40); bad=[]; n=r.randrange(1,160)

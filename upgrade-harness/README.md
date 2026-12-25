@@ -20,3 +20,6 @@ for ADR 0066 and other announced changes, or as test_scripts.py needs the reposi
 Known limits, the same in both versions: a cut update() without a version() counts twice when it is made again after another writer wrote the item; processes
 whose model lacks a version() that others have declared change items unseen (their updates can be lost to a save()).
 shared: shared_soak.py and orders/ (orders.py of session 1358) look for writes that tasks sharing an instance lose or repeat.
+On f5cab5b: claims011b.py, claims011c.py and claims011_3 to 6.py (more statements of the changelog; _3 runs the notes' check of templates and their move of items), nested011.py (random valid updates inside pydantic models: both versions must store the
+same), bugs011.py (the bugs that 0.11.0 ships with, each on both versions; copy it for the next release and expect fewer), and rule011.py with upserts and RULE_N items that nobody wrote before.
+suites: 172 tests of 0.10.0 fail, all announced. fuzz_stock judges the last line of a repeated id with one worker only.

@@ -17,6 +17,8 @@ upgrade) # 4 min: stored data, tokens, cursors, streams and pickles both ways; r
   ($P $H/part1.py 4591 > p1.log 2>&1; $P $H/sealed.py 4591 > sealed.log 2>&1) & ($P $H/part2.py 4592 > p2.log 2>&1; $P $H/part2b.py 4592 > p2b.log 2>&1) & wait
   echo "part1, lines with a difference: $(grep -cE "differences: [1-9]" p1.log) (0; sealed cursors, and pickles of new in old, fail as announced), without: $(grep -cE "differences: 0" p1.log)"; grep -h "DIFF\|Traceback\|Error" p1.log p2.log p2b.log sealed.log | grep -v "sep" | head; tail -n 4 p2.log p2b.log sealed.log
   for s in 1 2; do $P $H/rule011.py 459$s $RANDOM 7 > rule$s.log 2>&1 & done; wait; tail -qn 2 rule1.log rule2.log | cut -c1-300   # hooks that encrypt, a late version(), late templates, both versions at once, then a rollback: BAD 0
+  for s in 1 2; do RULE_N=80 $P $H/rule011.py 459$s $RANDOM 7 > rule8$s.log 2>&1 & done; wait; tail -qn 2 rule81.log rule82.log | cut -c1-300   # the same with 80 items, which both versions meet for the first time: BAD 0
+  for s in 1 2 3 4; do $P $H/nested011.py compare $RANDOM 1500 & done; wait   # nested updates of pydantic models: what differs must be announced (#573)
   export RUN=$RANDOM; $P $H/stamps.py store 4591 >/dev/null 2>&1; new/bin/python $H/stamps.py check 4591 | cut -c1-200   # 0.10.0: "kept" all True; "removed" False, as another codec is another key
   $P $H/lackdef.py 4591 $RANDOM | grep "^BAD\|^lost" | cut -c1-300   # items without a default of a template (#526): BAD 0
   for v in old new; do $v/bin/python $H/claims011.py > claims-$v.txt 2>&1; done; echo "claims011: compare claims-old.txt and claims-new.txt by eye"
@@ -42,6 +44,9 @@ long) # 25 min (the differential test fails about once in 60,000 examples, see t
     xargs -P3 -I{} bash -c 'echo "{}: $(python -m pytest -q --timeout=0 -p no:logging -p no:cacheprovider {} 2>&1 | tail -1)"' ;;
 hostile) # 7 min: a proxy that breaks connections; histories and journals of cut calls; memory must stay level
   clone /tmp/long; cd /tmp/long; PYTHONPATH=/tmp/long/python HYPOTHESIS_PROFILE=long DYNAMOXY_HOSTILE_SECONDS=300 python -m pytest -q --timeout=0 -p no:logging --show-capture=no -p no:cacheprovider tests/integration/test_hostile_network.py -k "leave_nothing_behind or histories" 2>&1 | tail -4 ;;
+sequences) # 10 min: long drawn sequences of calls with new seeds (#570: HookedSheet-never loaded may fail), and nested updates of random pydantic models
+  clone /tmp/seqrun; cd /tmp/seqrun; export PYTHONPATH=/tmp/seqrun/python HYPOTHESIS_PROFILE=long
+  for s in 1 2 3; do (export DYNAMOXY_TEST_SEED=$RANDOM; echo "seed $DYNAMOXY_TEST_SEED: $(timeout 1500 python -m pytest -q --timeout=0 -p no:cacheprovider -p no:logging tests/integration/test_every_sequence.py -k long_sequence tests/integration/test_element_rules.py 2>&1 | grep "^FAILED\|passed\|failed" | cut -c1-300)") & done; wait ;;
 shared) # 10 min: tasks that share instances (ADR 0066): random rounds, then every order of requests, answers and cuts of short scripts
   clone /tmp/soak; R=$RANDOM; for p in 1 2 3 4; do python $H/shared_soak.py /tmp/soak $p${R}0000 ${SOAK:-300} & done; wait
   for a in "--cuts 0" "--cuts 1" "--cuts 2" "--cuts 0 --three"; do for p in 0 1 2; do PYTHONPATH=/tmp/soak/python python $H/orders/orders.py $p 3 $a --seconds 60 2>&1 | tail -n 1 | sed "s/^/$a: /" & done; wait; done ;;
