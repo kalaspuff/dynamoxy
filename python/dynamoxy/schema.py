@@ -849,8 +849,9 @@ def _unpickled_state(form: int, *values: Any) -> ModelState:
             f"this instance was pickled by a later version of dynamoxy (form {form}, and this version reads "
             f"{_PICKLED}): update dynamoxy here, or read the item again"
         )
-    stored, partial, given, unread, astray = values
-    return ModelState(stored, None, partial, given=given, unread=unread, astray=frozenset(astray))
+    stored, partial, given, unread, astray, read = values
+    forgotten = (None, given[0], frozenset(read)) if read is not None and given is not None else None
+    return ModelState(stored, None, partial, given=given, unread=unread, astray=frozenset(astray), forgotten=forgotten)
 
 
 @dataclass(slots=True)
@@ -993,7 +994,8 @@ class ModelState:
         # Without a stored item, `given` names the last one (`last`).
         last, gave = self.last, self.gave()
         given = (last, gave) if last is not None and (gave or self.stored is None) else None
-        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray))
+        read = sorted(self.read) if self.stored is None and self.read is not None else None
+        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray), read)
 
 
 class ModelAdapter(Protocol):
@@ -2338,11 +2340,15 @@ class ModelSchema:
 
     def differs(self, name: str, value: Any, other: Any) -> bool:
         """Whether a value of the field ``name`` is another one than ``other``, which the instance held before."""
-        return _differs(value, other) and not self._stores_alike(name, value, other)
+        if _differs(value, other):
+            return not self._stores_alike(name, value, other)
+        return name in self._document_names and self._stores_apart(name, value, other)
 
     def _is_same(self, name: str, value: Any, other: Any) -> bool:
         """Whether a value of the field ``name`` is ``other``, and of its type."""
-        return _is_same(value, other) or self._stores_alike(name, value, other)
+        if not _is_same(value, other):
+            return self._stores_alike(name, value, other)
+        return name not in self._document_names or not self._stores_apart(name, value, other)
 
     def _stores_alike(self, name: str, value: Any, other: Any) -> bool:
         """Whether two values that Python says differ are stored as one: of a type without ``__eq__``, each copy is."""
@@ -2352,6 +2358,24 @@ class ModelSchema:
         try:
             return _is_stored(encode(value), encode(other), untyped=True)
         except Exception:  # noqa: BLE001 - codecs raise anything: no value that is stored
+            return False
+
+    @functools.cached_property
+    def _document_names(self) -> frozenset[str]:
+        """The fields that hold documents, whose class may leave members out of its ``__eq__`` (one of the id alone)."""
+        return frozenset(spec.name for spec in self._documents)
+
+    def _stores_apart(self, name: str, value: Any, other: Any) -> bool:
+        """Whether two values that Python says are equal are stored as two. Not by a codec that never repeats itself."""
+        encode = self._changeable_encoders.get(name)
+        if encode is None or value is other:
+            return False
+        try:
+            encoded = encode(value)
+            return not _is_stored(encoded, encode(other), untyped=True) and _is_stored(
+                encoded, encode(value), untyped=True
+            )
+        except Exception:  # noqa: BLE001 - codecs raise anything: Python's answer stands
             return False
 
     def _read(self, name: str, attribute: str, item: Mapping[str, Any]) -> Any:

@@ -410,6 +410,15 @@ async def test_tasks_that_share_instances_on_the_emulator(emulator_endpoint: str
             assert not result.violations, f"seed {seed} of {model.__name__}: {result.violations[:3]}"
 
 
+async def test_an_instance_that_holds_its_own_earlier_write_is_written_again() -> None:
+    """A transaction, a save() and an update() were cut, and the first was made again: every later write was refused."""
+    async with (
+        testing.memory_client(tables=SHEETS, retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as direct,
+    ):
+        assert not (await run_journals(client, direct, seed="847998244", steps=40, rate=0.25)).violations
+
+
 # ---- outages --------------------------------------------------------------------------------
 
 

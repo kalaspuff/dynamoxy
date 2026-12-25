@@ -465,3 +465,75 @@ async def test_an_update_that_was_sent_again_is_no_other_writers() -> None:
         now = await drafts.get_or_raise(Draft.draft_id.eq("1"), consistent=True)
         assert (now.note, now.tags) == ("updated", ["mine"])
         assert next(fates, None) is None
+
+
+class Reading(Model, table="changes-readings"):
+    """Its patches save the whole item, as it has a validator."""
+
+    reading_id: Attr[str] = partition_key()
+    value: Attr[int] = field(default=0)
+    note: Attr[str] = field(default="")
+    version: Attr[str] = dynamoxy.version()
+
+    @dynamoxy.validator
+    def check(self) -> None:
+        assert self.value >= 0
+
+
+async def test_a_patch_answered_after_a_later_put_does_not_take_the_instance_back(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    reading = await readings.put(Reading(reading_id="r1"))
+    in_hook, go_on = asyncio.Event(), asyncio.Event()
+
+    async def after_save(_reading: Reading, _context: object) -> None:
+        if not in_hook.is_set():
+            in_hook.set()
+            await go_on.wait()
+
+    client.hook("after_save", Reading)(after_save)
+    patch = asyncio.create_task(readings.patch(reading, {"note": "patch"}, fields=[Reading.note]))
+    await in_hook.wait()
+    reading.value, reading.note = 7, "put"
+    await readings.put(reading)
+    go_on.set()
+    await patch
+    assert (reading.value, reading.note) == (7, "put")
+    await readings.put(reading)
+    stored = await readings.get_or_raise(Reading.reading_id.eq("r1"), consistent=True)
+    assert (stored.value, stored.note) == (7, "put")
+
+
+class Line(dynamoxy.Document):
+    """Equal to any line with its number."""
+
+    number: Attr[int]
+    quantity: Attr[int] = field(default=0)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Line) and other.number == self.number
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Basket(Model, table="changes-baskets"):
+    basket_id: Attr[str] = partition_key()
+    note: Attr[str] = field(default="")
+    lines: Attr[list[Line]] = field(default_factory=list)
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+async def test_a_change_that_the_eq_of_a_document_leaves_out_is_kept(client: dynamoxy.Client, in_place: bool) -> None:
+    await client.create_tables(Basket)
+    baskets, key = client.model(Basket), Basket.basket_id.eq("b1")
+    await baskets.put(Basket(basket_id="b1", lines=[Line(number=1, quantity=1)]))
+    basket = await baskets.get_or_raise(key, consistent=True)
+    if in_place:
+        basket.lines[0].quantity = 7
+    else:
+        basket.lines = [Line(number=1, quantity=7)]
+    await baskets.update(basket, Basket.note.set("x"))
+    assert basket.lines[0].quantity == 7
+    await baskets.save(basket)
+    stored = await baskets.get_or_raise(key, consistent=True)
+    assert (stored.note, stored.lines[0].quantity) == ("x", 7)

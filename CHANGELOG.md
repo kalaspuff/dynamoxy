@@ -95,7 +95,7 @@ under the old ones, which only scans return. Stop the writers while you move the
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
   `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
   holds after a write is one rule now, in place of one for each case.
-- With a `version()`, an `update()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
+- With a `version()`, an `update()` or `patch()` that was answered after a later `put()` of the same instance took the instance back to its older item, and the next `put()` stored that over the
   answered one. So did the older of two `put()` calls. The instance keeps the newer item now, and one that was deleted meanwhile stays deleted. One case is
   left: a `save()` or `put()` that was cut and is made again can still take the instance back, when another task's `update()` was answered while it was made again.
 - With a `version()`, an update with a repeated `token=` could leave its instance with values and a version that no stored item ever had together, when the

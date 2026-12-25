@@ -86,3 +86,18 @@ def test_no_earlier_version_takes_a_pickle_for_one_of_its_own() -> None:
     """0.10.0 called the class with the values in its own order, and has no function of this name."""
     function, _ = schemas.ModelState().__reduce__()
     assert (function.__module__, function.__name__) == ("dynamoxy.schema", "_unpickled_state")
+
+
+@pytest.mark.parametrize("model", list(TABLES))
+async def test_a_pickled_projection_knows_which_fields_it_never_read(client: dynamoxy.Client, model: Any) -> None:
+    """What was assigned to one of those was refused after an update, as if another writer had changed it."""
+    docs = await setup(client, model)
+    key = model.doc_id.eq("d1")
+    projected = (await docs.query(key).project(model.doc_id, model.visits, as_model=True).all())[0]
+    projected = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(projected))))
+    projected.title = "mine"
+    await docs.update(projected, model.visits.add(1))
+    assert projected.title == "mine"
+    await docs.save(projected)
+    now = await docs.get_or_raise(key, consistent=True)
+    assert (now.title, now.visits) == ("mine", 2)

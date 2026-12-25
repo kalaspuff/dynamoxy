@@ -97,6 +97,9 @@ STEPS += ["with token~", "in transaction~"]
 CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
 #: Puts of which some arrive and some do not, around a value that is assigned and set back.
 PUTS = ("assign", "set back", "put!", "put-", "set!")
+#: With "*" the write is applied and the instance holds its item, and then the ``after_*`` hook is cut.
+HOOKS = (*ASSIGNMENTS, "again", "save+", "put+", "add+")
+HOOKS += tuple(f"{kind}*" for kind in ("set", "patch", "add", "append", "with token", "in transaction", "save", "put"))
 #: Longer ones that lost a value once, or that the model of the item had wrong.
 LOST = """\
 set!, put!, assign, put-, set back
@@ -132,6 +135,10 @@ class Cut:
         if cuts and self.end == "!":
             raise asyncio.CancelledError
         return response
+
+    def hook(self, _instance: Any, _context: Any) -> None:
+        if self.end == "*":
+            raise asyncio.CancelledError
 
 
 class Sequence:
@@ -269,7 +276,7 @@ class Sequence:
             await self.call(kind, value)
             answered = True
         except asyncio.CancelledError:
-            answered = False
+            answered = end == "*"  # as far as the instance goes
         except (dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError) as error:
             refusal = str(error)
             self.refused += 1
@@ -291,7 +298,7 @@ class Sequence:
         assert end == "-" or not self.is_mixed(kind), (
             f"{step} was made: the item holds one of two changes, the instance the other"
         )
-        if answered:
+        if answered and end != "*":
             self.last = None
         if kind != "refresh" and (answered or end in "!~"):
             await self.applied(kind, value)
@@ -318,7 +325,7 @@ class Sequence:
             self.assigned = {}
         elif not self.seen:
             self.assigned = self.changed_address(kind)
-        self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
+        self.mixed, self.seen, self.told, self.unknown = set(), True, True, end == "*"
         assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {step}"
 
     async def again(self, kind: str, value: int) -> None:
@@ -376,7 +383,9 @@ class Sequence:
         self.item, self.assigned, self.seen = now, {}, True
 
 
-async def check(model: Any, start: str, sequences: Iterable[tuple[str, ...]]) -> collections.Counter[bool]:
+async def check(
+    model: Any, start: str, sequences: Iterable[tuple[str, ...]], *, hooks: bool = False
+) -> collections.Counter[bool]:
     """Plays each of the ``sequences``: how many had a refused call, and how many had none."""
     failed: dict[str, str] = {}
     outcomes: collections.Counter[bool] = collections.Counter()
@@ -386,6 +395,9 @@ async def check(model: Any, start: str, sequences: Iterable[tuple[str, ...]]) ->
         testing.memory_client(store=client.store) as other,
     ):
         client.use(cut)
+        if hooks:
+            client.hook("after_update", model)(cut.hook)
+            client.hook("after_save", model)(cut.hook)
         for steps in sequences:
             sequence = Sequence(client, other, cut, model)
             await sequence.begin(start)
@@ -421,6 +433,14 @@ async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model
     await check(model, start, itertools.product(CUTS, repeat=LENGTH + 2))
     await check(model, start, itertools.product(PUTS, repeat=LENGTH + 2))
     await check(model, start, [tuple(steps.split(", ")) for steps in LOST.splitlines()])
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_sequence_of_calls_whose_hook_is_cut_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    """A deadline ends an ``after_*`` hook: the instance holds the item, and what is assigned then is a change."""
+    await check(model, start, itertools.product(HOOKS, repeat=LENGTH + 1), hooks=True)
 
 
 @pytest.mark.timeout(0 if "DYNAMOXY_SEQUENCES" in os.environ else 600 if LENGTH > 2 else 120)

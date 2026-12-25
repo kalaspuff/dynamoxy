@@ -336,6 +336,23 @@ class _Basis:
                 settled += (one for one in basis.settled if not any(one is known for known in settled))
         return self if len(settled) == len(self.settled) else self.on(tuple(settled))
 
+    def chain(self) -> list[_Basis]:
+        """This one and all that it was made on, one on another: :attr:`settled` names none that a put was made on."""
+        chain: list[_Basis] = [self]
+        for one in chain:  # which grows
+            chain += (basis for basis in one.settled if not any(basis is known for known in chain))
+        return chain
+
+    def taken(self) -> None:
+        """The instance holds its item, and only its hook was cut: a change is what differs from that item since.
+
+        Not from what the instance held before, which the application may assign again. Nor does what this write was
+        made on count any more, as its item holds that.
+        """
+        self.settled = ()
+        if self.values is not None:
+            self.values = {}
+
     def keep(self) -> None:
         """Copies :attr:`values`, as the write stays pending: a value that changes in place from now on is a change."""
         if self.values is not None:
@@ -1264,9 +1281,7 @@ class Repository[M]:
         if field is None or state is None or not basis.checked:
             return False
         version = item.get(field.attribute)
-        chain = [basis, *basis.settled]
-        for one in basis.settled:  # which name none that a put was made on
-            chain += one.settled
+        chain = basis.chain()
         base = (basis.base or {}).get(field.attribute)
         if not _same_version(version, basis.left):
             return False
@@ -2759,7 +2774,7 @@ class Repository[M]:
             return
         held = (state.last or {}).get(version.attribute)
         its_own = held in ((basis.base or {}).get(version.attribute), item.get(version.attribute))
-        if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.settled)):
+        if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.chain()[1:])):
             raise self._version_conflict(self._write_key(instance), held, item)
 
     def _view(
@@ -2993,6 +3008,8 @@ class Repository[M]:
             raise  # the hook's: the caller knows that the write was made
         except BaseException:  # cut: it is made again
             earlier.told = False
+            if earlier.basis is not None:
+                earlier.basis.taken()
             state.pending = _and_pending(state.pending or (), earlier)
             raise
 
@@ -3135,7 +3152,9 @@ class Repository[M]:
                 return
         if (basis := write.basis) is not None:
             first = next((one.basis for one in state.pending or () if one is not write and one.is_same(write)), None)
-            if basis.stores is not None and first is not None and first.reads is basis.reads:
+            if (state.last or {}).get(WRITE_ID_ATTRIBUTE) == write.write_id is not None:
+                basis.taken()
+            elif basis.stores is not None and first is not None and first.reads is basis.reads:
                 basis.values = first.values  # what was assigned since the first attempt with its token is a change
             else:
                 basis.keep()
@@ -4337,8 +4356,10 @@ class Repository[M]:
         """
         basis = basis.on(self._bases(found))
         left = left if left is not None else edit.left
-        stores = basis.stores or {}
+        stores, version = basis.stores or {}, self.schema.version_field
         if left is not None:
+            if version is not None:
+                basis.left = left.get(version.attribute)
             changed = [name for name in left.keys() | edit.item.keys() if not _same_stored(left, edit.item, name)]
             basis.stores = stores = {**stores, **dict.fromkeys(changed, True)}
             basis.actions = [
