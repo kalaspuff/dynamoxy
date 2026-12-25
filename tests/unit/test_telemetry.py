@@ -147,6 +147,21 @@ async def test_partiql_writes_record_no_returned_rows(otel: Telemetry) -> None:
     ], "the SELECT only"
 
 
+async def test_batches_and_transactions_of_selects_record_their_rows(otel: Telemetry) -> None:
+    await otel.client.execute("INSERT INTO events VALUE {'stream': 's', 'seq': 1, 'kind': 'k'}")
+    selects = [("SELECT * FROM events WHERE stream = ? AND seq = ?", ["s", seq]) for seq in (1, 2)]
+    with dynamoxy.collect() as usage:
+        await otel.client.batch_execute(selects)
+        await otel.client.execute_transaction(selects)
+        await otel.client.batch_execute([("UPDATE events SET kind = 'x' WHERE stream = ? AND seq = ?", ["s", 1])])
+    assert [record.items for record in usage.records] == [1, 1, 0]
+    rows = otel.points("db.client.response.returned_rows")
+    assert sorted((point.attributes["db.operation.name"], point.count, point.sum) for point in rows) == [
+        ("BatchExecuteStatement", 1, 1),
+        ("ExecuteTransaction", 1, 1),
+    ], "the reads only"
+
+
 async def test_metrics_without_traces_record_the_same_rows() -> None:
     reader = InMemoryMetricReader()
     meter_provider = MeterProvider(metric_readers=[reader])

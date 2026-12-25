@@ -63,6 +63,7 @@ from dynamoxy.codecs import (
     _is_any,
     _optional,
     chosen_codecs,
+    map_member,
     resolve_codec,
 )
 from dynamoxy.constraints import GUARD_PREFIX
@@ -2599,8 +2600,8 @@ class ModelSchema:
                 raw = item[attribute]
                 try:
                     values[spec.name] = spec.codec.decode(raw)
-                except _DECODE_ERRORS:
-                    errors.append(_undecodable(spec, raw))
+                except (*_DECODE_ERRORS, ItemDecodeError):
+                    errors.extend(_decode_problems(spec.codec, raw, spec.name))
                 continue
             value = spec.empty()
             if value is MISSING:
@@ -2697,6 +2698,7 @@ class ModelSchema:
         """
         values: dict[str, Any] = {}
         errors: list[FieldError] = []
+        undecoded: set[str] = set()
         decoders = self._decoders
         for attribute, raw in item.items():
             entry = decoders.get(attribute)
@@ -2708,10 +2710,10 @@ class ModelSchema:
                 continue
             try:
                 values[name] = decode(raw)
-            except _DECODE_ERRORS:
-                errors.append(_undecodable(self.fields[name], raw))
+            except (*_DECODE_ERRORS, ItemDecodeError):
+                undecoded.add(name)
+                errors.extend(_decode_problems(self.fields[name].codec, raw, name))
         if len(values) < len(self.fields):
-            undecoded = {problem.path for problem in errors}
             missing_from_key = any(spec.from_key and name not in values for name, spec in self.fields.items())
             from_key = self._key_part(item, errors) if missing_from_key else {}
             for name, spec in self.fields.items():
@@ -3395,9 +3397,36 @@ _DECODE_ERRORS = (ValueError, TypeError, ArithmeticError, ValidationError)
 
 
 def _undecodable(spec: FieldSpec, raw: Any) -> FieldError:
+    return _undecodable_at(spec.name, spec.codec, raw)
+
+
+def _undecodable_at(path: str, codec: Any, raw: Any) -> FieldError:
     # Not the codec error's text, which may quote the value (int("x"), Enum("x")): values may be
     # personal data, and messages end up in logs.
-    return FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {spec.codec.describe()}", raw)
+    return FieldError(path, f"cannot decode a stored {type(raw).__name__} as {codec.describe()}", raw)
+
+
+def _decode_problems(codec: Any, raw: Any, path: str) -> list[FieldError]:
+    """What is wrong with a stored value that ``codec`` does not decode, inside nested documents too.
+
+    With the path of each problem: ``address.zip``, ``lines[2].quantity`` (a map's member by its position).
+    """
+    inner: Any = codec.inner if isinstance(codec, OptionalCodec) else codec
+    try:
+        codec.decode(raw)
+    except ItemDecodeError as error:
+        members: Iterable[tuple[str, Any]] = ()
+        if isinstance(inner, ListCodec):
+            members = ((f"{path}[{index}]", member) for index, member in enumerate(raw))
+        elif isinstance(inner, DictCodec):
+            members = ((f"{path}{map_member(position)}", raw[key]) for position, key in enumerate(raw))
+        elif error.errors:
+            return [FieldError(f"{path}.{problem.path}", problem.message, problem.value) for problem in error.errors]
+        problems = [problem for at, member in members for problem in _decode_problems(inner.inner, member, at)]
+        return problems or [FieldError(path, _inside(error), raw)]
+    except _DECODE_ERRORS:
+        return [_undecodable_at(path, codec, raw)]
+    return []
 
 
 def _compile_decoder(
@@ -3430,7 +3459,7 @@ def _compile_decoder(
     ``parse_key`` reads the ``from_key`` fields from the item's key: once, and only for a model that has
     such fields, whose code alone calls it.
     """
-    namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": _DECODE_ERRORS}
+    namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": (*_DECODE_ERRORS, ItemDecodeError)}
     template: dict[str, Any] = {}
     lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
     fields = tuple(fields)
