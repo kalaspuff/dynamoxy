@@ -92,6 +92,15 @@ STEPS += ["with token~", "in transaction~"]
 
 #: Those of cut calls in a row, for longer sequences.
 CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
+#: Puts of which some arrive and some do not, around a value that is assigned and set back.
+PUTS = ("assign", "set back", "put!", "put-", "set!")
+#: Longer ones that lost a value once.
+LOST = """\
+set!, put!, assign, put-, set back
+set!, change in place, put!, assign, put-, put-, set back
+set!, save!, assign, put-, change in place, set back, set back in place, put!
+change in place, set!, with token~, save!, assign, put-, set back
+save!, set!, save!, assign, in transaction~, put-, set back, put-"""
 
 
 class Cut:
@@ -404,6 +413,8 @@ async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start:
 @EACH_MODEL
 async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model: Any, start: str) -> None:
     await check(model, start, itertools.product(CUTS, repeat=LENGTH + 2))
+    await check(model, start, itertools.product(PUTS, repeat=LENGTH + 2))
+    await check(model, start, [tuple(steps.split(", ")) for steps in LOST.splitlines()])
 
 
 @pytest.mark.timeout(600 if LENGTH > 2 else 120)

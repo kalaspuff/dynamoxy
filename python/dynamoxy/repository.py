@@ -2522,6 +2522,7 @@ class Repository[M]:
     def _is_stored_by(self, write: _WritePlan, earlier: _WritePlan, condition: Condition | None) -> bool:
         """Whether an ``earlier`` put, found stored, is what the call of ``write`` asks for: its values and condition.
 
+        Not when a value that the item lacks was assigned since another cut write that held a different one.
         A ``create()`` asks for its values only: its first attempt may have been refused for another reason.
         """
         basis, call = earlier.basis, write.basis
@@ -2530,10 +2531,14 @@ class Repository[M]:
         if write.mode != "create" and not self._same_update(earlier.call, ((), condition, False)):
             return False
         ours, theirs, then = call.item or {}, basis.item or {}, basis.values or {}
+        lacks = [(name, key) for name, key, *_ in self.schema._changeable if not _same_stored(ours, theirs, key)]
+        if not lacks:
+            return True
+        # It was made on another write's item, with the same values.
+        reassigned = self._reassigned(write.owner)
         return all(
-            _same_stored(ours, theirs, attribute)  # or it was made on another write's item, with the same values
-            or (name in then and _same_stored(ours, self._encoded(name, then[name]), attribute))
-            for name, attribute, *_ in self.schema._changeable
+            name in then and name not in reassigned and _same_stored(ours, self._encoded(name, then[name]), key)
+            for name, key in lacks
         )
 
     def _encoded(self, name: str, value: Any) -> dict[str, Any]:
