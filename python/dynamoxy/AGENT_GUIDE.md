@@ -211,7 +211,7 @@ annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime] = ttl(default_factory=lambda values: ...)` when every item must:
 `None` is then refused, and a stored item without the attribute reads the default. DynamoDB
 deletes expired items within days, and reads return them until then: filter on the attribute
-(`.filter(Session.expires_at > now)`, or check it after `get()`) where an expired item must not
+(`.filter((Session.expires_at > now) | Session.expires_at.not_exists())`, or check it after `get()`) where an expired item must not
 count, such as an idempotency record.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
