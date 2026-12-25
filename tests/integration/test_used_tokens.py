@@ -151,6 +151,73 @@ async def test_a_versioned_write_is_made_again_with_its_token_after_a_conflict(
     assert (await Sheet.get_or_raise(store, Sheet.sheet_id.eq("s1"))).hits == 1
 
 
+async def first_version(store: dynamoxy.Client) -> Sheet:
+    """An instance of an item stored before the model had a version."""
+    sheet = await Sheet.create(store, sheet_id="s1")
+    await store.model(Sheet).table.update({"sheet_id": "s1"}, dynamoxy.F("version").remove())
+    await sheet.refresh()
+    assert sheet.version is None
+    return sheet
+
+
+async def write_with(store: dynamoxy.Client, call: str, sheet: Sheet, used: str) -> None:
+    sheets = store.model(Sheet)
+    match call:
+        case "update":
+            await sheets.update(sheet, Sheet.hits.add(1), token=used)
+        case "delete":
+            await sheets.delete(sheet, token=used)
+        case _:
+            async with store.transaction(token=used) as tx:
+                tx.create(Account(account_id="record"))
+                if call == "save in transaction":
+                    sheet.hits += 1
+                    tx.save(sheet)
+                elif call == "delete in transaction":
+                    tx.delete(sheet)
+                else:
+                    tx.update(sheet, Sheet.hits.add(1))
+
+
+CALLS = ("update", "delete", "save in transaction", "update in transaction", "delete in transaction")
+
+
+@pytest.mark.parametrize("call", CALLS)
+async def test_a_write_of_an_item_that_got_its_first_version_is_made_again_with_its_token(
+    store: dynamoxy.Client, call: str
+) -> None:
+    """The refused request asks for an item without a version, which nobody makes of one that has one (#559)."""
+    sheet, used, sent = await first_version(store), token(), Before(store)
+    await store.model(Sheet).update(Sheet.sheet_id.eq("s1"), Sheet.note.set("theirs"))
+    with pytest.raises((dynamoxy.VersionConflictError, dynamoxy.TransactionCanceledError)):
+        await write_with(store, call, sheet, used)
+    await sheet.refresh()
+    await write_with(store, call, sheet, used)
+    assert sent.tokens[0] == used
+    assert sent.tokens[1] != used
+    stored = await store.model(Sheet).get(Sheet.sheet_id.eq("s1"), consistent=True)
+    assert (
+        (stored is None) if "delete" in call else (stored is not None and (stored.hits, stored.note) == (1, "theirs"))
+    )
+
+
+@pytest.mark.parametrize("call", CALLS)
+async def test_a_write_of_an_item_without_a_version_that_is_gone_keeps_its_token(
+    store: dynamoxy.Client, call: str
+) -> None:
+    """An older release may create the item again without one: the refused request may be applied then."""
+    sheet, used, sent = await first_version(store), token(), Before(store)
+    table = store.model(Sheet).table
+    await table.delete({"sheet_id": "s1"})
+    with contextlib.suppress(dynamoxy.DynamoxyError):
+        await write_with(store, call, sheet, used)
+    await table.put({"sheet_id": "s1", "hits": 0})
+    again = await Sheet.get_or_raise(store, Sheet.sheet_id.eq("s1"), consistent=True)
+    with contextlib.suppress(dynamoxy.DynamoxyError):
+        await write_with(store, call, again, used)
+    assert set(sent.tokens) == {used}
+
+
 async def test_a_transaction_with_a_token_goes_on_after_a_version_conflict(store: dynamoxy.Client) -> None:
     await Sheet.create(store, sheet_id="s1")
     await Account.create(store, account_id="a1")
