@@ -38,6 +38,7 @@ ap.add_argument("--show", type=int, default=2)
 A = ap.parse_args()
 
 SKEW = 0
+KNOWN: collections.Counter[str] = collections.Counter()
 
 
 class Finding(Exception):
@@ -80,6 +81,7 @@ class Run:
         self.behind = self.late = self.wild = self.vague = False
         self.never_loaded = True
         self.uid = self.cuts = 0
+        self.astray_was = False
         self.seen: dict[str, list[Any]] = {}
 
     # --- the table and the instance as the harness sees them
@@ -89,6 +91,10 @@ class Run:
             if item["id"] == "i1":
                 return item
         return None
+
+    def byf(self, raw: dict[str, Any]) -> dict[str, Any]:
+        names = self.repo.schema.attributes if raw else {}
+        return {names[a].name if a in names else a: v for a, v in raw.items()}
 
     def decode(self, raw: dict[str, Any] | None) -> dict[str, Any] | None:
         if raw is None:
@@ -427,7 +433,7 @@ class Run:
             except ValueError:
                 known = []
             self.note(f"changes: {known}")
-            changed = {f for f in DATA if any(f"'{f}'" in text for text in known)}
+            changed = {f for f in DATA if any(f"'{self.repo.schema.fields[f].attribute}'" in text for text in known)}
         if kind == "changes":
             actions = [(f, "set", inst_before[f]) for f in sorted(changed)]
             call = ("changes", actions)
@@ -477,6 +483,9 @@ class Run:
             if writes:
                 self.fail(f"{kind}: refused and written", f"{before} -> {after}")
             why = self.excuse(call, actions, before, foreign, changed, inst_before, injected, again)
+            if why is None and "was not made from the stored item" in str(error) and self.astray_ended:
+                why = "known: L, a conflict that was settled still refuses"
+                KNOWN["L"] += 1
             if why is None:
                 self.fail(f"{kind}: refused without a reason: {type(error).__name__}", str(error))
             self.note(f"  excused: {why}")
@@ -533,7 +542,7 @@ class Run:
                     base = view
                     return [self.act(base, [a for a in actions]), self.upserted(base, actions)]
                 return [None]
-            done = self.act(before, actions) | {f: v for f, k, v in actions if k == "ifne" and f not in before_raw}
+            done = self.act(before, actions) | {f: v for f, k, v in actions if k == "ifne" and f not in self.byf(before_raw)}
             if again:
                 applied = [a for c, a in self.pend if c == call]
                 if any(applied):
@@ -545,7 +554,7 @@ class Run:
                 named = {f for f, _, _ in actions}
                 lacks: list[str] = []
                 for f in DATA:
-                    if f not in named and f not in before_raw:
+                    if f not in named and f not in self.byf(before_raw):
                         lacks.append(f)
                 if lacks:
                     return [done | dict(zip(lacks, choice, strict=True))
@@ -581,10 +590,12 @@ class Run:
             return "behind"
         if self.vague:
             return "a batch write settles nothing"
-        if any(k == "other" and (f in changed or "m" not in (self.before_raw or {})) for f, k, _ in actions):
+        if any(k == "other" and (f in changed or "m" not in self.byf(self.before_raw or {})) for f, k, _ in actions):
             return "a value made from the stored one"
         if self.late or self.wild:
             return "a late request"
+        if self.lost(inst) and kind in ("save", "put", "tx_save", "tx_put", "bput", "writer"):
+            return "another writer changed the field too"
         if not A.old and self.dependent(actions, inst, before):
             return "depends on a changed value"
         if foreign and (self.versioned or self.unique or kind.startswith("tx") or kind == "token"):
@@ -600,6 +611,9 @@ class Run:
                 return "old: update changed a part of a changed value"
         return None
 
+    def lost(self, inst) -> set[str]:
+        return {f for f in self.astray if self.item is not None and inst[f] != self.item[f]}
+
     def must_refuse(self, call, actions, before, foreign, changed, inst, again) -> str | None:
         kind = call[0]
         if self.wild:
@@ -612,6 +626,8 @@ class Run:
             if kind == "delete" and before is None:
                 return None
             return "another writer changed the versioned item"
+        if not A.old and self.astray_sure and not self.pend and self.lost(inst) and kind in ("save", "put", "tx_save", "tx_put", "bput", "writer"):
+            return "it undoes another writer's change"
         if not A.old and not again and self.dependent(actions, inst, before, strict=True) and not self.late:
             return "an action depends on a value that was changed and not saved"
         return None
@@ -667,14 +683,16 @@ class Run:
         named = {f for f, _, _ in actions}
         # the updates that were cut and applied before belong to the item now
         want = {}
-        before_raw_fields = self.before_raw or {}
+        before_raw_fields = self.byf(self.before_raw or {})
         for f in DATA:
             allowed = [after[f]]
             if not stored_all and f not in named and f in changed and not (A.old and kind != "x"):
                 allowed = [inst[f]]
             if A.old and not stored_all and f in changed and f not in named:
                 allowed = [after[f], inst[f]] if again else [after[f]]
-            if (self.vague or not self.loaded or foreign and self.pend) and f in changed and not stored_all:
+            if (self.vague or not self.loaded) and f in changed and not stored_all:
+                allowed = [after[f], inst[f]]
+            if foreign and self.pend and not stored_all:
                 allowed = [after[f], inst[f]]
             if self.vague or self.wild or self.late:
                 allowed = [after[f], inst[f]]
@@ -705,10 +723,25 @@ class Run:
             self.note("  behind")
             return
         label = getattr(self.inst, "label", None) or None
+        # A change that another writer's value contradicts stays, and save() and put() are refused (ADR 0066).
+        theirs = set(self.astray) if not stored_all else set()
+        known = not (self.vague or self.wild or self.late)
+        if foreign and not stored_all and self.item is not None and before is not None:
+            theirs |= {f for f in DATA if before[f] != self.item[f]}
+        if stored_all:
+            self.astray_was = False
+        astray = {f for f in theirs if f not in named and now[f] != after[f]}
+        sure = known and not self.pend and self.loaded
+        if A.old:
+            astray = set()
         self.reset(after, after_raw)
+        self.astray_ended = False if stored_all else bool(astray or theirs or self.astray_was)
+        self.astray, self.astray_sure = astray, sure
+        self.astray_was = self.astray_ended
         if kind == "token" and again and foreign:
             self.raw = "the item of its token"
             return
+        after_raw = self.byf(after_raw)
         if self.versioned and self.inst.v != after_raw["v"]:
             self.fail(f"{kind}: answered, and the instance has another version than the item")
         if not self.changed() and label != after_raw.get("label"):
@@ -742,6 +775,9 @@ class Run:
         self.pend, self.last_cut = [], None
         self.behind = self.vague = self.wild = False
         self.late = False
+        self.astray: set[str] = set()
+        self.astray_ended = False
+        self.astray_sure = False
         self.pend_update_without_item = False
         self.deleted_cut = False
 
@@ -832,7 +868,7 @@ async def shrink(what: str, run: Run) -> tuple[str, Run]:
             if index < len(events):
                 await shows(events[:index] + events[index + 1 :], tag)
         for index, letter in enumerate(tag):
-            if letter != "-":
+            if letter not in "-A":
                 await shows(events, tag[:index] + "-" + tag[index + 1 :])
         for index, event in enumerate(events):
             if event[0] == "call":
@@ -861,6 +897,7 @@ async def main() -> None:
                     shorter, small = await shrink(what, run)
                     run, detail = small, shorter or detail
                 print(f"\nseed {seed} {run.tag}: {what}\n  " + "\n  ".join(run.log[-24:]) + f"\n  ** {detail}")
+    print("\nknown", dict(KNOWN))
     print("\nrounds", A.seeds, "findings", sum(seen.values()))
     for what, count in seen.most_common():
         print(f"{count:6} {what}")

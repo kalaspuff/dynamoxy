@@ -19,7 +19,9 @@ Written for session #1349's branch `fctl/1349-one-rule-for-what-an-instance-hold
 - `sequences.py`: one task, one instance, random calls and faults on 32 kinds of models; each field is judged after each step, in the table and on the instance.
 - `matrix.py`: every order of one and two cut writes, then a field set back, then `save()` or `put()`.
 - `shared.py`: tasks that share an instance, judged by a journal of what was answered and applied.
-- `network.py`, `models.py`: the faults and the models.
+- `orders.py`: every order of the requests, answers, cuts and repeats of two or three tasks that share an instance, by a depth-first walk; `--trace` prints one. It found in seconds what 150,000 random rounds did not (`findings/n_*`).
+- `directed/`: the cases of the second look at 2193256: versions that are missing, equal or restarted (`versions.py`, `gated.py`, `flag.py`), the end of a refusal (`astray.py`), batch puts (`batch.py`), keys that rely on constraints and missing defaults (`keys.py`), copies (`copies.py`), pickles between versions (`pk*.py`), odd codecs, projections and hooks (`odd.py`, `hook.py`). `cmp.sh` runs one on three versions side by side; it and `run.sh` expect them in /tmp/new, /tmp/main and /tmp/rel.
+- `network.py`, `models.py`: the faults and the models. `ALIAS=1` gives models whose attribute names differ from their field names, two of them like another field.
 - `findings/`: a script of a few lines for each finding, which prints what it wants and what it gets.
 - `checks/`: copies, pickles, hooks, two clients, threads, 20 pending writes (`instances.py`, `steps.py`); memory over many updates (`million.py`); cost (`cost.py`); old behaviour that code may rely on (`old_behaviour.py`); changed conditions and the tests that notice (`mutants.py`).
 - `prototype.patch`: changes that end findings A to E, G and J, tried on a copy of the branch. Not a finished fix: see its header.
@@ -37,6 +39,18 @@ python findings/b_update_after_cut_save.py
 ```
 
 Known false alarms of `sequences.py`: a token used again after its call was answered, `crash KeyError` after a delete of an instance that was never loaded, and a cut `set()` followed by another writer's write (nothing can settle it, and it was never answered).
+
+## Second look, 2193256 (main merged with #527, #536, #538)
+
+The findings A to K of the first look pass. New ones, with what 0.10.0 does:
+
+- **L** (`l_the_remedy_does_not_end_the_refusal.py`): after a conflict in one field, `update()` of that field does not end the refusal of `save()` while any other field has an unsaved change. 0.10.0 answers.
+- **M** (`m_pickles_of_0_10_0.py`): pickles of 0.10.0 name defaults that each read makes anew by attribute and encoded, this version reads them by field and decoded, so that a `UUID` counts as assigned. 0.10.0 reads its own and those of this version without a refusal.
+- **N** (`n_a_repeated_save_takes_the_instance_back.py`): with a `version()`, a repeated `save()` that finds its first attempt takes the instance back over another task's newer answer, and the next `put()` stores that. A repeated `put()` does it too: `orders.py 0 1 --model versioned --only token+put,put+back --cuts 1 --trace 1.0.3.1.2.0.0.0.0.1.0.0.1.1.0.1.0.0.0`. 0.10.0 does the same.
+- Without a `version()` and without any cut, a `save()` that is answered after a later answered `save()` of the same field puts the older value into the instance and leaves it behind, so that the next `save()` is refused: `orders.py 0 1 --model plain --cuts 0 --only save,assign+token+save --trace 1.0.0.1.1.1.1.1.1.1.1.0`. The table is right. 0.10.0 keeps the later value and answers.
+- Without a `version()`, a cut `save()` that lands between another task's token and the read of its item, and is then made again, can leave the instance without that update: `--model plain --only back,token+put --cuts 1 --trace 0.3.4.2.2.0.2.0.1.0.0.1.1.0.0.0`, 6 of 12,000 orders, none on 0.10.0. Over all sets 0.10.0 loses far more.
+
+Of `sequences.py`, what is left after its judge learned the refusal rule: a `save()` or `put()` straight after a cut call that is refused because another writer changed the field, or because two cut updates came before it, is reported as refused without a reason; both are the documented rule.
 
 ## Changed conditions that no test noticed (`checks/mutants.py`, 50 of them, tests on the memory backend)
 
