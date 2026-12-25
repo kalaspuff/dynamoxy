@@ -56,7 +56,7 @@ The annotation selects a codec. The full table is in the [usage guide](../../pyt
 the important rules:
 
 - Numbers are stored exactly. `int` reads back as `int`, `Decimal` as `Decimal`, `float` as
-  `float`. NaN and infinity are rejected; DynamoDB keeps 38 significant digits.
+  `float` (which holds about 16 digits of a longer number). NaN and infinity are rejected; DynamoDB keeps 38 significant digits.
 - Reading is exact: a stored value of another type, or one the field's type cannot hold exactly
   (`2.5` in an `int` field, `"false"` in a `bool` field, a list in a `set` field), raises
   `ItemDecodeError` instead of being converted, since the next write would store the converted
@@ -81,7 +81,8 @@ the important rules:
   and as `Decimal` otherwise (exact). Free-form JSON (webhook payloads, UI state) is better
   declared as `JsonValue` (`Attr[dict[str, dynamoxy.JsonValue]]`, or pydantic's `JsonValue`):
   stored as maps and lists all the same, so conditions and updates reach into it, but validated
-  as JSON (no `Decimal`, sets, bytes or datetimes) and read back as JSON gives it, fractions as
+  as JSON (no `Decimal`, sets, bytes or datetimes; in a `PydanticModel` use pydantic's type, as pydantic converts a
+  `Decimal` or a set given to dynamoxy's) and read back as JSON gives it, fractions as
   `float`, so an API returns `{"ratio": 0.5}` rather than the `"0.5"` that pydantic makes of a
   `Decimal`. A `float` holds about 16 significant digits of DynamoDB's 38. To keep `Any`,
   `field(codec=AnyCodec(numbers="float"))` reads its fractions as `float` too
@@ -180,19 +181,20 @@ It runs for new instances that are not given the value, and for stored items wit
 attribute (from their stored values), except where a missing attribute is how a value is stored:
 a field that can be `None` reads it as `None`, so this TTL field reads it as no expiry, as
 DynamoDB applies none. Declared `Attr[datetime]`, every item expires: `None` is refused, and a
-stored item without the attribute reads the factory's value, which the next write stores. An
+stored item without the attribute reads the factory's value, which the next `save()` stores. An
 upsert by key stores its value, and derived attributes built from it, only when every value it
 reads is one the upsert knows an item holds (the key, the values the actions set), and leaves them
 out otherwise: the item reads the factory's value, and the next write that knows it (`save()`)
-stores the derived attributes. `remove()` of such a field is refused
+stores the derived attributes. (An existing item that lacks a derived attribute, stored before the template was
+declared, can get one from the upsert's values instead of its own, issue #560: `save()` or `rewrite()` such items first.) `remove()` of such a field is refused
 (see [updates](writing-data.md)), since what an item without it reads is known only to a read.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,
 `message`, `value`). Validation runs on construction, on attribute assignment, and before every
-write, so nothing invalid reaches DynamoDB. Values set by `update()` are validated the same way
-(`User.age.set(-1)` fails before I/O); arithmetic updates need a condition instead. Reading never
+write of an instance. Values set by `update()` are validated field by field
+(`User.age.set(-1)` fails before I/O), not by [model validators](writing-data.md); arithmetic updates need a condition instead. Reading never
 fails on constraints (stored data may predate them), only on values of the wrong type
-(`ItemDecodeError`).
+(`ItemDecodeError`); pydantic's constraints and validators in a `PydanticModel` do run on reads.
 
 Key values you give, to reads and to writes by key, are validated like the stored values: those of
 `get()`, `get_or_raise()`, `exists()`, `query()` (the partition and sort key values, of the table or
@@ -214,7 +216,8 @@ template must still have the template's form, [ADR
 `exists()` take one in place of the key values, `query()` takes the partition (and sort) key of the
 table or an index as stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()`
 and the `update()`, `delete()` and `check()` of transactions take one too, so they reach an item
-whose key predates a constraint or validator that key values would refuse or normalize:
+whose key predates a constraint or validator that key values would refuse or normalize (a `PydanticModel` whose
+constraint refuses the key cannot read the item):
 
 <!-- example: setup
 class User(dynamoxy.Model, table="users"):
@@ -254,7 +257,7 @@ application sets it, like any field, and the annotation decides whether it can b
 is stored as no attribute, no expiry: `expires_at: Attr[datetime | None] = ttl(default=None)`
 for items that may never expire. Declared `Attr[datetime]`, it is required unless it has a
 default, `None` is refused, and a stored item without the attribute (written by an older version
-or another writer) reads the default, as other fields do, so that the next write stores an
+or another writer) reads the default, as other fields do, so that the next `save()` stores an
 expiry; without a default, such an item raises `ItemDecodeError`
 ([ADR 0026](../adr/0026-ttl-fields-follow-their-annotation.md)).
 
@@ -291,7 +294,7 @@ class Reading(Base, table="readings"):
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`, also with `created_at()` and `updated_at()` (`DateTimeCodec` is in
   `dynamoxy.codecs`; a subclass can write [whole seconds](single-table-design.md#values-that-only-the-keys-hold)). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
   store when validated (native models) or written (pydantic models), so an instance equals the
-  item read back.
+  item read back (but for datetimes inside the lists, maps and nested models of a pydantic model).
 - A subclass can choose another format
   (`class Legacy(Base, table="legacy", datetime_format="iso")`). It stores the fields it inherits
   in that format, and its class attributes encode values in it too (`Legacy.created_at >= moment`).
@@ -301,7 +304,8 @@ class Reading(Base, table="readings"):
   (`class Address(dynamoxy.Document, datetime_format="iso_z")`). Plain pydantic models nested in a
   model use the `Annotated` form.
 - Reading accepts ISO text in either style whatever the format: `Z` or an offset, with or without
-  fractional seconds. Items written by other services, or before a format change, decode.
+  fractional seconds. Items written by other services, or before a change of the format, decode, but for epoch
+  numbers in a field that is now ISO.
 - Epoch formats are exact: a datetime is stored as the whole seconds or milliseconds since 1970
   before it (rounded down, also before 1970), and read back unchanged.
 - Keys, key templates, conditions and unique values compare the stored text: a sort key stored as
@@ -393,7 +397,7 @@ class Customer(dynamoxy.Model, table="customers"):
 | Hooks | Run for | Notes |
 | --- | --- | --- |
 | `before_save`, `after_save` | `create`, `put`, `save` (`customer.save()` too), batch puts, transactions | `before_save` may change the instance, and runs before validation. A `patch()` of a model with a `before_save` hook or rules of the whole item is a save too, and runs both on the item it read ([patches](writing-data.md#patches-of-models-with-rules-or-hooks)); `dynamoxy.changes()` runs `before_save` on a copy |
-| `before_update`, `after_update` | `update()` of an instance (and `patch()` of one, for other models), in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only. What `before_update` assigns to the instance is a change like your own: it stays in the instance, and the next `save()` stores it ([unsaved changes](writing-data.md#unsaved-changes-and-updates)). `after_update` sees the refreshed instance; what it assigns there is no change, and later updates replace it |
+| `before_update`, `after_update` | `update()` of an instance (and `patch()` of one, for other models), in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only. What `before_update` assigns to the instance is a change like your own: it stays in the instance, and the next `save()` stores it ([unsaved changes](writing-data.md#unsaved-changes-and-updates)). `after_update` sees the refreshed instance; what it assigns there is no change (`changes()` leaves it out, a `save()` stores it), and later updates replace it |
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
 | `after_load` | every item a repository decodes | migrate old shapes in memory; one that raises on the item an `update()` left does not undo the update: `refresh()` the instance before saving it |
 

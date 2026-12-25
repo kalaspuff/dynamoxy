@@ -64,7 +64,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `metrics` | `True` | Record OpenTelemetry metrics per call |
 | `tracer_provider` | `None` | Tracer provider; default: the global one |
 | `meter_provider` | `None` | Meter provider; default: the global one |
-| `record_expressions` | `False` | Add expressions (placeholders only, never values) to spans as `db.query.text` |
+| `record_expressions` | `False` | Add expressions (placeholders only, never values) to spans as `db.query.text`; PartiQL statements as written |
 
 `Telemetry.disabled()` turns both off.
 
@@ -257,7 +257,7 @@ An index of `Table.create()` (dict-level tables).
 | --- | --- | --- |
 | `models` | required | Model classes (positional); models sharing a table are merged |
 | `billing` | on demand | `Billing` |
-| `wait` | `True` | Wait until each table is active; one with a `ttl()` field is waited for in any case |
+| `wait` | `True` | Wait until each table is active; a new one with a `ttl()` field is waited for in any case |
 | `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError`, but enable the models' Time to Live on one that has none |
 | `stream` | `None` | Stream view type: `"NEW_AND_OLD_IMAGES"`, `"NEW_IMAGE"`, `"OLD_IMAGE"`, `"KEYS_ONLY"` |
 | `deletion_protection` | `False` | Turn on deletion protection |
