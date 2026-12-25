@@ -200,8 +200,7 @@ under the old ones, which only scans return. Stop the writers while you move the
   their own results in the next call: a counter counted twice, and a value made from an older one replaced what a cut `patch()` had stored.
 - An `update()`, `patch()` or `refresh()` gives the instance what an `after_load` hook makes of the new item in attributes that no field declares, such as a parsed or decrypted copy
   ([#562](https://github.com/kalaspuff/dynamoxy/issues/562)). They kept what the hook had made of the older item, and where a `before_save` hook writes such an attribute back into its field, the next `save()`
-  stored the older value over the updated one. `refresh()` so replaces a change that you made there, as it does for a field. An `update()` keeps such a change; if it also changed what the hook makes,
-  a model with a `before_save` hook refuses the next `save()` or `put()` (`ConditionalCheckFailedError`, or `VersionConflictError` with a `version()`) until you `refresh()` the instance.
+  stored the older value over the updated one. An `update()` still keeps what you changed there, and both keep an object without `==`; `refresh()` now replaces a change that you made, as it does for a field.
 - `dynamoxy.changes()` raises `ValueError` when a `before_save` hook changes the key, as `save()` and `patch()` do. It left that change out, and gave the others.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says

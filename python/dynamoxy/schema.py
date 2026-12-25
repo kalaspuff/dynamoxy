@@ -75,7 +75,6 @@ from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, a
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
 
-    from dynamoxy._beside import HookMade
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
     from dynamoxy.repository import Repository
@@ -869,15 +868,9 @@ def _unpickled_state(form: int, *values: Any) -> ModelState:
             f"this instance was pickled by a later version of dynamoxy (form {form}, and this version reads "
             f"{_PICKLED}): update dynamoxy here, or read the item again"
         )
-    from dynamoxy._beside import HookMade  # it needs this module
-
-    stored, partial, given, unread, astray, read, unsure = values
-    state = ModelState(stored, None, partial, given=given, unread=unread, astray=frozenset(astray))
-    if read is not None and given is not None:
-        state.forgotten = (None, given[0], frozenset(read))
-    if unsure:
-        state.beside = HookMade(None, frozenset(unsure))
-    return state
+    stored, partial, given, unread, astray, read = values
+    forgotten = (None, given[0], frozenset(read)) if read is not None and given is not None else None
+    return ModelState(stored, None, partial, given=given, unread=unread, astray=frozenset(astray), forgotten=forgotten)
 
 
 @dataclass(slots=True)
@@ -913,8 +906,6 @@ class ModelState:
             that the delete left in the instance.
         loose: What the writes stored that no later call settles, made on the item that the instance holds: batch puts
             that may have been applied, and updates that were answered, and whose item could not be read.
-        beside: Of a model with an ``after_load`` hook: what the load of an item gave the instance beside its
-            fields, and the names there that may be of an older item than the instance is (ADR 0066).
         hooked: What the ``before_save`` hooks of its last puts changed, until one of these or a later one is answered.
         unread: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
@@ -958,7 +949,6 @@ class ModelState:
     put: tuple[int, Any, Any] | None = None  # as reads
     ended: int = 0  # as reads
     hooked: list[Any] | None = None  # as reads
-    beside: HookMade | None = None  # pickles keep the names only
 
     @property
     def loaded(self) -> bool:
@@ -1011,7 +1001,7 @@ class ModelState:
 
     def __copy__(self) -> ModelState:
         copied = ModelState(self.stored, self.repository, self.partial, None, self.made, self.unread, self.given)
-        copied.forgotten, copied.astray, copied.beside = self._left_out(), self.astray, self.beside
+        copied.forgotten, copied.astray = self._left_out(), self.astray
         return copied
 
     def _left_out(self) -> tuple[object, dict[str, Any], frozenset[str] | None] | None:
@@ -1028,7 +1018,6 @@ class ModelState:
             unread=self.unread,
             astray=self.astray,
             forgotten=copy.deepcopy(self._left_out(), memo),
-            beside=copy.deepcopy(self.beside, memo),  # the same copies as the instance has
         )
 
     def __reduce__(self) -> tuple[Callable[..., ModelState], tuple[Any, ...]]:
@@ -1036,9 +1025,7 @@ class ModelState:
         last, gave = self.last, self.gave()
         given = (last, gave) if self.emptied or (last is not None and (gave or self.stored is None)) else None
         read = sorted(self.read) if self.stored is None and self.read is not None else None
-        unsure = sorted(self.beside.unsure) if self.beside is not None else []
-        astray = sorted(self.astray)
-        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, astray, read, unsure)
+        return _unpickled_state, (_PICKLED, self.stored, self.partial, given, self.unread, sorted(self.astray), read)
 
 
 class ModelAdapter(Protocol):

@@ -317,7 +317,7 @@ The other hook points are `before_update`, `before_delete` and `after_delete`; a
 be async. `before_save` may run twice in one call, the second time on another instance, when an earlier write of the instance was cut
 (a timeout, a cancellation) and is found stored: only change the instance there, and send messages in `after_save`. An attribute that is no field, which an `after_load` hook sets as well
 (a decrypted copy), may then be refused with `ConditionalCheckFailedError`: `refresh()`, assign it again and repeat.
-`update()`, `patch()` and `refresh()` give the instance what `after_load` hooks make of the new item in such attributes, and leave those alone that no hook makes; one that you changed and whose source an update changed too is kept, and a model with a `before_save` hook refuses the next `save()` in the same way. Hooks run in repositories and transactions alike; writes by key run none,
+`update()`, `patch()` and `refresh()` give the instance what `after_load` hooks make of the new item in such attributes. An update leaves one that you changed, and both leave an object without `==`: give it one, or use a property. Hooks run in repositories and transactions alike; writes by key run none,
 but for a `patch()` of a model with a `before_save` hook or rules of the whole item, which runs `before_save` and `after_save`. `before_update` hooks
 can abort, but the update only writes its actions: what they assign to the instance stays in it, and the next `save()` stores it. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
