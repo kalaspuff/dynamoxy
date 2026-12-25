@@ -1368,3 +1368,67 @@ async def test_a_rewrite_of_many_attributes_sees_a_write_that_kept_the_write_id(
     assert given == [0, 7]
     stored = await documents.get_or_raise({"doc_id": "d1"}, consistent=True)
     assert (stored.f0, stored.f119) == (1, 8)
+
+
+async def test_a_conflict_with_a_transaction_is_tried_again_on_the_same_item() -> None:
+    """Nothing changed the item, but the write was canceled as another transaction had it."""
+    retry = dynamoxy.RetryPolicy(base_delay=0, max_delay=0)
+    async with testing.memory_client(tables=(Note, Doc), retry=retry) as client:
+        docs, notes = client.model(Doc), client.model(Note)
+        await docs.create(Doc(doc_id="d1", slug="a"))
+        await store(notes, 1)
+        calls = 0
+
+        def rename(doc: Doc) -> Doc:
+            nonlocal calls
+            calls += 1
+            doc.slug = "b"  # moves its guard item, in a transaction
+            return doc
+
+        fault = testing.inject_fault(client, operation="TransactWriteItems", error="conflict", times=4)
+        assert counts(await docs.rewrite(rename)) == (1, 1, 0, 0)
+        assert (fault.triggered, calls) == (4, 2)
+        assert (await stored(docs))["d1"]["slug"] == "b"
+        fault = testing.inject_fault(client, operation="UpdateItem", error="conflict", times=4)
+        assert counts(await notes.rewrite(raise_level)) == (1, 1, 0, 0)
+        assert fault.triggered == 4
+        testing.inject_fault(client, operation="UpdateItem", error="conflict", times=None)
+        with pytest.raises(dynamoxy.TransactionConflictError) as caught:
+            await notes.rewrite(lambda note: note.__replace__(text="more"))
+        assert "each of 8 attempts" in caught.value.__notes__[0]
+
+
+async def test_a_unique_value_that_is_taken_is_no_conflict(docs: Repository[Doc]) -> None:
+    await docs.create(Doc(doc_id="d1", slug="a"))
+    await docs.create(Doc(doc_id="d2", slug="b"))
+    calls: list[str] = []
+
+    def take(doc: Doc) -> Doc | None:
+        calls.append(doc.doc_id)
+        doc.slug = "a"
+        return doc if doc.doc_id == "d2" else None
+
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await docs.rewrite(take)
+    assert calls.count("d2") == 1, "trying again would find it taken again"
+
+
+async def test_an_overridden_save_that_deletes_the_item_leaves_nothing_to_read(client: dynamoxy.Client) -> None:
+    class Expiring(Repository[Note]):
+        async def save(self, item: Note, *, condition: dynamoxy.Condition | None = None) -> Note:
+            if item.text != "expired":
+                return await super().save(item, condition=condition)
+            await self.table.delete({"note_id": item.note_id})
+            return item
+
+    await client.create_tables(Note)
+    notes = Expiring(client)
+    await store(notes, 2)
+
+    def expire(note: Note) -> Note:
+        note.text = "expired" if note.note_id == "n0" else "kept"
+        return note
+
+    result = await notes.rewrite(expire)
+    assert (result.read, result.failed) == (2, 0)
+    assert {name: item["text"] for name, item in (await stored(notes)).items()} == {"n1": "kept"}

@@ -58,7 +58,7 @@ class Cut:
     when = ""
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        when = self.when if request.operation in ("PutItem", "UpdateItem") else ""
+        when = self.when if request.operation in ("PutItem", "UpdateItem", "BatchWriteItem") else ""
         if when == "before":
             raise asyncio.CancelledError
         response = await call_next(request)
@@ -218,3 +218,44 @@ async def test_a_hook_finds_the_attributes_of_the_instance_that_are_no_fields(
     await cards.repository.save(card)
     assert seen == ["Grace", "Grace"]
     assert (await cards.stored())["uses"] == 1
+
+
+@EACH_MODEL
+@pytest.mark.parametrize("then", ["update", "patch", "transaction"])
+@pytest.mark.parametrize("when", ["after", "before"])
+@pytest.mark.parametrize("put", ["save", "put", "batch_put", "writer"])
+async def test_an_answer_does_not_leave_what_the_hooks_of_a_cut_put_made(
+    client: dynamoxy.Client, model: type[Any], put: str, when: str, then: str
+) -> None:
+    """The instance holds what the application gave it, not the encrypted text: stored by then, or still a change."""
+    cards = Cards(client, model)
+    repository = cards.repository
+    card = await cards.loaded(model)
+    card.number = "5678"
+
+    async def write() -> None:
+        async with client.batch_writer() as batch:
+            await batch.put(card)
+
+    calls: dict[str, Any] = {
+        "save": lambda: repository.save(card),
+        "put": lambda: repository.put(card),
+        "batch_put": lambda: repository.batch_put([card]),
+        "writer": write,
+    }
+    await cards.cut_call(calls[put](), when)
+    if model is VersionedCard and when == "after" and (put in ("batch_put", "writer") or then == "transaction"):
+        return  # which checks the version: another one is stored
+    if then == "update":
+        await repository.update(card, F("uses").add(1))
+    elif then == "patch":
+        await repository.patch(card, {"uses": 1}, fields=["uses"])
+    else:
+        async with client.transaction() as tx:
+            tx.update(card, dynamoxy.attr(model.uses).add(1))
+    assert (card.number, card.uses) == ("5678", 1)
+    assert (await cards.stored())["number"] == ("#8765" if when == "after" else "#4321")
+    await repository.save(card)
+    assert card.number == "5678"
+    item = await cards.stored()
+    assert (item["number"], item["uses"]) == ("#8765", 1)

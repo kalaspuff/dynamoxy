@@ -126,6 +126,7 @@ under the old ones, which only scans return. Stop the writers while you move the
   found: a field that a hook makes from another was stored as made from the older value (`name="Bob"` with `search="ada"`), and a value that a hook had only tidied or encrypted
   replaced the one that a cut `patch()` had stored. The hooks may so run twice in one call, as they do for a `patch()` that starts over; the second time they get an instance of
   the item with the changes, not the caller's own.
+- `dynamoxy.changes()` raises `ValueError` when a `before_save` hook changes the key, as `save()` and `patch()` do. It left that change out, and gave the others.
 - Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 - `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
   how to go on after a record that never decodes, which holds up its shard for a day by default.

@@ -1287,6 +1287,8 @@ class Repository[M]:
                     item = others | {name: value for name, value in item.items() if name in mine}
             if kept:
                 astray |= self._contradicted(instance, kept, item, (basis, *basis.settled))
+        if kept and (state.pending or state.loose):
+            kept = self._as_assigned(state, kept, item)
         self._assign_written(instance, item, operation, applied=applied)
         for name, value in kept.items():
             schema.adapter.set(instance, name, value)
@@ -2222,6 +2224,7 @@ class Repository[M]:
         merged = {name: value for name, value in now.items() if name not in changed}
         merged |= {name: item[name] for name in changed if name in item}
         kept, behind = self._kept(instance, basis), behind or state.unread
+        kept = self._as_assigned(state, kept, merged)
         astray = state.astray & kept.keys()
         self._assign_written(instance, merged, "save")
         for name, value in kept.items():
@@ -2396,15 +2399,8 @@ class Repository[M]:
             if view is not None:
                 await hooks.run("before_save", source, self._context(mode))
             elif hooks.has("before_save", type(instance)):
-                held, called = self._held(instance), schema.values(instance)
-                if state is not None and state.pending:  # one of which the call may find: a hook changes in place
-                    called = {name: _copied(value) for name, value in called.items()}
-                await hooks.run("before_save", instance, self._context(mode))
-                called = {
-                    name: value
-                    for name, value in called.items()
-                    if value is not (now := schema.adapter.get(instance, name)) and schema.differs(name, value, now)
-                }
+                held = self._held(instance)
+                called = await self._run_before_save(instance, mode)
                 self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
         if basis is None:
@@ -2848,6 +2844,36 @@ class Repository[M]:
         its_own = held in ((basis.base or {}).get(version.attribute), item.get(version.attribute))
         if held is None or not (its_own or any(_same_version(held, one.left) for one in basis.chain()[1:])):
             raise self._version_conflict(self._write_key(instance), held, item)
+
+    async def _run_before_save(self, instance: M, operation: str) -> dict[str, Any]:
+        """Runs the ``before_save`` hooks; what the fields held that they changed (``_Basis.called``)."""
+        schema = self.schema
+        called = {name: _copied(value) for name, value in schema.values(instance).items()}  # a hook changes in place
+        await self.client.hooks.run("before_save", instance, self._context(operation))
+        get = functools.partial(schema.adapter.get, instance)
+        return {name: value for name, value in called.items() if schema.differs(name, value, get(name))}
+
+    def _as_assigned(self, state: ModelState, kept: dict[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
+        """The changes ``kept`` as the application made them: not what a hook made of them for a put that was cut.
+
+        ``item`` is what the instance takes. What it holds already is no change: a read gives the value, as an
+        ``after_load`` hook opens what a ``before_save`` hook sealed.
+        """
+        assigned = dict(kept)
+        for one in self._pending_bases(state):
+            for name in assigned.keys() & (one.called or {}).keys():
+                attribute = self.schema.fields[name].attribute
+                try:
+                    form = self._encoded(name, kept[name])
+                except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value changed in place
+                    continue
+                if not _same_stored(form, one.item or {}, attribute):
+                    continue  # it was assigned since
+                if _same_stored(form, item, attribute):
+                    del assigned[name]
+                else:
+                    assigned[name] = (one.called or {})[name]
+        return assigned
 
     @contextlib.contextmanager
     def _as_called(self, instance: M, first: _WritePlan | None) -> Generator[None]:
@@ -5750,14 +5776,15 @@ class Repository[M]:
         for instance in items:  # before any hook runs
             self._refuse_partial(instance, "batch_put()")
         for instance in items:
+            called = None
             if hooks.has("before_save", type(instance)):
-                await hooks.run("before_save", instance, self._context("batch_put"))
+                called = await self._run_before_save(instance, "batch_put")
             item, changes, _ = self._prepare(instance, "batch")
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
             basis = _Basis(state)
-            basis.item = item
+            basis.item, basis.called = item, called
             prepared[identity] = (instance, item, changes, basis, state.puts if state is not None else 0)
         if not prepared:
             return

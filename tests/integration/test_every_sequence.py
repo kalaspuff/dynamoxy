@@ -397,6 +397,7 @@ class Sequence:
                 self.doubted = set(FIELDS) if self.put else {"views"}
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
+        assert not self.sheet.note.startswith("sealed:"), f"{step} left what the hook made of the note"
         self.note_call(self.shown(), *FIELDS)
         if kind == "refresh":
             self.assigned = {}

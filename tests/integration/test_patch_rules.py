@@ -212,6 +212,25 @@ async def test_what_a_hook_sets_on_a_pydantic_model_is_checked(client: dynamoxy.
     assert (await loosely(client, how, name="done", note="new"))["note"] == "new"
 
 
+@pytest.mark.parametrize("how", ["save", "patch", "changes"])
+async def test_a_hook_that_changes_the_key_is_refused(client: dynamoxy.Client, how: str) -> None:
+    await client.create_tables(Bare)
+    bare = client.model(Bare)
+    held = await bare.create(Bare(id="1", name="a"))
+
+    @client.hook("before_save", Bare)
+    def move(one: Bare, context: dynamoxy.HookContext) -> None:
+        one.id = "2"
+
+    with pytest.raises(ValueError, match="key"):  # noqa: PT012
+        if how == "patch":
+            await bare.patch(Bare.id.eq("1"), {"name": "b"}, fields=ALL_FIELDS)
+        else:
+            held.name = "b"
+            await (bare.save(held) if how == "save" else bare.update(held, *dynamoxy.changes(held)))
+    assert [item["name"] for item in await bare.table.scan(consistent=True).all()] == ["a"]
+
+
 async def test_null_for_a_field_that_has_no_null_is_refused(client: dynamoxy.Client) -> None:
     await client.create_tables(Bare, Numbered)
     bare, numbered = client.model(Bare), client.model(Numbered)

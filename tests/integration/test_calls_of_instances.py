@@ -93,7 +93,7 @@ async def test_reads_of_a_model_are_consistent_when_asked(client: dynamoxy.Clien
         return await call_next(request)
 
     client.use(record)
-    options: dict[str, bool] = {} if consistent is None else {"consistent": consistent}
+    options: Any = {} if consistent is None else {"consistent": consistent}
     with dynamoxy.use(client):
         assert await Account.get(key, **options)
         assert await Account.get_or_raise(key, **options)
