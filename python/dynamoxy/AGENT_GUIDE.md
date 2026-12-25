@@ -1435,7 +1435,9 @@ assert (await Account.get_or_raise(client, Account.account_id.eq("a1"))).balance
 For a write that needs no record, pass the key as `token=` (1 to 36 characters) to `update()`,
 `delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
 write units). It holds for 10 minutes only, and the same key with another amount returns the
-first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
+first result rather than an error. A token names one write (`f"{key}:debit"` for a second one).
+Make it once for each request, outside the loop or function that repeats the call: a
+`token=str(uuid.uuid4())` inside names another write for each attempt, and two can be applied.
 `IdempotentParameterMismatchError` on a retry means that the first was applied and another writer wrote
 the item since, or that it was refused: never answer that it was made, read the item. A write that may be
 refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the

@@ -65,6 +65,7 @@ class _Write:
         "instance",
         "item",
         "kind",
+        "left",
         "number",
         "repository",
         "table",
@@ -84,6 +85,7 @@ class _Write:
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
         self.basis: Any = None  # the _Basis of a put as it was queued
+        self.left: Any = None  # what the instance held as a delete was queued (ModelSchema.leaves)
         self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
@@ -94,6 +96,8 @@ class _Write:
             state.puts += self.kind == "put"
             self.basis, self.number = _Basis(state), state.puts
             self.basis.item = self.item
+            if self.kind == "delete":
+                self.left = repository.schema.leaves(instance, state)
         return self
 
     @property
@@ -172,7 +176,7 @@ class _Write:
         if self.kind == "put":
             repository._apply(instance, values, self.item, self.basis)
         else:
-            repository._apply(instance, values, None)
+            repository._apply(instance, values, None, left=self.left)
         if state is not None:
             # With what earlier flushes gave it: only the first one of an item sets created_at.
             state.flushed = _Flushed(state.stored, {**earlier, **values}, reusable=reusable)

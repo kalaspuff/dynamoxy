@@ -272,6 +272,10 @@ the other changes. Or `refresh()` the instance, which drops them all, change it 
 is saved right after the assignment [replaces what others stored](constraints-and-concurrency.md#optimistic-locking), as before. One instance that would be refused
 refuses its whole `batch_put()`, before anything is sent. A default that another writer stored in an item without the attribute does not count as a change.
 
+An answered `delete()` ends what the instance held, in a transaction or a batch too. A `put()` directly after it still stores the whole instance, and so does a `save()` of a
+model without a `version()`. But once another writer created the item again, an `update()` or `patch()` of the instance gives it that item, and only what you assigned since
+you called the `delete()` stays on top, for the next `save()`.
+
 So do not put values on an instance that must not be stored. Two kinds of code did so safely while an update dropped them, and now store them
 with the next `save()` of that instance:
 
